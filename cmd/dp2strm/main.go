@@ -124,6 +124,18 @@ func main() {
 	// 2. Start HTTP Playback Handler Server
 	proxyServer := proxy.NewServer(cfg, database, onActivation)
 	proxyServer.SetMovieActivationCallback(onMovieActivation)
+	proxyServer.SetMovieRediscoveryCallback(func(movieID int) (int, string, error) {
+		log.Printf("[Proxy] Soft-deleted Movie ID %d played! Verifying/rediscovering upstream...", movieID)
+		mCtx, mCancel := context.WithTimeout(context.Background(), 1*time.Minute)
+		defer mCancel()
+		return syncEngine.RediscoverAndActivateMovie(mCtx, movieID)
+	})
+	proxyServer.SetSeriesRediscoveryCallback(func(seriesID int) (int, error) {
+		log.Printf("[Proxy] Soft-deleted Series ID %d played! Verifying/rediscovering upstream...", seriesID)
+		sCtx, sCancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer sCancel()
+		return syncEngine.RediscoverAndActivateSeries(sCtx, seriesID)
+	})
 	proxyServer.SetSeriesActivityCallback(func(seriesID int) {
 		log.Printf("[Proxy] Series activity detected for series ID %d (playback). Checking for upstream updates...", seriesID)
 		rCtx, rCancel := context.WithTimeout(context.Background(), 2*time.Minute)

@@ -1641,6 +1641,141 @@ func (s *Syncer) StopWorkers() {
 	s.workerWg.Wait()
 }
 
+// RediscoverAndActivateMovie verifies or rediscovers a soft-deleted movie upstream on playback,
+// updates SQLite (clearing soft_deleted_items and migrating ID if changed), refreshes variants, and queues disk reconciliation if needed.
+func (s *Syncer) RediscoverAndActivateMovie(ctx context.Context, movieID int) (int, string, error) {
+	if s.client == nil || s.database == nil {
+		return 0, "", fmt.Errorf("client and database required for movie rediscovery")
+	}
+
+	var stored *db.MovieState
+	stored, _ = s.database.GetMovieState(movieID)
+
+	var found *models.Movie
+	if mv, err := s.client.FetchSingleMovie(ctx, movieID); err == nil && mv != nil && mv.ID > 0 {
+		if !s.shouldSkipMovie(*mv) {
+			found = mv
+		}
+	}
+
+	if found == nil && stored != nil {
+		if searchTerm := rediscoverSearchTerm(stored.Title, stored.Year); searchTerm != "" {
+			if candidates, err := s.client.SearchMovies(ctx, searchTerm); err == nil {
+				for i := range candidates {
+					cand := candidates[i]
+					if s.shouldSkipMovie(cand) {
+						continue
+					}
+					if matchesCatalogFingerprint(stored.TMDBID, stored.IMDBID, stored.Title, stored.Year, cand.TMDBID, cand.IMDBID, cand.Name, cand.Year) {
+						found = &cand
+						break
+					}
+				}
+			}
+		}
+	}
+
+	if found == nil {
+		return 0, "", fmt.Errorf("soft-deleted movie %d is currently unavailable upstream", movieID)
+	}
+
+	if err := s.database.BatchStageMovies([]models.Movie{*found}); err != nil {
+		return 0, "", fmt.Errorf("failed to restage rediscovered movie %d: %w", found.ID, err)
+	}
+
+	cleanTitle := sanitizer.CleanTitle(found.Name)
+	folderName := sanitizer.BuildMovieFolderName(cleanTitle, found.Year, found.TMDBID, found.IMDBID)
+	movieDir := filepath.Join(s.cfg.OutputDir, "Movies", folderName)
+
+	_, _, baseTargetURL, err := s.PopulateActivatedMovie(ctx, found.ID, cleanTitle, movieDir, found.Year, found.TMDBID)
+	if err != nil {
+		return 0, "", err
+	}
+
+	if found.ID != movieID || (stored != nil && stored.FolderName != "" && stored.FolderName != folderName) {
+		_ = s.database.EnqueueTask("movie", found.ID, "reconcile_movie", models.PriorityReconcile)
+	}
+
+	log.Printf("[Rediscovery] Soft-deleted movie %q recovered upstream (ID %d -> %d).", cleanTitle, movieID, found.ID)
+	return found.ID, baseTargetURL, nil
+}
+
+// RediscoverAndActivateSeries verifies or rediscovers a soft-deleted series upstream on playback,
+// updates SQLite (clearing soft_deleted_items and migrating ID if changed), resolves episode variants, and syncs disk state.
+func (s *Syncer) RediscoverAndActivateSeries(ctx context.Context, seriesID int) (int, error) {
+	if s.client == nil || s.database == nil {
+		return 0, fmt.Errorf("client and database required for series rediscovery")
+	}
+
+	stored, _ := s.database.GetSeriesState(seriesID)
+
+	var found *models.Series
+	if srs, err := s.client.FetchSingleSeries(ctx, seriesID); err == nil && srs != nil && srs.ID > 0 {
+		if !s.shouldSkipSeries(*srs) {
+			found = srs
+		}
+	}
+
+	if found == nil && stored != nil {
+		if searchTerm := rediscoverSearchTerm(stored.Title, stored.Year); searchTerm != "" {
+			if candidates, err := s.client.SearchSeries(ctx, searchTerm); err == nil {
+				for i := range candidates {
+					cand := candidates[i]
+					if s.shouldSkipSeries(cand) {
+						continue
+					}
+					if matchesCatalogFingerprint(stored.TMDBID, stored.IMDBID, stored.Title, stored.Year, cand.TMDBID, cand.IMDBID, cand.Name, cand.Year) {
+						found = &cand
+						break
+					}
+				}
+			}
+		}
+	}
+
+	if found == nil {
+		return 0, fmt.Errorf("soft-deleted series %d is currently unavailable upstream", seriesID)
+	}
+
+	if err := s.database.BatchStageSeries([]models.Series{*found}); err != nil {
+		return 0, fmt.Errorf("failed to restage rediscovered series %d: %w", found.ID, err)
+	}
+
+	_, cleanTitle, seriesDir, err := s.ResolveSeriesStreamVariants(ctx, found.ID)
+	if err != nil {
+		return 0, err
+	}
+
+	if found.ID != seriesID || (stored != nil && (!stored.IsActivated || (stored.FolderName != "" && stored.FolderName != filepath.Base(seriesDir)))) {
+		_ = s.database.EnqueueTask("series", found.ID, "reconcile_series", models.PriorityReconcile)
+	}
+
+	log.Printf("[Rediscovery] Soft-deleted series %q recovered upstream (ID %d -> %d).", cleanTitle, seriesID, found.ID)
+	return found.ID, nil
+}
+
+func rediscoverSearchTerm(title string, year int) string {
+	if term := sanitizer.StripYearFromTitle(title, year); term != "" {
+		return term
+	}
+	return sanitizer.CleanTitle(title)
+}
+
+func matchesCatalogFingerprint(storedTMDB, storedIMDB, storedTitle string, storedYear int, candTMDB, candIMDB, candName string, candYear int) bool {
+	if storedTMDB != "" && storedTMDB != "0" && candTMDB == storedTMDB {
+		return true
+	}
+	if storedIMDB != "" && candIMDB != "" && strings.EqualFold(storedIMDB, candIMDB) {
+		return true
+	}
+	storedClean := sanitizer.StripYearFromTitle(storedTitle, storedYear)
+	candClean := sanitizer.StripYearFromTitle(candName, candYear)
+	if storedClean != "" && strings.EqualFold(storedClean, candClean) {
+		return storedYear <= 0 || candYear <= 0 || storedYear == candYear
+	}
+	return false
+}
+
 // EnqueueUserActivation queues a series for VIP on-demand activation (Priority 100).
 func (s *Syncer) EnqueueUserActivation(seriesID int) error {
 	if s.database == nil {
@@ -1694,11 +1829,14 @@ func (s *Syncer) StageCatalogDelta(ctx context.Context) error {
 		}
 	} else if page1Movies != nil {
 		trackMovieSeen(page1Movies.Results)
-		_ = s.database.BatchStageMovies(page1Movies.Results)
+		moviePagesFailed := false
+		if bErr := s.database.BatchStageMovies(page1Movies.Results); bErr != nil {
+			log.Printf("[Stager] Error staging movie page 1: %v", bErr)
+			moviePagesFailed = true
+		}
 		moviesCount += len(page1Movies.Results)
 
 		totalMoviePages := (page1Movies.Count + pageSize - 1) / pageSize
-		moviePagesFailed := false
 		for p := 2; p <= totalMoviePages; p++ {
 			if s.isCircuitTripped() {
 				moviePagesFailed = true
@@ -1723,7 +1861,10 @@ func (s *Syncer) StageCatalogDelta(ctx context.Context) error {
 				continue
 			}
 			trackMovieSeen(mvs.Results)
-			_ = s.database.BatchStageMovies(mvs.Results)
+			if bErr := s.database.BatchStageMovies(mvs.Results); bErr != nil {
+				log.Printf("[Stager] Error staging movie page %d: %v", p, bErr)
+				moviePagesFailed = true
+			}
 			moviesCount += len(mvs.Results)
 		}
 		if !moviePagesFailed && !s.isCircuitTripped() {
@@ -1788,11 +1929,14 @@ func (s *Syncer) StageCatalogDelta(ctx context.Context) error {
 		}
 	} else if page1Series != nil {
 		trackSeriesSeen(page1Series.Results)
-		_ = s.database.BatchStageSeries(page1Series.Results)
+		seriesPagesFailed := false
+		if bErr := s.database.BatchStageSeries(page1Series.Results); bErr != nil {
+			log.Printf("[Stager] Error staging series page 1: %v", bErr)
+			seriesPagesFailed = true
+		}
 		seriesCount += len(page1Series.Results)
 
 		totalSeriesPages := (page1Series.Count + pageSize - 1) / pageSize
-		seriesPagesFailed := false
 		for p := 2; p <= totalSeriesPages; p++ {
 			if s.isCircuitTripped() {
 				seriesPagesFailed = true
@@ -1817,7 +1961,10 @@ func (s *Syncer) StageCatalogDelta(ctx context.Context) error {
 				continue
 			}
 			trackSeriesSeen(seriesList.Results)
-			_ = s.database.BatchStageSeries(seriesList.Results)
+			if bErr := s.database.BatchStageSeries(seriesList.Results); bErr != nil {
+				log.Printf("[Stager] Error staging series page %d: %v", p, bErr)
+				seriesPagesFailed = true
+			}
 			seriesCount += len(seriesList.Results)
 		}
 		if !seriesPagesFailed && !s.isCircuitTripped() {
@@ -1837,8 +1984,7 @@ func (s *Syncer) StageCatalogDelta(ctx context.Context) error {
 					if (sm.TMDBID != "" && sm.TMDBID != "0" && seenMovieTMDB[sm.TMDBID]) ||
 						(ct != "" && sm.Year > 0 && seenMovieFingerprint[fp]) {
 						// Content is active in Dispatcharr under a different ID; prune the superseded ghost record
-						_ = s.database.DeleteMovieState(sm.MovieID)
-						_ = s.database.DeleteAllStreamVariantsForItem(sm.MovieID, "movie")
+						_ = s.database.DeleteMovieWithCleanup(sm.MovieID)
 						continue
 					}
 					actualStaleMovies = append(actualStaleMovies, sm)
@@ -1860,8 +2006,10 @@ func (s *Syncer) StageCatalogDelta(ctx context.Context) error {
 						}
 						moviePath := filepath.Join(moviesRoot, folderName)
 						if s.cfg.RetentionGraceDays > 0 {
-							inserted, _ := s.database.SoftDeleteItem(moviePath, "movie")
-							if inserted {
+							inserted, sErr := s.database.SoftDeleteItem(moviePath, "movie")
+							if sErr != nil {
+								log.Printf("[Stager] Warning: Failed to soft-delete movie %q (ID %d): %v", sm.Title, sm.MovieID, sErr)
+							} else if inserted {
 								newlyMarked++
 								log.Printf("[Stager] Disappeared movie %q (ID %d) marked for soft deletion (%d-day grace period).", sm.Title, sm.MovieID, s.cfg.RetentionGraceDays)
 							} else {
@@ -1869,8 +2017,7 @@ func (s *Syncer) StageCatalogDelta(ctx context.Context) error {
 							}
 						} else {
 							_ = os.RemoveAll(moviePath)
-							_ = s.database.DeleteMovieState(sm.MovieID)
-							_ = s.database.DeleteStreamVariant(sm.MovieID, "movie", "base")
+							_ = s.database.DeleteMovieWithCleanup(sm.MovieID)
 							log.Printf("[Stager] Pruned disappeared movie %q (ID %d) from disk and database.", sm.Title, sm.MovieID)
 						}
 					}
@@ -1893,8 +2040,7 @@ func (s *Syncer) StageCatalogDelta(ctx context.Context) error {
 					if (ss.TMDBID != "" && ss.TMDBID != "0" && seenSeriesTMDB[ss.TMDBID]) ||
 						(ct != "" && ss.Year > 0 && seenSeriesFingerprint[fp]) {
 						// Content is active in Dispatcharr under a different ID; prune the superseded ghost record
-						_ = s.database.DeleteSeriesState(ss.SeriesID)
-						_ = s.database.DeleteAllStreamVariantsForItem(ss.SeriesID, "series")
+						_ = s.database.DeleteSeriesWithCleanup(ss.SeriesID)
 						continue
 					}
 					actualStaleSeries = append(actualStaleSeries, ss)
@@ -1916,8 +2062,10 @@ func (s *Syncer) StageCatalogDelta(ctx context.Context) error {
 						}
 						seriesPath := filepath.Join(tvRoot, folderName)
 						if s.cfg.RetentionGraceDays > 0 {
-							inserted, _ := s.database.SoftDeleteItem(seriesPath, "series")
-							if inserted {
+							inserted, sErr := s.database.SoftDeleteItem(seriesPath, "series")
+							if sErr != nil {
+								log.Printf("[Stager] Warning: Failed to soft-delete TV show %q (ID %d): %v", ss.Title, ss.SeriesID, sErr)
+							} else if inserted {
 								newlyMarked++
 								log.Printf("[Stager] Disappeared TV show %q (ID %d) marked for soft deletion (%d-day grace period).", ss.Title, ss.SeriesID, s.cfg.RetentionGraceDays)
 							} else {
@@ -1925,7 +2073,7 @@ func (s *Syncer) StageCatalogDelta(ctx context.Context) error {
 							}
 						} else {
 							_ = os.RemoveAll(seriesPath)
-							_ = s.database.DeleteSeriesState(ss.SeriesID)
+							_ = s.database.DeleteSeriesWithCleanup(ss.SeriesID)
 							log.Printf("[Stager] Pruned disappeared TV show %q (ID %d) from disk and database.", ss.Title, ss.SeriesID)
 						}
 					}

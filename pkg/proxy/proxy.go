@@ -31,17 +31,25 @@ type SyncCallback func() error
 // SeriesActivityCallback is a function signature for background series upstream refresh on playback activity.
 type SeriesActivityCallback func(seriesID int)
 
+// MovieRediscoveryCallback verifies or rediscovers a soft-deleted movie upstream and returns the resolved movie ID and base target URL.
+type MovieRediscoveryCallback func(movieID int) (resolvedMovieID int, baseTargetURL string, err error)
+
+// SeriesRediscoveryCallback verifies or rediscovers a soft-deleted series upstream and returns the resolved series ID.
+type SeriesRediscoveryCallback func(seriesID int) (resolvedSeriesID int, err error)
+
 // Server is the HTTP client playback handler (issues HTTP 302 redirects to Dispatcharr / streamcache).
 type Server struct {
-	cfg               *models.Config
-	database          *db.DB
-	onActivation      ActivationCallback
-	onMovieActivation MovieActivationCallback
-	onSync            SyncCallback
-	onSeriesActivity  SeriesActivityCallback
-	activeSeriesMu    sync.Mutex
-	activeSeries      map[int]chan struct{}
-	httpServer        *http.Server
+	cfg                 *models.Config
+	database            *db.DB
+	onActivation        ActivationCallback
+	onMovieActivation   MovieActivationCallback
+	onSync              SyncCallback
+	onSeriesActivity    SeriesActivityCallback
+	onMovieRediscovery  MovieRediscoveryCallback
+	onSeriesRediscovery SeriesRediscoveryCallback
+	activeSeriesMu      sync.Mutex
+	activeSeries        map[int]chan struct{}
+	httpServer          *http.Server
 }
 
 // NewServer creates a new HTTP client playback handler server.
@@ -95,6 +103,16 @@ func (s *Server) SetSyncCallback(cb SyncCallback) {
 // SetSeriesActivityCallback sets the callback function for activity-driven series upstream refresh.
 func (s *Server) SetSeriesActivityCallback(cb SeriesActivityCallback) {
 	s.onSeriesActivity = cb
+}
+
+// SetMovieRediscoveryCallback sets the callback function for on-demand rediscovery of soft-deleted movies on playback.
+func (s *Server) SetMovieRediscoveryCallback(cb MovieRediscoveryCallback) {
+	s.onMovieRediscovery = cb
+}
+
+// SetSeriesRediscoveryCallback sets the callback function for on-demand rediscovery of soft-deleted series on playback.
+func (s *Server) SetSeriesRediscoveryCallback(cb SeriesRediscoveryCallback) {
+	s.onSeriesRediscovery = cb
 }
 
 func (s *Server) handleSync(w http.ResponseWriter, r *http.Request) {
@@ -268,10 +286,31 @@ func (s *Server) handleMoviePlay(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 1. Query SQLite database for 302 target URL
+	// 1. Check if movie is currently soft-deleted (requires on-demand upstream verification/rediscovery)
 	targetURL := ""
 	if s.database != nil {
-		targetURL, _ = s.database.GetMovieTargetURL(movieID, variantKey)
+		if softDeleted, _ := s.database.IsMovieSoftDeleted(movieID); softDeleted {
+			if s.onMovieRediscovery == nil {
+				log.Printf("[Proxy] Movie %s (ID: %d) is soft-deleted and no rediscovery handler is registered. Rejecting playback.", rawID, movieID)
+				http.Error(w, "Movie is currently unavailable upstream", http.StatusBadGateway)
+				return
+			}
+			resolvedID, resolvedBaseURL, redErr := s.onMovieRediscovery(movieID)
+			if redErr != nil || resolvedID == 0 {
+				log.Printf("[Proxy] Movie %s (ID: %d) soft-deleted rediscovery failed: %v. Rejecting playback.", rawID, movieID, redErr)
+				http.Error(w, fmt.Sprintf("Movie is currently unavailable upstream: %v", redErr), http.StatusBadGateway)
+				return
+			}
+			movieID = resolvedID
+			if variantKey == "base" && resolvedBaseURL != "" {
+				targetURL = resolvedBaseURL
+			} else {
+				targetURL, _ = s.database.GetMovieTargetURL(movieID, variantKey)
+			}
+		} else {
+			// Fast path: query SQLite database for 302 target URL
+			targetURL, _ = s.database.GetMovieTargetURL(movieID, variantKey)
+		}
 	}
 
 	// 2. If target URL is missing or unactivated, trigger provider resolution callback
@@ -380,7 +419,25 @@ func (s *Server) handleSeriesPlay(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 1. Query SQLite database for 302 target URL
+	// 1. Check if series is currently soft-deleted (requires on-demand upstream verification/rediscovery)
+	if s.database != nil {
+		if softDeleted, _ := s.database.IsSeriesSoftDeleted(seriesID); softDeleted {
+			if s.onSeriesRediscovery == nil {
+				log.Printf("[Proxy] Series %s (ID: %d) is soft-deleted and no rediscovery handler is registered. Rejecting playback.", rawSeriesID, seriesID)
+				http.Error(w, "Series is currently unavailable upstream", http.StatusBadGateway)
+				return
+			}
+			resolvedID, redErr := s.onSeriesRediscovery(seriesID)
+			if redErr != nil || resolvedID == 0 {
+				log.Printf("[Proxy] Series %s (ID: %d) soft-deleted rediscovery failed: %v. Rejecting playback.", rawSeriesID, seriesID, redErr)
+				http.Error(w, fmt.Sprintf("Series is currently unavailable upstream: %v", redErr), http.StatusBadGateway)
+				return
+			}
+			seriesID = resolvedID
+		}
+	}
+
+	// 2. Query SQLite database for 302 target URL
 	targetURL := ""
 	if s.database != nil {
 		targetURL, _ = s.database.GetSeriesTargetURL(seriesID, seasonNum, epNum, variantKey)

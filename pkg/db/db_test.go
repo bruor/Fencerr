@@ -3,6 +3,7 @@ package db
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -384,7 +385,7 @@ func TestDeduplicateSupersededStatesAndBatchStageIDMigration(t *testing.T) {
 
 	// 1. Manually insert duplicate movie records simulating past ID re-assignment cycles
 	// Movie "Alone (2020)" with TMDB 509635 under IDs 1105078 and 1224326
-	now := time.Now()
+	now := formatDBTime(time.Now())
 	_, _ = d.conn.Exec(`INSERT INTO movie_state (movie_id, tmdb_id, title, year, folder_name, is_activated, last_checked_at) VALUES (1105078, '509635', 'Alone', 2020, 'Alone (2020)', 1, ?)`, now)
 	_, _ = d.conn.Exec(`INSERT INTO movie_state (movie_id, tmdb_id, title, year, folder_name, is_activated, last_checked_at) VALUES (1224326, '509635', 'Alone', 2020, 'Alone (2020) [tmdb-509635]', 0, ?)`, now)
 
@@ -972,12 +973,12 @@ func TestActivatedSeriesRefreshHelpers(t *testing.T) {
 	// 1002: Activated, last_refreshed_at = 5 hours ago
 	_ = d.UpsertInitialSeriesState(1002, "tmdb1002", "", "Show Two", 2024, "Show Two (2024)")
 	_ = d.SetSeriesActivated(1002, "tmdb1002", "Show Two")
-	_, _ = d.conn.Exec("UPDATE series_state SET last_refreshed_at = ? WHERE series_id = 1002", now.Add(-5*time.Hour))
+	_ = d.SetSeriesLastRefreshedForTest(1002, now.Add(-5*time.Hour))
 
 	// 1003: Activated, last_refreshed_at = 10 minutes ago
 	_ = d.UpsertInitialSeriesState(1003, "tmdb1003", "", "Show Three", 2024, "Show Three (2024)")
 	_ = d.SetSeriesActivated(1003, "tmdb1003", "Show Three")
-	_, _ = d.conn.Exec("UPDATE series_state SET last_refreshed_at = ? WHERE series_id = 1003", now.Add(-10*time.Minute))
+	_ = d.SetSeriesLastRefreshedForTest(1003, now.Add(-10*time.Minute))
 
 	// 1004: Unactivated
 	_ = d.UpsertInitialSeriesState(1004, "tmdb1004", "", "Show Four", 2024, "Show Four (2024)")
@@ -1007,6 +1008,178 @@ func TestActivatedSeriesRefreshHelpers(t *testing.T) {
 	}
 	if d.IsSeriesDueForActivityRefresh(1004, 30*time.Minute) {
 		t.Errorf("Unactivated series 1004 should NOT be due for activity refresh")
+	}
+}
+
+func TestActivatedMovieSoftDeletePurgeAndReappearanceConsistency(t *testing.T) {
+	d, err := Open(filepath.Join(t.TempDir(), "test_split_brain.db"))
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer d.Close()
+
+	// 1. Activated movie with empty folder_name (e.g. direct playback) + multiple variants
+	_ = d.SetMovieActivated(1447440, "1153576", "Street Fighter (2026)")
+	_ = d.SaveStreamVariant(&StreamVariant{ItemID: 1447440, ItemType: "movie", VariantKey: "base", TargetURL: "http://dispatcharr/base"})
+	_ = d.SaveStreamVariant(&StreamVariant{ItemID: 1447440, ItemType: "movie", VariantKey: "4k", TargetURL: "http://dispatcharr/4k"})
+
+	// SetMovieActivated on an existing row must NOT bump last_checked_at
+	oldChecked := time.Now().Add(-48 * time.Hour)
+	_, _ = d.conn.Exec(`UPDATE movie_state SET last_checked_at = ? WHERE movie_id = 1447440`, formatDBTime(oldChecked))
+	_ = d.SetMovieActivated(1447440, "1153576", "Street Fighter (2026)")
+	mst, _ := d.GetMovieState(1447440)
+	if mst == nil || mst.LastCheckedAt == nil || !mst.LastCheckedAt.Equal(oldChecked.UTC()) {
+		t.Fatalf("Expected SetMovieActivated not to overwrite last_checked_at (%v), got %v", oldChecked.UTC(), mst.LastCheckedAt)
+	}
+
+	softPath := "/data/strm/Movies/Street Fighter (2026) [tmdbid=1153576]"
+	if inserted, sErr := d.SoftDeleteItem(softPath, "movie"); sErr != nil || !inserted {
+		t.Fatalf("SoftDeleteItem failed: inserted=%v err=%v", inserted, sErr)
+	}
+	if sd, err := d.IsMovieSoftDeleted(1447440); err != nil || !sd {
+		t.Fatalf("Expected IsMovieSoftDeleted=true for 1447440, got %v (err=%v)", sd, err)
+	}
+
+	// 2. PurgeExpiredSoftDeletedItem must clean movie_state + all stream_variants + soft_deleted_items atomically even when folder_name was empty
+	if err := d.PurgeExpiredSoftDeletedItem(softPath); err != nil {
+		t.Fatalf("PurgeExpiredSoftDeletedItem failed: %v", err)
+	}
+	if st, _ := d.GetMovieState(1447440); st != nil {
+		t.Errorf("Expected movie_state 1447440 to be deleted on purge, got %+v", st)
+	}
+	if vars, _ := d.GetMovieStreamVariants(1447440); len(vars) != 0 {
+		t.Errorf("Expected all stream_variants for 1447440 to be deleted on purge, got %d", len(vars))
+	}
+	if cnt, _ := d.GetPendingSoftDeletedCount(); cnt != 0 {
+		t.Errorf("Expected 0 soft_deleted_items after purge, got %d", cnt)
+	}
+
+	// 3. Reappearance under a NEW movie_id transfers stream_variants, preserves activation, and clears soft_deleted_items
+	_ = d.UpsertInitialMovieState(2001, "998877", "", "Reappearing Film", 2026, "Reappearing Film (2026) [tmdbid=998877]")
+	_ = d.SetMovieActivated(2001, "998877", "Reappearing Film")
+	_ = d.SaveStreamVariant(&StreamVariant{ItemID: 2001, ItemType: "movie", VariantKey: "base", TargetURL: "http://dispatcharr/reappear-base"})
+	_ = d.SaveStreamVariant(&StreamVariant{ItemID: 2001, ItemType: "movie", VariantKey: "4k", TargetURL: "http://dispatcharr/reappear-4k"})
+	_, _ = d.SoftDeleteItem("/data/strm/Movies/Reappearing Film (2026) [tmdbid=998877]", "movie")
+
+	if err := d.BatchStageMovies([]models.Movie{{ID: 2002, Name: "Reappearing Film", Year: 2026, TMDBID: "998877"}}); err != nil {
+		t.Fatalf("BatchStageMovies migration failed: %v", err)
+	}
+	if oldSt, _ := d.GetMovieState(2001); oldSt != nil {
+		t.Errorf("Expected old movie_state 2001 to be superseded")
+	}
+	newSt, _ := d.GetMovieState(2002)
+	if newSt == nil || !newSt.IsActivated {
+		t.Fatalf("Expected new movie_state 2002 to preserve activation, got %+v", newSt)
+	}
+	if vars, _ := d.GetMovieStreamVariants(2002); len(vars) != 2 {
+		t.Errorf("Expected 2 stream_variants transferred to movie 2002, got %d", len(vars))
+	}
+	if cnt, _ := d.GetPendingSoftDeletedCount(); cnt != 0 {
+		t.Errorf("Expected soft_deleted_items cleared on reappearance, got %d", cnt)
+	}
+
+	// 4. Same ID migration + stream_variants transfer for BatchStageSeries
+	_ = d.UpsertInitialSeriesState(3001, "554433", "", "Reappearing Show", 2026, "Reappearing Show (2026) [tmdbid=554433]")
+	_ = d.SetSeriesActivated(3001, "554433", "Reappearing Show")
+	_ = d.SaveStreamVariant(&StreamVariant{ItemID: 3001, ItemType: "series", SeasonNum: 1, EpisodeNum: 1, VariantKey: "base", TargetURL: "http://dispatcharr/ep1"})
+	_, _ = d.SoftDeleteItem("/data/strm/TV Shows/Reappearing Show (2026) [tmdbid=554433]", "series")
+
+	if err := d.BatchStageSeries([]models.Series{{ID: 3002, Name: "Reappearing Show", Year: 2026, TMDBID: "554433"}}); err != nil {
+		t.Fatalf("BatchStageSeries migration failed: %v", err)
+	}
+	if url, _ := d.GetSeriesTargetURL(3002, 1, 1, "base"); url != "http://dispatcharr/ep1" {
+		t.Errorf("Expected series stream_variant transferred to 3002, got %q", url)
+	}
+	if cnt, _ := d.GetPendingSoftDeletedCount(); cnt != 0 {
+		t.Errorf("Expected series soft_deleted_items cleared on reappearance, got %d", cnt)
+	}
+}
+
+func TestTimestampNormalizationAndMonotonicComparisons(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "test_timestamps.db")
+	d, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+
+	// Inject legacy Go time.Time.String() formats with monotonic clock suffixes & different TZ offsets
+	_, err = d.conn.Exec(`
+		INSERT INTO movie_state (movie_id, tmdb_id, title, year, folder_name, is_activated, activated_at, last_checked_at)
+		VALUES (1447440, '1153576', 'Street Fighter (2026)', 2026, 'Street Fighter (2026) [tmdbid=1153576]', 1,
+			'2026-11-16 22:06:26.016975954 -0500 EST m=+16358.712973575',
+			'2026-11-25 09:35:24.658613127 -0500 EST m=+748897.354610699')
+	`)
+	if err != nil {
+		t.Fatalf("Failed to insert legacy movie_state: %v", err)
+	}
+	_, err = d.conn.Exec(`
+		INSERT INTO soft_deleted_items (item_path, item_type, soft_deleted_at)
+		VALUES ('/data/strm/Movies/Expired Legacy (2020)', 'movie', '2020-01-01 00:00:00 -0500 EST m=+123.456')
+	`)
+	if err != nil {
+		t.Fatalf("Failed to insert legacy soft_deleted_items: %v", err)
+	}
+	d.Close()
+
+	// Reopening DB triggers normalizeLegacyTimestamps()
+	d, err = Open(dbPath)
+	if err != nil {
+		t.Fatalf("Reopen failed: %v", err)
+	}
+	defer d.Close()
+
+	var rawChecked, rawSoft string
+	_ = d.conn.QueryRow(`SELECT CAST(last_checked_at AS TEXT) FROM movie_state WHERE movie_id = 1447440`).Scan(&rawChecked)
+	_ = d.conn.QueryRow(`SELECT CAST(soft_deleted_at AS TEXT) FROM soft_deleted_items WHERE item_path = '/data/strm/Movies/Expired Legacy (2020)'`).Scan(&rawSoft)
+
+	if strings.Contains(rawChecked, "m=") || !strings.HasSuffix(rawChecked, "+00:00") {
+		t.Errorf("Expected normalized UTC last_checked_at without m=+, got %q", rawChecked)
+	}
+	if rawSoft != "2020-01-01 05:00:00.000000000+00:00" {
+		t.Errorf("Expected normalized UTC 2020-01-01 05:00:00.000000000+00:00, got %q", rawSoft)
+	}
+
+	expired, err := d.GetExpiredSoftDeletedItems(7)
+	if err != nil || len(expired) != 1 {
+		t.Errorf("Expected 1 expired soft-deleted item, got %v (err=%v)", expired, err)
+	}
+
+	cutoff := time.Date(2026, 11, 25, 14, 35, 25, 0, time.UTC) // 1s after 09:35:24 EST
+	stale, err := d.GetStaleMovieStates(cutoff)
+	if err != nil || len(stale) != 1 || stale[0].MovieID != 1447440 {
+		t.Errorf("Expected 1447440 in GetStaleMovieStates, got %+v (err=%v)", stale, err)
+	}
+}
+
+func TestDeduplicateSupersededStatesPreservesPendingGraceTimers(t *testing.T) {
+	d, err := Open(filepath.Join(t.TempDir(), "test_dedup_preserve.db"))
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer d.Close()
+
+	tOld := formatDBTime(time.Now().Add(-72 * time.Hour))
+	tSoft := formatDBTime(time.Now().Add(-68 * time.Hour))
+	tNew := formatDBTime(time.Now().Add(-1 * time.Hour))
+
+	// Movie A: genuinely soft-deleted (last_checked_at < soft_deleted_at) -> MUST be preserved across startup
+	_, _ = d.conn.Exec(`INSERT INTO movie_state (movie_id, tmdb_id, title, year, folder_name, is_activated, last_checked_at) VALUES (1, '101', 'Gone Movie', 2026, 'Gone Movie (2026) [tmdbid=101]', 1, ?)`, tOld)
+	_, _ = d.conn.Exec(`INSERT INTO soft_deleted_items (item_path, item_type, soft_deleted_at) VALUES ('/data/strm/Movies/Gone Movie (2026) [tmdbid=101]', 'movie', ?)`, tSoft)
+
+	// Movie B: re-checked after soft-deletion (last_checked_at > soft_deleted_at) -> MUST be pruned on startup
+	_, _ = d.conn.Exec(`INSERT INTO movie_state (movie_id, tmdb_id, title, year, folder_name, is_activated, last_checked_at) VALUES (2, '102', 'Back Movie', 2026, 'Back Movie (2026) [tmdbid=102]', 1, ?)`, tNew)
+	_, _ = d.conn.Exec(`INSERT INTO soft_deleted_items (item_path, item_type, soft_deleted_at) VALUES ('/data/strm/Movies/Back Movie (2026) [tmdbid=102]', 'movie', ?)`, tSoft)
+
+	if _, err := d.DeduplicateSupersededStates(); err != nil {
+		t.Fatalf("DeduplicateSupersededStates failed: %v", err)
+	}
+
+	sdMap, _ := d.GetSoftDeletedPathsMap()
+	if !sdMap["/data/strm/Movies/Gone Movie (2026) [tmdbid=101]"] {
+		t.Errorf("Expected genuine pending soft-deleted item to be preserved across DeduplicateSupersededStates")
+	}
+	if sdMap["/data/strm/Movies/Back Movie (2026) [tmdbid=102]"] {
+		t.Errorf("Expected re-checked item to be pruned from soft_deleted_items")
 	}
 }
 

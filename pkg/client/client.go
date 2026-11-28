@@ -92,6 +92,25 @@ func (c *Client) doRequest(ctx context.Context, method, path string, query url.V
 	return resp, nil
 }
 
+// decodePaginatedOrArray decodes either a DRF paginated object {"results": [...]} or a raw JSON array [...].
+func decodePaginatedOrArray[T any](bodyBytes []byte) (*models.PaginatedResponse[T], error) {
+	var paginated models.PaginatedResponse[T]
+	if err := json.Unmarshal(bodyBytes, &paginated); err == nil && paginated.Results != nil {
+		return &paginated, nil
+	}
+
+	var list []T
+	if err := json.Unmarshal(bodyBytes, &list); err == nil {
+		return &models.PaginatedResponse[T]{
+			Count:   len(list),
+			Next:    nil,
+			Results: list,
+		}, nil
+	}
+
+	return nil, fmt.Errorf("unexpected JSON payload")
+}
+
 // FetchMoviePage retrieves movies from GET /api/vod/movies/ supporting both paginated and raw array responses.
 func (c *Client) FetchMoviePage(ctx context.Context, page, pageSize int) (*models.PaginatedResponse[models.Movie], error) {
 	query := url.Values{}
@@ -115,20 +134,9 @@ func (c *Client) FetchMoviePage(ctx context.Context, page, pageSize int) (*model
 		return nil, fmt.Errorf("failed to read movie page body: %w", err)
 	}
 
-	// 1. Try decoding as paginated object {"results": [...]}
-	var paginated models.PaginatedResponse[models.Movie]
-	if err := json.Unmarshal(bodyBytes, &paginated); err == nil && paginated.Results != nil {
-		return &paginated, nil
-	}
-
-	// 2. Try decoding as direct JSON array [...]
-	var list []models.Movie
-	if err := json.Unmarshal(bodyBytes, &list); err == nil {
-		return &models.PaginatedResponse[models.Movie]{
-			Count:   len(list),
-			Next:    nil,
-			Results: list,
-		}, nil
+	parsed, err := decodePaginatedOrArray[models.Movie](bodyBytes)
+	if err == nil {
+		return parsed, nil
 	}
 
 	snippet := string(bodyBytes)
@@ -137,6 +145,33 @@ func (c *Client) FetchMoviePage(ctx context.Context, page, pageSize int) (*model
 	}
 	log.Printf("[Client] Error: /api/vod/movies/ page %d returned invalid JSON (%d bytes): %s", page, len(bodyBytes), snippet)
 	return nil, fmt.Errorf("failed to parse /api/vod/movies/ page %d response (%d bytes): %s", page, len(bodyBytes), snippet)
+}
+
+// SearchMovies queries GET /api/vod/movies/?search=... for matching movies.
+func (c *Client) SearchMovies(ctx context.Context, searchQuery string) ([]models.Movie, error) {
+	query := url.Values{}
+	query.Set("search", searchQuery)
+	query.Set("page_size", "25")
+	if c.excludeAdult {
+		query.Set("is_adult", "false")
+	}
+
+	resp, err := c.doRequest(ctx, http.MethodGet, "/api/vod/movies/", query)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	bodyBytes, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read movie search body: %w", err)
+	}
+
+	parsed, err := decodePaginatedOrArray[models.Movie](bodyBytes)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse movie search response: %w", err)
+	}
+	return parsed.Results, nil
 }
 
 // FetchSingleMovie retrieves a single movie by ID via GET /api/vod/movies/{id}/
@@ -229,20 +264,9 @@ func (c *Client) FetchSeriesPage(ctx context.Context, page, pageSize int) (*mode
 		return nil, fmt.Errorf("failed to read series page body: %w", err)
 	}
 
-	// 1. Try decoding as paginated object {"results": [...]}
-	var paginated models.PaginatedResponse[models.Series]
-	if err := json.Unmarshal(bodyBytes, &paginated); err == nil && paginated.Results != nil {
-		return &paginated, nil
-	}
-
-	// 2. Try decoding as direct JSON array [...]
-	var list []models.Series
-	if err := json.Unmarshal(bodyBytes, &list); err == nil {
-		return &models.PaginatedResponse[models.Series]{
-			Count:   len(list),
-			Next:    nil,
-			Results: list,
-		}, nil
+	parsed, err := decodePaginatedOrArray[models.Series](bodyBytes)
+	if err == nil {
+		return parsed, nil
 	}
 
 	snippet := string(bodyBytes)
@@ -251,6 +275,30 @@ func (c *Client) FetchSeriesPage(ctx context.Context, page, pageSize int) (*mode
 	}
 	log.Printf("[Client] Error: /api/vod/series/ page %d returned invalid JSON (%d bytes): %s", page, len(bodyBytes), snippet)
 	return nil, fmt.Errorf("failed to parse /api/vod/series/ page %d response (%d bytes): %s", page, len(bodyBytes), snippet)
+}
+
+// SearchSeries queries GET /api/vod/series/?search=... for matching TV series.
+func (c *Client) SearchSeries(ctx context.Context, searchQuery string) ([]models.Series, error) {
+	query := url.Values{}
+	query.Set("search", searchQuery)
+	query.Set("page_size", "25")
+
+	resp, err := c.doRequest(ctx, http.MethodGet, "/api/vod/series/", query)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	bodyBytes, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read series search body: %w", err)
+	}
+
+	parsed, err := decodePaginatedOrArray[models.Series](bodyBytes)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse series search response: %w", err)
+	}
+	return parsed.Results, nil
 }
 
 // FetchSingleSeries retrieves a single series by ID via GET /api/vod/series/{id}/

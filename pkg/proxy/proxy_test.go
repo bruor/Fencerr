@@ -767,6 +767,94 @@ func TestSeriesPlayWithNextURLSequentialOrdering(t *testing.T) {
 	}
 }
 
+func TestSoftDeletedMovieAndSeriesPlaybackRediscovery(t *testing.T) {
+	database, err := db.Open(filepath.Join(t.TempDir(), "proxy_rediscovery.db"))
+	if err != nil {
+		t.Fatalf("Failed to open DB: %v", err)
+	}
+	defer database.Close()
+
+	// Seed an activated, soft-deleted movie (ID 1447440) and activated, soft-deleted series (ID 8001)
+	_ = database.UpsertInitialMovieState(1447440, "1153576", "", "Street Fighter", 2026, "Street Fighter (2026) [tmdbid=1153576]")
+	_ = database.SetMovieActivated(1447440, "1153576", "Street Fighter")
+	_ = database.SaveStreamVariant(&db.StreamVariant{
+		ItemID: 1447440, ItemType: "movie", VariantKey: "base", TargetURL: "http://dispatcharr/stale-movie-uuid",
+	})
+	_, _ = database.SoftDeleteItem("/data/strm/Movies/Street Fighter (2026) [tmdbid=1153576]", "movie")
+
+	_ = database.UpsertInitialSeriesState(8001, "88001", "", "Test Show", 2026, "Test Show (2026) [tmdbid=88001]")
+	_ = database.SetSeriesActivated(8001, "88001", "Test Show")
+	_ = database.SaveStreamVariant(&db.StreamVariant{
+		ItemID: 8001, ItemType: "series", SeasonNum: 1, EpisodeNum: 1, VariantKey: "base", TargetURL: "http://dispatcharr/stale-ep-uuid",
+	})
+	_, _ = database.SoftDeleteItem("/data/strm/TV Shows/Test Show (2026) [tmdbid=88001]", "series")
+
+	// Also seed a normal active movie (not soft-deleted) to confirm fast path does NOT trigger rediscovery
+	_ = database.UpsertInitialMovieState(555, "555", "", "Normal Movie", 2025, "Normal Movie (2025) [tmdbid=555]")
+	_ = database.SaveStreamVariant(&db.StreamVariant{
+		ItemID: 555, ItemType: "movie", VariantKey: "base", TargetURL: "http://dispatcharr/normal-uuid",
+	})
+
+	cfg := &models.Config{Port: 8080}
+	srv := NewServer(cfg, database, nil)
+	defer func() { _ = srv.Stop(context.Background()) }()
+
+	movieRediscoverCalls := 0
+	allowRecover := false
+	srv.SetMovieRediscoveryCallback(func(mid int) (int, string, error) {
+		movieRediscoverCalls++
+		if !allowRecover {
+			return 0, "", fmt.Errorf("not found upstream")
+		}
+		_ = database.SaveStreamVariant(&db.StreamVariant{
+			ItemID: 1500000, ItemType: "movie", VariantKey: "base", TargetURL: "http://dispatcharr/fresh-movie-uuid",
+		})
+		return 1500000, "http://dispatcharr/fresh-movie-uuid", nil
+	})
+	srv.SetSeriesRediscoveryCallback(func(sid int) (int, error) {
+		_ = database.SaveStreamVariant(&db.StreamVariant{
+			ItemID: 8002, ItemType: "series", SeasonNum: 1, EpisodeNum: 1, VariantKey: "base", TargetURL: "http://dispatcharr/fresh-ep-uuid",
+		})
+		return 8002, nil
+	})
+
+	// 1. Normal movie skips rediscovery completely
+	req := httptest.NewRequest("GET", "/play/movie/tmdb:555", nil)
+	rec := httptest.NewRecorder()
+	srv.httpServer.Handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "http://dispatcharr/normal-uuid" {
+		t.Fatalf("Expected fast-path 302 for normal movie, got %d (%q)", rec.Code, rec.Header().Get("Location"))
+	}
+	if movieRediscoverCalls != 0 {
+		t.Errorf("Expected 0 rediscovery calls for normal movie, got %d", movieRediscoverCalls)
+	}
+
+	// 2. Soft-deleted movie failing rediscovery returns 502 instead of redirecting to stale UUID
+	req = httptest.NewRequest("GET", "/play/movie/tmdb:1153576", nil)
+	rec = httptest.NewRecorder()
+	srv.httpServer.Handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadGateway {
+		t.Errorf("Expected 502 Bad Gateway when soft-deleted movie rediscovery fails, got %d", rec.Code)
+	}
+
+	// 3. Soft-deleted movie succeeding rediscovery returns 302 to fresh URL
+	allowRecover = true
+	req = httptest.NewRequest("GET", "/play/movie/tmdb:1153576", nil)
+	rec = httptest.NewRecorder()
+	srv.httpServer.Handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "http://dispatcharr/fresh-movie-uuid" {
+		t.Errorf("Expected 302 to fresh movie URL on rediscovery, got %d (%q)", rec.Code, rec.Header().Get("Location"))
+	}
+
+	// 4. Soft-deleted series succeeding rediscovery returns 302 to fresh episode URL
+	req = httptest.NewRequest("GET", "/play/series/tmdb:88001/1/1", nil)
+	rec = httptest.NewRecorder()
+	srv.httpServer.Handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "http://dispatcharr/fresh-ep-uuid" {
+		t.Errorf("Expected 302 to fresh series episode URL on rediscovery, got %d (%q)", rec.Code, rec.Header().Get("Location"))
+	}
+}
+
 
 
 

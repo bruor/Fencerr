@@ -1624,6 +1624,104 @@ func TestAdultContentEnabled(t *testing.T) {
 	}
 }
 
+func TestStageCatalogDeltaActivatedMovieSoftDeleteAndRediscovery(t *testing.T) {
+	tempDir := t.TempDir()
+	database, err := db.Open(filepath.Join(tempDir, "test_rediscovery.db"))
+	if err != nil {
+		t.Fatalf("Failed to open DB: %v", err)
+	}
+	defer database.Close()
+
+	// Seed activated movie 1447440 and activated series 9001
+	_ = database.UpsertInitialMovieState(1447440, "1153576", "", "Street Fighter", 2026, "Street Fighter (2026) [tmdbid=1153576]")
+	_ = database.SetMovieActivated(1447440, "1153576", "Street Fighter")
+	_ = database.SaveStreamVariant(&db.StreamVariant{
+		ItemID: 1447440, ItemType: "movie", VariantKey: "base", TargetURL: "http://dispatcharr/proxy/vod/movie/old-uuid", StreamID: "349525",
+	})
+	_ = database.UpsertInitialSeriesState(9001, "99001", "", "Missing Show", 2026, "Missing Show (2026) [tmdbid=99001]")
+	_ = database.SetSeriesActivated(9001, "99001", "Missing Show")
+
+	mode := "missing"
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/api/vod/movies/" && r.URL.Query().Get("search") != "":
+			if mode == "missing" {
+				_, _ = w.Write([]byte(`{"count": 0, "results": []}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"count": 1, "results": [{"id": 1500000, "name": "Street Fighter", "year": 2026, "tmdb_id": "1153576", "uuid": "new-uuid"}]}`))
+		case r.URL.Path == "/api/vod/movies/":
+			_, _ = w.Write([]byte(`{"count": 1, "results": [{"id": 1, "name": "Other Film", "year": 2024, "tmdb_id": "1"}]}`))
+		case r.URL.Path == "/api/vod/series/":
+			_, _ = w.Write([]byte(`{"count": 1, "results": [{"id": 2, "name": "Other Show", "year": 2024, "tmdb_id": "2"}]}`))
+		case r.URL.Path == "/api/vod/movies/1447440/":
+			w.WriteHeader(http.StatusNotFound)
+		case r.URL.Path == "/api/vod/movies/1500000/":
+			_, _ = w.Write([]byte(`{"id": 1500000, "name": "Street Fighter", "year": 2026, "tmdb_id": "1153576", "uuid": "new-uuid"}`))
+		case r.URL.Path == "/api/vod/movies/1500000/providers/":
+			_, _ = w.Write([]byte(`[{"id": 10, "stream_id": "888", "container_extension": "mkv"}]`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	cfg := &models.Config{
+		DispatcharrURL:     ts.URL,
+		APIKey:             "test-key",
+		OutputDir:          tempDir,
+		RetentionGraceDays: 7,
+		URL:                "http://localhost:9199",
+	}
+	s := NewSyncer(cfg, client.NewClient(ts.URL, "test-key"), database)
+
+	// 1. Catalog delta marks missing activated movie & series as soft-deleted while keeping is_activated=1
+	if err := s.StageCatalogDelta(context.Background()); err != nil {
+		t.Fatalf("StageCatalogDelta failed: %v", err)
+	}
+	if sd, _ := database.IsMovieSoftDeleted(1447440); !sd {
+		t.Fatalf("Expected movie 1447440 to be soft-deleted")
+	}
+	if mst, _ := database.GetMovieState(1447440); mst == nil || !mst.IsActivated {
+		t.Fatalf("Expected movie 1447440 to preserve is_activated=1 during grace window, got %+v", mst)
+	}
+	// Soft-deleted activated series must be excluded from upstream refresh sweeps
+	due, _ := database.GetActivatedSeriesDueForRefresh(1 * time.Minute)
+	for _, id := range due {
+		if id == 9001 {
+			t.Errorf("Soft-deleted series 9001 should not be returned by GetActivatedSeriesDueForRefresh")
+		}
+	}
+
+	// 2. While still missing upstream, RediscoverAndActivateMovie fails cleanly and preserves soft_deleted_items
+	if _, _, rErr := s.RediscoverAndActivateMovie(context.Background(), 1447440); rErr == nil {
+		t.Errorf("Expected RediscoverAndActivateMovie to fail when movie is missing upstream")
+	}
+	if sd, _ := database.IsMovieSoftDeleted(1447440); !sd {
+		t.Errorf("Expected movie 1447440 to remain in soft_deleted_items while missing")
+	}
+
+	// 3. Movie reappears in Dispatcharr under new ID 1500000 -> RediscoverAndActivateMovie migrates state, variants, and clears soft_deleted_items
+	mode = "reappeared"
+	newID, targetURL, rErr := s.RediscoverAndActivateMovie(context.Background(), 1447440)
+	if rErr != nil {
+		t.Fatalf("Expected RediscoverAndActivateMovie to succeed after reappearance, got err: %v", rErr)
+	}
+	if newID != 1500000 || !strings.Contains(targetURL, "new-uuid") {
+		t.Errorf("Expected resolved ID 1500000 and new-uuid targetURL, got (%d, %q)", newID, targetURL)
+	}
+	if oldSt, _ := database.GetMovieState(1447440); oldSt != nil {
+		t.Errorf("Expected old movie_state 1447440 to be superseded")
+	}
+	if newSt, _ := database.GetMovieState(1500000); newSt == nil || !newSt.IsActivated {
+		t.Errorf("Expected new movie_state 1500000 to be activated, got %+v", newSt)
+	}
+	if sd, _ := database.IsMovieSoftDeleted(1500000); sd {
+		t.Errorf("Expected rediscovered movie 1500000 to be cleared from soft_deleted_items")
+	}
+}
+
 
 
 

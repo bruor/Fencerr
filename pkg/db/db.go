@@ -6,6 +6,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -221,7 +222,124 @@ func (d *DB) initSchema() error {
 		_, _ = d.conn.Exec(m) // Ignore error if column already exists
 	}
 
+	if err := d.normalizeLegacyTimestamps(); err != nil {
+		log.Printf("[DB] Warning normalizing legacy timestamps: %v", err)
+	}
+
 	return nil
+}
+
+const dbTimeFormat = "2006-01-02 15:04:05.000000000-07:00"
+
+// formatDBTime serializes time.Time in canonical fixed-width UTC without Go's monotonic clock suffix.
+func formatDBTime(t time.Time) string {
+	return t.UTC().Format(dbTimeFormat)
+}
+
+func formatNullableDBTime(t time.Time) any {
+	if t.IsZero() {
+		return nil
+	}
+	return formatDBTime(t)
+}
+
+var legacyParseFormats = []string{
+	dbTimeFormat,
+	"2006-01-02 15:04:05.999999999-07:00",
+	"2006-01-02T15:04:05.999999999-07:00",
+	time.RFC3339Nano,
+	time.RFC3339,
+	"2006-01-02 15:04:05.999999999 -0700 MST",
+	"2006-01-02 15:04:05 -0700 MST",
+	"2006-01-02 15:04:05.999999999",
+	"2006-01-02T15:04:05.999999999",
+	"2006-01-02 15:04:05",
+}
+
+func parseDBTimeString(raw string) (time.Time, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}, false
+	}
+	if idx := strings.Index(s, " m="); idx > 0 {
+		s = strings.TrimSpace(s[:idx])
+	}
+	for _, layout := range legacyParseFormats {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.UTC(), true
+		}
+	}
+	return time.Time{}, false
+}
+
+// normalizeLegacyTimestamps converts legacy Go time.Time.String() values (with local offsets / monotonic suffixes)
+// into canonical fixed-width UTC strings so SQLite lexicographical comparisons remain accurate.
+func (d *DB) normalizeLegacyTimestamps() error {
+	targets := []struct {
+		table string
+		col   string
+	}{
+		{"series_state", "activated_at"},
+		{"series_state", "last_checked_at"},
+		{"series_state", "last_refreshed_at"},
+		{"series_state", "dispatcharr_updated_at"},
+		{"movie_state", "activated_at"},
+		{"movie_state", "last_checked_at"},
+		{"stream_variants", "updated_at"},
+		{"stream_variants", "last_tapped_at"},
+		{"soft_deleted_items", "soft_deleted_at"},
+		{"sync_queue", "created_at"},
+		{"sync_queue", "updated_at"},
+	}
+
+	tx, err := d.conn.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	for _, target := range targets {
+		selectQ := fmt.Sprintf(
+			`SELECT rowid, CAST(%s AS TEXT) FROM %s WHERE %s IS NOT NULL AND CAST(%s AS TEXT) != '' AND CAST(%s AS TEXT) NOT LIKE '____-__-__ __:__:__._________+00:00'`,
+			target.col, target.table, target.col, target.col, target.col,
+		)
+		rows, qErr := tx.Query(selectQ)
+		if qErr != nil {
+			return qErr
+		}
+		type rowVal struct {
+			rowid int64
+			val   string
+		}
+		var updates []rowVal
+		for rows.Next() {
+			var rid int64
+			var raw sql.NullString
+			if sErr := rows.Scan(&rid, &raw); sErr == nil && raw.Valid {
+				if parsed, ok := parseDBTimeString(raw.String); ok {
+					updates = append(updates, rowVal{rowid: rid, val: formatDBTime(parsed)})
+				}
+			}
+		}
+		rows.Close()
+
+		if len(updates) == 0 {
+			continue
+		}
+		updStmt, pErr := tx.Prepare(fmt.Sprintf(`UPDATE %s SET %s = ? WHERE rowid = ?`, target.table, target.col))
+		if pErr != nil {
+			return pErr
+		}
+		for _, u := range updates {
+			if _, uErr := updStmt.Exec(u.val, u.rowid); uErr != nil {
+				updStmt.Close()
+				return uErr
+			}
+		}
+		updStmt.Close()
+	}
+
+	return tx.Commit()
 }
 
 // --- Series State Queries ---
@@ -266,7 +384,7 @@ func (d *DB) GetSeriesState(seriesID int) (*SeriesState, error) {
 
 // UpsertInitialSeriesState records title, tmdbID, imdbID, year, folderName during Pass 1 without altering activation state.
 func (d *DB) UpsertInitialSeriesState(seriesID int, tmdbID, imdbID, title string, year int, folderName string) error {
-	now := time.Now()
+	now := formatDBTime(time.Now())
 	query := `
 	INSERT INTO series_state (series_id, tmdb_id, imdb_id, title, year, folder_name, is_activated, last_checked_at)
 	VALUES (?, ?, ?, ?, ?, ?, 0, ?)
@@ -282,7 +400,15 @@ func (d *DB) UpsertInitialSeriesState(seriesID int, tmdbID, imdbID, title string
 			WHEN series_state.folder_name != '' THEN series_state.folder_name
 			ELSE EXCLUDED.folder_name 
 		END,
-		last_checked_at = EXCLUDED.last_checked_at;
+		last_checked_at = CASE
+			WHEN EXISTS (
+				SELECT 1 FROM soft_deleted_items s
+				WHERE s.item_type = 'series'
+				  AND series_state.folder_name != ''
+				  AND (s.item_path = series_state.folder_name OR s.item_path LIKE '%/' || series_state.folder_name)
+			) THEN series_state.last_checked_at
+			ELSE EXCLUDED.last_checked_at
+		END;
 	`
 	_, err := d.conn.Exec(query, seriesID, tmdbID, imdbID, title, year, folderName, now)
 	return err
@@ -290,7 +416,7 @@ func (d *DB) UpsertInitialSeriesState(seriesID int, tmdbID, imdbID, title string
 
 // SetSeriesActivated marks a series as activated by the user and records the activation timestamp.
 func (d *DB) SetSeriesActivated(seriesID int, tmdbID, title string) error {
-	now := time.Now()
+	now := formatDBTime(time.Now())
 	query := `
 	INSERT INTO series_state (series_id, tmdb_id, title, is_activated, activated_at, last_checked_at)
 	VALUES (?, ?, ?, 1, ?, ?)
@@ -298,8 +424,7 @@ func (d *DB) SetSeriesActivated(seriesID int, tmdbID, title string) error {
 		is_activated = 1,
 		tmdb_id = CASE WHEN EXCLUDED.tmdb_id != '' THEN EXCLUDED.tmdb_id ELSE series_state.tmdb_id END,
 		title = CASE WHEN EXCLUDED.title != '' THEN EXCLUDED.title ELSE series_state.title END,
-		activated_at = COALESCE(series_state.activated_at, EXCLUDED.activated_at),
-		last_checked_at = EXCLUDED.last_checked_at;
+		activated_at = COALESCE(series_state.activated_at, EXCLUDED.activated_at);
 	`
 	_, err := d.conn.Exec(query, seriesID, tmdbID, title, now, now)
 	return err
@@ -372,7 +497,7 @@ func (d *DB) GetAllSeriesStates() ([]*SeriesState, error) {
 
 // UpdateSeriesMetadata updates status, episode count, next air date, and last_modified timestamp for a series.
 func (d *DB) UpdateSeriesMetadata(seriesID int, status string, epCount int, nextAirDate string, lastModified int64) error {
-	now := time.Now()
+	now := formatDBTime(time.Now())
 	query := `
 	UPDATE series_state SET
 		status = ?,
@@ -388,11 +513,8 @@ func (d *DB) UpdateSeriesMetadata(seriesID int, status string, epCount int, next
 
 // MarkSeriesRefreshed updates the scan/refresh timestamps and episode count for an activated series.
 func (d *DB) MarkSeriesRefreshed(seriesID int, epCount int, dispatcharrUpdatedAt time.Time) error {
-	now := time.Now()
-	var dispUpdated any = nil
-	if !dispatcharrUpdatedAt.IsZero() {
-		dispUpdated = dispatcharrUpdatedAt
-	}
+	now := formatDBTime(time.Now())
+	dispUpdated := formatNullableDBTime(dispatcharrUpdatedAt)
 	query := `
 	UPDATE series_state SET
 		last_refreshed_at = ?,
@@ -406,7 +528,7 @@ func (d *DB) MarkSeriesRefreshed(seriesID int, epCount int, dispatcharrUpdatedAt
 
 // SetSeriesLastRefreshedForTest overrides the last_refreshed_at timestamp for testing purposes.
 func (d *DB) SetSeriesLastRefreshedForTest(seriesID int, t time.Time) error {
-	_, err := d.conn.Exec("UPDATE series_state SET last_refreshed_at = ? WHERE series_id = ?;", t, seriesID)
+	_, err := d.conn.Exec("UPDATE series_state SET last_refreshed_at = ? WHERE series_id = ?;", formatNullableDBTime(t), seriesID)
 	return err
 }
 
@@ -434,13 +556,20 @@ func (d *DB) GetActiveSeriesToSync(currentDate string) ([]int, error) {
 	return ids, nil
 }
 
-// GetActivatedSeriesDueForRefresh returns all activated series that haven't been refreshed within maxAge.
+// GetActivatedSeriesDueForRefresh returns all activated series that haven't been refreshed within maxAge,
+// excluding series currently pending in soft_deleted_items.
 func (d *DB) GetActivatedSeriesDueForRefresh(maxAge time.Duration) ([]int, error) {
-	cutoff := time.Now().Add(-maxAge)
+	cutoff := formatDBTime(time.Now().Add(-maxAge))
 	query := `
 	SELECT series_id FROM series_state
 	WHERE is_activated = 1
-	  AND (last_refreshed_at IS NULL OR last_refreshed_at <= ?);
+	  AND (last_refreshed_at IS NULL OR last_refreshed_at <= ?)
+	  AND NOT EXISTS (
+		  SELECT 1 FROM soft_deleted_items s
+		  WHERE s.item_type = 'series'
+		    AND series_state.folder_name != ''
+		    AND (s.item_path = series_state.folder_name OR s.item_path LIKE '%/' || series_state.folder_name)
+	  );
 	`
 	rows, err := d.conn.Query(query, cutoff)
 	if err != nil {
@@ -460,6 +589,9 @@ func (d *DB) GetActivatedSeriesDueForRefresh(maxAge time.Duration) ([]int, error
 
 // IsSeriesDueForActivityRefresh checks if an activated series is due for an activity-driven refresh based on a debounce cooldown.
 func (d *DB) IsSeriesDueForActivityRefresh(seriesID int, cooldown time.Duration) bool {
+	if sd, _ := d.IsSeriesSoftDeleted(seriesID); sd {
+		return false
+	}
 	var isActivated bool
 	var lastRefreshed sql.NullTime
 	query := `SELECT is_activated, last_refreshed_at FROM series_state WHERE series_id = ?`
@@ -804,13 +936,94 @@ func (d *DB) FindSeriesSupersededState(seriesID int, tmdbID string, title string
 
 // DeduplicateSupersededStates cleans up historical duplicate records from movie_state and series_state,
 // keeping only the latest ID for each unique TMDB ID or (Title + Year) combination.
-// It also cleans up orphaned stream_variants and obsolete entries in soft_deleted_items.
+// It also transfers stream_variants, prunes orphaned stream_variants, and reconciles obsolete entries in soft_deleted_items
+// while preserving genuine pending soft-delete grace timers.
 func (d *DB) DeduplicateSupersededStates() (int64, error) {
 	tx, err := d.conn.Begin()
 	if err != nil {
 		return 0, fmt.Errorf("failed to begin deduplication transaction: %w", err)
 	}
 	defer tx.Rollback()
+
+	transferVariantFn := func(itemType string, oldID, newID int) {
+		_, _ = tx.Exec(`UPDATE OR IGNORE stream_variants SET item_id = ? WHERE item_type = ? AND item_id = ?`, newID, itemType, oldID)
+		_, _ = tx.Exec(`DELETE FROM stream_variants WHERE item_type = ? AND item_id = ?`, itemType, oldID)
+	}
+
+	type dupPair struct {
+		oldID     int
+		newID     int
+		oldFolder string
+		newFolder string
+	}
+
+	// Collect duplicate movie pairs (by TMDB ID and Title+Year) before pruning so variants & legacy soft-deletes migrate cleanly
+	var dupMovies []dupPair
+	if rows, qErr := tx.Query(`
+		SELECT m.movie_id, winners.max_id, m.folder_name, w.folder_name
+		FROM movie_state m
+		JOIN (
+			SELECT tmdb_id, MAX(movie_id) AS max_id
+			FROM movie_state
+			WHERE tmdb_id != '' AND tmdb_id != '0'
+			GROUP BY tmdb_id
+			HAVING COUNT(*) > 1
+		) winners ON m.tmdb_id = winners.tmdb_id AND m.movie_id != winners.max_id
+		JOIN movie_state w ON w.movie_id = winners.max_id
+		UNION ALL
+		SELECT m.movie_id, winners.max_id, m.folder_name, w.folder_name
+		FROM movie_state m
+		JOIN (
+			SELECT title, year, MAX(movie_id) AS max_id
+			FROM movie_state
+			WHERE (tmdb_id = '' OR tmdb_id = '0') AND title != '' AND year > 0
+			GROUP BY title, year
+			HAVING COUNT(*) > 1
+		) winners ON (m.tmdb_id = '' OR m.tmdb_id = '0') AND m.title = winners.title AND m.year = winners.year AND m.movie_id != winners.max_id
+		JOIN movie_state w ON w.movie_id = winners.max_id
+	`); qErr == nil {
+		for rows.Next() {
+			var p dupPair
+			if err := rows.Scan(&p.oldID, &p.newID, &p.oldFolder, &p.newFolder); err == nil {
+				dupMovies = append(dupMovies, p)
+			}
+		}
+		rows.Close()
+	}
+
+	// Collect duplicate series pairs before pruning
+	var dupSeries []dupPair
+	if rows, qErr := tx.Query(`
+		SELECT s.series_id, winners.max_id, s.folder_name, w.folder_name
+		FROM series_state s
+		JOIN (
+			SELECT tmdb_id, MAX(series_id) AS max_id
+			FROM series_state
+			WHERE tmdb_id != '' AND tmdb_id != '0'
+			GROUP BY tmdb_id
+			HAVING COUNT(*) > 1
+		) winners ON s.tmdb_id = winners.tmdb_id AND s.series_id != winners.max_id
+		JOIN series_state w ON w.series_id = winners.max_id
+		UNION ALL
+		SELECT s.series_id, winners.max_id, s.folder_name, w.folder_name
+		FROM series_state s
+		JOIN (
+			SELECT title, year, MAX(series_id) AS max_id
+			FROM series_state
+			WHERE (tmdb_id = '' OR tmdb_id = '0') AND title != '' AND year > 0
+			GROUP BY title, year
+			HAVING COUNT(*) > 1
+		) winners ON (s.tmdb_id = '' OR s.tmdb_id = '0') AND s.title = winners.title AND s.year = winners.year AND s.series_id != winners.max_id
+		JOIN series_state w ON w.series_id = winners.max_id
+	`); qErr == nil {
+		for rows.Next() {
+			var p dupPair
+			if err := rows.Scan(&p.oldID, &p.newID, &p.oldFolder, &p.newFolder); err == nil {
+				dupSeries = append(dupSeries, p)
+			}
+		}
+		rows.Close()
+	}
 
 	// 1a. Transfer any activated status from older duplicates to the newest row for movies (by TMDB ID)
 	_, _ = tx.Exec(`
@@ -838,6 +1051,13 @@ func (d *DB) DeduplicateSupersededStates() (int64, error) {
 			HAVING COUNT(*) > 1 AND SUM(is_activated) > 0
 		);
 	`)
+
+	for _, p := range dupMovies {
+		transferVariantFn("movie", p.oldID, p.newID)
+		if p.oldFolder != "" && p.oldFolder != p.newFolder {
+			_, _ = tx.Exec(`DELETE FROM soft_deleted_items WHERE item_type = 'movie' AND (item_path = ? OR item_path LIKE '%/' || ?)`, p.oldFolder, p.oldFolder)
+		}
+	}
 
 	// 2. Prune duplicate movies by tmdb_id (keeping highest movie_id)
 	resMvTMDB, err := tx.Exec(`
@@ -900,6 +1120,13 @@ func (d *DB) DeduplicateSupersededStates() (int64, error) {
 		);
 	`)
 
+	for _, p := range dupSeries {
+		transferVariantFn("series", p.oldID, p.newID)
+		if p.oldFolder != "" && p.oldFolder != p.newFolder {
+			_, _ = tx.Exec(`DELETE FROM soft_deleted_items WHERE item_type = 'series' AND (item_path = ? OR item_path LIKE '%/' || ?)`, p.oldFolder, p.oldFolder)
+		}
+	}
+
 	// 5. Prune duplicate series by tmdb_id
 	resSrsTMDB, err := tx.Exec(`
 		DELETE FROM series_state
@@ -938,10 +1165,35 @@ func (d *DB) DeduplicateSupersededStates() (int64, error) {
 	_, _ = tx.Exec(`DELETE FROM stream_variants WHERE item_type = 'movie' AND item_id NOT IN (SELECT movie_id FROM movie_state);`)
 	_, _ = tx.Exec(`DELETE FROM stream_variants WHERE item_type = 'series' AND item_id NOT IN (SELECT series_id FROM series_state);`)
 
-	// 8. Clean up soft_deleted_items (which were populated due to past ID churn bugs).
-	// Wiping these prevents erroneous deletion of existing media when the 7-day retention period expires.
-	// Any genuinely deleted content will be naturally re-detected on subsequent staging passes.
-	_, _ = tx.Exec(`DELETE FROM soft_deleted_items;`)
+	// 8. Reconcile obsolete soft_deleted_items without wiping valid pending grace timers:
+	// - Remove entries whose movie/series was checked/staged AFTER soft_deleted_at.
+	// - Remove entries whose TMDB tag matches an active item with a newer/different folder_name.
+	_, _ = tx.Exec(`
+		DELETE FROM soft_deleted_items
+		WHERE item_type = 'movie'
+		  AND EXISTS (
+			  SELECT 1 FROM movie_state m
+			  WHERE m.last_checked_at IS NOT NULL
+			    AND m.last_checked_at > soft_deleted_items.soft_deleted_at
+			    AND (
+					(m.folder_name != '' AND (soft_deleted_items.item_path = m.folder_name OR soft_deleted_items.item_path LIKE '%/' || m.folder_name))
+					OR (m.tmdb_id != '' AND m.tmdb_id != '0' AND soft_deleted_items.item_path LIKE '%[tmdbid=' || m.tmdb_id || ']')
+			    )
+		  );
+	`)
+	_, _ = tx.Exec(`
+		DELETE FROM soft_deleted_items
+		WHERE item_type = 'series'
+		  AND EXISTS (
+			  SELECT 1 FROM series_state s
+			  WHERE s.last_checked_at IS NOT NULL
+			    AND s.last_checked_at > soft_deleted_items.soft_deleted_at
+			    AND (
+					(s.folder_name != '' AND (soft_deleted_items.item_path = s.folder_name OR soft_deleted_items.item_path LIKE '%/' || s.folder_name))
+					OR (s.tmdb_id != '' AND s.tmdb_id != '0' AND soft_deleted_items.item_path LIKE '%[tmdbid=' || s.tmdb_id || ']')
+			    )
+		  );
+	`)
 
 	if err := tx.Commit(); err != nil {
 		return 0, fmt.Errorf("failed to commit deduplication transaction: %w", err)
@@ -958,7 +1210,7 @@ func (d *DB) DeduplicateSupersededStates() (int64, error) {
 
 // UpsertInitialMovieState records title, tmdbID, imdbID, year, folderName during Pass 1 without altering activation state.
 func (d *DB) UpsertInitialMovieState(movieID int, tmdbID, imdbID, title string, year int, folderName string) error {
-	now := time.Now()
+	now := formatDBTime(time.Now())
 	query := `
 	INSERT INTO movie_state (movie_id, tmdb_id, imdb_id, title, year, folder_name, is_activated, last_checked_at)
 	VALUES (?, ?, ?, ?, ?, ?, 0, ?)
@@ -974,7 +1226,15 @@ func (d *DB) UpsertInitialMovieState(movieID int, tmdbID, imdbID, title string, 
 			WHEN movie_state.folder_name != '' THEN movie_state.folder_name
 			ELSE EXCLUDED.folder_name 
 		END,
-		last_checked_at = EXCLUDED.last_checked_at;
+		last_checked_at = CASE
+			WHEN EXISTS (
+				SELECT 1 FROM soft_deleted_items s
+				WHERE s.item_type = 'movie'
+				  AND movie_state.folder_name != ''
+				  AND (s.item_path = movie_state.folder_name OR s.item_path LIKE '%/' || movie_state.folder_name)
+			) THEN movie_state.last_checked_at
+			ELSE EXCLUDED.last_checked_at
+		END;
 	`
 	_, err := d.conn.Exec(query, movieID, tmdbID, imdbID, title, year, folderName, now)
 	return err
@@ -982,7 +1242,7 @@ func (d *DB) UpsertInitialMovieState(movieID int, tmdbID, imdbID, title string, 
 
 // SetMovieActivated marks a movie as activated by the user and records the activation timestamp.
 func (d *DB) SetMovieActivated(movieID int, tmdbID, title string) error {
-	now := time.Now()
+	now := formatDBTime(time.Now())
 	query := `
 	INSERT INTO movie_state (movie_id, tmdb_id, title, is_activated, activated_at, last_checked_at)
 	VALUES (?, ?, ?, 1, ?, ?)
@@ -990,8 +1250,7 @@ func (d *DB) SetMovieActivated(movieID int, tmdbID, title string) error {
 		is_activated = 1,
 		tmdb_id = CASE WHEN EXCLUDED.tmdb_id != '' THEN EXCLUDED.tmdb_id ELSE movie_state.tmdb_id END,
 		title = CASE WHEN EXCLUDED.title != '' THEN EXCLUDED.title ELSE movie_state.title END,
-		activated_at = COALESCE(movie_state.activated_at, EXCLUDED.activated_at),
-		last_checked_at = EXCLUDED.last_checked_at;
+		activated_at = COALESCE(movie_state.activated_at, EXCLUDED.activated_at);
 	`
 	_, err := d.conn.Exec(query, movieID, tmdbID, title, now, now)
 	return err
@@ -1011,7 +1270,7 @@ func (d *DB) SaveStreamVariant(v *StreamVariant) error {
 		container_extension = EXCLUDED.container_extension,
 		updated_at = EXCLUDED.updated_at;
 	`
-	_, err := d.conn.Exec(query, v.ItemID, v.ItemType, v.SeasonNum, v.EpisodeNum, v.VariantKey, v.TargetURL, v.Quality, v.StreamID, v.ContainerExtension, time.Now())
+	_, err := d.conn.Exec(query, v.ItemID, v.ItemType, v.SeasonNum, v.EpisodeNum, v.VariantKey, v.TargetURL, v.Quality, v.StreamID, v.ContainerExtension, formatDBTime(time.Now()))
 	return err
 }
 
@@ -1116,10 +1375,7 @@ func (d *DB) MarkStreamVariantTapped(seriesID, seasonNum, epNum int, variantKey 
 	if variantKey == "" {
 		variantKey = "base"
 	}
-	var val any = tappedAt
-	if tappedAt.IsZero() {
-		val = nil
-	}
+	val := formatNullableDBTime(tappedAt)
 	query := `
 	UPDATE stream_variants
 	SET last_tapped_at = ?
@@ -1178,6 +1434,21 @@ func (d *DB) DeleteStreamVariant(itemID int, itemType, variantKey string) error 
 
 // --- Soft Delete Tracking Queries ---
 
+var (
+	tmdbTagRegex = regexp.MustCompile(`\[tmdbid=([^\]]+)\]`)
+	imdbTagRegex = regexp.MustCompile(`\[imdbid=([^\]]+)\]`)
+)
+
+func extractEmbeddedIDs(folderName string) (tmdbID, imdbID string) {
+	if m := tmdbTagRegex.FindStringSubmatch(folderName); len(m) > 1 {
+		tmdbID = strings.TrimSpace(m[1])
+	}
+	if m := imdbTagRegex.FindStringSubmatch(folderName); len(m) > 1 {
+		imdbID = strings.TrimSpace(m[1])
+	}
+	return tmdbID, imdbID
+}
+
 // SoftDeleteItem records an item path as soft deleted with the current timestamp if not already tracked.
 // Returns true if newly inserted, false if already tracked in the soft delete grace period.
 func (d *DB) SoftDeleteItem(itemPath, itemType string) (bool, error) {
@@ -1186,12 +1457,63 @@ func (d *DB) SoftDeleteItem(itemPath, itemType string) (bool, error) {
 	VALUES (?, ?, ?)
 	ON CONFLICT(item_path) DO NOTHING;
 	`
-	res, err := d.conn.Exec(query, itemPath, itemType, time.Now())
+	res, err := d.conn.Exec(query, itemPath, itemType, formatDBTime(time.Now()))
 	if err != nil {
 		return false, err
 	}
 	ra, _ := res.RowsAffected()
 	return ra > 0, nil
+}
+
+// IsMovieSoftDeleted returns true if the movie's folder or TMDB tag is currently tracked in soft_deleted_items.
+func (d *DB) IsMovieSoftDeleted(movieID int) (bool, error) {
+	return d.isItemSoftDeleted("movie", movieID)
+}
+
+// IsSeriesSoftDeleted returns true if the series's folder or TMDB tag is currently tracked in soft_deleted_items.
+func (d *DB) IsSeriesSoftDeleted(seriesID int) (bool, error) {
+	return d.isItemSoftDeleted("series", seriesID)
+}
+
+func (d *DB) isItemSoftDeleted(itemType string, itemID int) (bool, error) {
+	if itemID <= 0 {
+		return false, nil
+	}
+	var stateQuery string
+	if itemType == "movie" {
+		stateQuery = `SELECT folder_name, tmdb_id, title, year, imdb_id FROM movie_state WHERE movie_id = ?`
+	} else {
+		stateQuery = `SELECT folder_name, tmdb_id, title, year, imdb_id FROM series_state WHERE series_id = ?`
+	}
+
+	var folderName, tmdbID, title, imdbID string
+	var year int
+	err := d.conn.QueryRow(stateQuery, itemID).Scan(&folderName, &tmdbID, &title, &year, &imdbID)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+
+	if folderName == "" && title != "" {
+		folderName = sanitizer.BuildMovieFolderName(sanitizer.CleanTitle(title), year, tmdbID, imdbID)
+	}
+
+	var count int
+	if folderName != "" {
+		q := `SELECT COUNT(*) FROM soft_deleted_items WHERE item_type = ? AND (item_path = ? OR item_path LIKE '%/' || ?)`
+		if err := d.conn.QueryRow(q, itemType, folderName, folderName).Scan(&count); err == nil && count > 0 {
+			return true, nil
+		}
+	}
+	if tmdbID != "" && tmdbID != "0" {
+		q := `SELECT COUNT(*) FROM soft_deleted_items WHERE item_type = ? AND item_path LIKE '%[tmdbid=' || ? || ']'`
+		if err := d.conn.QueryRow(q, itemType, tmdbID).Scan(&count); err == nil && count > 0 {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // GetSoftDeletedPathsMap returns a lookup set of all item paths and folder names currently held in soft deletion.
@@ -1214,34 +1536,133 @@ func (d *DB) GetSoftDeletedPathsMap() (map[string]bool, error) {
 	return res, nil
 }
 
-// PurgeExpiredSoftDeletedItem removes an expired item from soft deletion and cleans up its database records.
+func deleteItemInTx(tx *sql.Tx, itemType string, itemID int) error {
+	if _, err := tx.Exec(`DELETE FROM stream_variants WHERE item_id = ? AND item_type = ?`, itemID, itemType); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM sync_queue WHERE item_id = ? AND item_type = ?`, itemID, itemType); err != nil {
+		return err
+	}
+	if itemType == "movie" {
+		_, err := tx.Exec(`DELETE FROM movie_state WHERE movie_id = ?`, itemID)
+		return err
+	}
+	_, err := tx.Exec(`DELETE FROM series_state WHERE series_id = ?`, itemID)
+	return err
+}
+
+// DeleteMovieWithCleanup atomically removes a movie's state, all stream variants, and pending queue tasks.
+func (d *DB) DeleteMovieWithCleanup(movieID int) error {
+	tx, err := d.conn.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := deleteItemInTx(tx, "movie", movieID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// DeleteSeriesWithCleanup atomically removes a series's state, all stream variants, and pending queue tasks.
+func (d *DB) DeleteSeriesWithCleanup(seriesID int) error {
+	tx, err := d.conn.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := deleteItemInTx(tx, "series", seriesID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// PurgeExpiredSoftDeletedItem removes an expired item from soft deletion and cleans up all matching database records transactionally.
 func (d *DB) PurgeExpiredSoftDeletedItem(itemPath string) error {
 	folderName := filepath.Base(itemPath)
+	tmdbID, imdbID := extractEmbeddedIDs(folderName)
+	parsedTitle, parsedYear := sanitizer.ExtractYearAndTitle(folderName)
 
-	// Clean up movie record and stream variants if matches
-	var movieID int
-	if err := d.conn.QueryRow(`SELECT movie_id FROM movie_state WHERE folder_name = ?`, folderName).Scan(&movieID); err == nil && movieID > 0 {
-		_ = d.DeleteMovieState(movieID)
-		_ = d.DeleteAllStreamVariantsForItem(movieID, "movie")
-	} else {
-		_ = d.DeleteMovieStateByFolder(folderName)
+	tx, err := d.conn.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var softDeletedAt string
+	_ = tx.QueryRow(`SELECT COALESCE(CAST(soft_deleted_at AS TEXT), '') FROM soft_deleted_items WHERE item_path = ?`, itemPath).Scan(&softDeletedAt)
+
+	collectMatchingIDs := func(itemType string) ([]int, error) {
+		table := "movie_state"
+		idCol := "movie_id"
+		if itemType == "series" {
+			table = "series_state"
+			idCol = "series_id"
+		}
+		query := fmt.Sprintf(`
+			SELECT %s FROM %s
+			WHERE folder_name = ?
+			   OR (
+			       (folder_name = '' OR last_checked_at IS NULL OR (? != '' AND last_checked_at <= ?))
+			       AND (
+			           (? != '' AND ? != '0' AND tmdb_id = ?)
+			           OR (? != '' AND imdb_id = ?)
+			           OR (? != '' AND ? > 0 AND title = ? AND year = ?)
+			       )
+			   )
+		`, idCol, table)
+		rows, qErr := tx.Query(query,
+			folderName,
+			softDeletedAt, softDeletedAt,
+			tmdbID, tmdbID, tmdbID,
+			imdbID, imdbID,
+			parsedTitle, parsedYear, parsedTitle, parsedYear,
+		)
+		if qErr != nil {
+			return nil, qErr
+		}
+		defer rows.Close()
+
+		var ids []int
+		for rows.Next() {
+			var id int
+			if sErr := rows.Scan(&id); sErr == nil && id > 0 {
+				ids = append(ids, id)
+			}
+		}
+		return ids, rows.Err()
 	}
 
-	// Clean up series record and stream variants if matches
-	var seriesID int
-	if err := d.conn.QueryRow(`SELECT series_id FROM series_state WHERE folder_name = ?`, folderName).Scan(&seriesID); err == nil && seriesID > 0 {
-		_ = d.DeleteSeriesState(seriesID)
-		_ = d.DeleteAllStreamVariantsForItem(seriesID, "series")
-	} else {
-		_ = d.DeleteSeriesStateByFolder(folderName)
+	movieIDs, err := collectMatchingIDs("movie")
+	if err != nil {
+		return err
+	}
+	for _, mid := range movieIDs {
+		if err := deleteItemInTx(tx, "movie", mid); err != nil {
+			return err
+		}
 	}
 
-	return d.RemoveSoftDeletedItem(itemPath)
+	seriesIDs, err := collectMatchingIDs("series")
+	if err != nil {
+		return err
+	}
+	for _, sid := range seriesIDs {
+		if err := deleteItemInTx(tx, "series", sid); err != nil {
+			return err
+		}
+	}
+
+	if _, err := tx.Exec(`DELETE FROM soft_deleted_items WHERE item_path = ?`, itemPath); err != nil {
+		return err
+	}
+
+	return tx.Commit()
 }
 
 // GetExpiredSoftDeletedItems returns item paths that have exceeded retentionGraceDays.
 func (d *DB) GetExpiredSoftDeletedItems(retentionGraceDays int) ([]string, error) {
-	cutoff := time.Now().AddDate(0, 0, -retentionGraceDays)
+	cutoff := formatDBTime(time.Now().AddDate(0, 0, -retentionGraceDays))
 	query := `SELECT item_path FROM soft_deleted_items WHERE soft_deleted_at <= ?`
 	rows, err := d.conn.Query(query, cutoff)
 	if err != nil {
@@ -1277,7 +1698,7 @@ func (d *DB) GetPendingSoftDeletedCount() (int, error) {
 // GetStaleMovieStates returns movies that were not updated since cutoffTime (i.e. disappeared from upstream catalog).
 func (d *DB) GetStaleMovieStates(cutoffTime time.Time) ([]*MovieState, error) {
 	query := `SELECT movie_id, tmdb_id, imdb_id, title, year, folder_name, is_activated, last_checked_at FROM movie_state WHERE last_checked_at < ?`
-	rows, err := d.conn.Query(query, cutoffTime)
+	rows, err := d.conn.Query(query, formatDBTime(cutoffTime))
 	if err != nil {
 		return nil, err
 	}
@@ -1301,7 +1722,7 @@ func (d *DB) GetStaleMovieStates(cutoffTime time.Time) ([]*MovieState, error) {
 // GetStaleSeriesStates returns series that were not updated since cutoffTime (i.e. disappeared from upstream catalog).
 func (d *DB) GetStaleSeriesStates(cutoffTime time.Time) ([]*SeriesState, error) {
 	query := `SELECT ` + seriesSelectColumns + ` FROM series_state WHERE last_checked_at < ?`
-	rows, err := d.conn.Query(query, cutoffTime)
+	rows, err := d.conn.Query(query, formatDBTime(cutoffTime))
 	if err != nil {
 		return nil, err
 	}
@@ -1352,7 +1773,7 @@ func (d *DB) DeleteAllStreamVariantsForItem(itemID int, itemType string) error {
 
 // EnqueueTask adds or updates a task in the sync queue. If task already exists, it boosts priority if higher and resets to pending.
 func (d *DB) EnqueueTask(itemType string, itemID int, action string, priority int) error {
-	now := time.Now()
+	now := formatDBTime(time.Now())
 	query := `
 	INSERT INTO sync_queue (item_type, item_id, action, priority, status, attempts, created_at, updated_at)
 	VALUES (?, ?, ?, ?, 'pending', 0, ?, ?)
@@ -1369,7 +1790,8 @@ func (d *DB) EnqueueTask(itemType string, itemID int, action string, priority in
 // If there are high-priority tasks (VIP >= 50), they are returned first.
 // Otherwise, it favors preferredType to support balanced round-robin between movies and series.
 func (d *DB) PopNextTask(preferredType string) (*models.QueueItem, error) {
-	now := time.Now()
+	nowTime := time.Now().UTC()
+	now := formatDBTime(nowTime)
 
 	// 1. First check for any high-priority tasks (VIP user activations >= 50)
 	highPriorityQuery := `
@@ -1434,7 +1856,7 @@ func (d *DB) PopNextTask(preferredType string) (*models.QueueItem, error) {
 	}
 
 	item.Status = "in_progress"
-	item.UpdatedAt = now
+	item.UpdatedAt = nowTime
 	return item, nil
 }
 
@@ -1472,14 +1894,14 @@ func (d *DB) MarkTaskComplete(taskID int) error {
 // MarkTaskFailed records failure on a task, increments attempts, and marks status as failed.
 func (d *DB) MarkTaskFailed(taskID int, errMsg string) error {
 	query := `UPDATE sync_queue SET status = 'failed', attempts = attempts + 1, last_error = ?, updated_at = ? WHERE id = ?`
-	_, err := d.conn.Exec(query, errMsg, time.Now(), taskID)
+	_, err := d.conn.Exec(query, errMsg, formatDBTime(time.Now()), taskID)
 	return err
 }
 
 // ResetInProgressTasks resets any hanging in_progress tasks back to pending (e.g. on daemon startup).
 func (d *DB) ResetInProgressTasks() error {
 	query := `UPDATE sync_queue SET status = 'pending', updated_at = ? WHERE status = 'in_progress'`
-	_, err := d.conn.Exec(query, time.Now())
+	_, err := d.conn.Exec(query, formatDBTime(time.Now()))
 	return err
 }
 
@@ -1662,7 +2084,7 @@ func (d *DB) BatchStageMovies(items []models.Movie) error {
 	if len(items) == 0 {
 		return nil
 	}
-	now := time.Now()
+	now := formatDBTime(time.Now())
 	tx, err := d.conn.Begin()
 	if err != nil {
 		return err
@@ -1737,6 +2159,18 @@ func (d *DB) BatchStageMovies(items []models.Movie) error {
 	}
 	defer reconcileQueueStmt.Close()
 
+	findSupersededMvStmt, err := tx.Prepare(`
+	SELECT movie_id, folder_name FROM movie_state
+	WHERE movie_id != ? AND (
+		(? != '' AND ? != '0' AND tmdb_id = ?)
+		OR ((? = '' OR ? = '0') AND ? != '' AND ? > 0 AND title = ? AND year = ?)
+	);
+	`)
+	if err != nil {
+		return err
+	}
+	defer findSupersededMvStmt.Close()
+
 	supersedeMvStmt, err := tx.Prepare(`
 	DELETE FROM movie_state
 	WHERE movie_id != ? AND (
@@ -1759,8 +2193,22 @@ func (d *DB) BatchStageMovies(items []models.Movie) error {
 	}
 	defer transferMvVariantsStmt.Close()
 
+	cleanupOldMvVariantsStmt, err := tx.Prepare(`
+	DELETE FROM stream_variants WHERE item_type = 'movie' AND item_id = ?;
+	`)
+	if err != nil {
+		return err
+	}
+	defer cleanupOldMvVariantsStmt.Close()
+
 	delSoftStmt, err := tx.Prepare(`
-	DELETE FROM soft_deleted_items WHERE item_path = ? OR item_path LIKE '%/' || ?;
+	DELETE FROM soft_deleted_items
+	WHERE item_type = 'movie'
+	  AND (
+		  item_path = ?
+		  OR item_path LIKE '%/' || ?
+		  OR (? != '' AND ? != '0' AND item_path LIKE '%[tmdbid=' || ? || ']')
+	  );
 	`)
 	if err != nil {
 		return err
@@ -1785,15 +2233,40 @@ func (d *DB) BatchStageMovies(items []models.Movie) error {
 			}
 		}
 
+		type supersededRow struct {
+			id     int
+			folder string
+		}
+		var superseded []supersededRow
+		if sRows, sErr := findSupersededMvStmt.Query(mv.ID, mv.TMDBID, mv.TMDBID, mv.TMDBID, mv.TMDBID, mv.TMDBID, cleanTitle, mv.Year, cleanTitle, mv.Year); sErr == nil {
+			for sRows.Next() {
+				var sr supersededRow
+				if scErr := sRows.Scan(&sr.id, &sr.folder); scErr == nil {
+					superseded = append(superseded, sr)
+				}
+			}
+			sRows.Close()
+		}
+
 		if _, err := queueStmt.Exec(mv.ID, now, now, mv.ID, mv.TMDBID, mv.TMDBID, mv.TMDBID, cleanTitle, mv.Year, cleanTitle, mv.Year); err != nil {
 			return err
 		}
 		if _, err := stateStmt.Exec(mv.ID, mv.TMDBID, mv.IMDBID, cleanTitle, mv.Year, folderName, mv.TMDBID, mv.TMDBID, mv.TMDBID, mv.TMDBID, mv.TMDBID, mv.TMDBID, now); err != nil {
 			return err
 		}
+
+		// Transfer stream_variants and clear any legacy soft-deletes before pruning superseded movie_state rows
+		for _, sr := range superseded {
+			_, _ = transferMvVariantsStmt.Exec(mv.ID, sr.id)
+			_, _ = cleanupOldMvVariantsStmt.Exec(sr.id)
+			if sr.folder != "" && sr.folder != folderName {
+				_, _ = delSoftStmt.Exec(sr.folder, sr.folder, "", "", "")
+			}
+		}
+
 		// Prune older superseded movie_state rows for this exact same movie
 		_, _ = supersedeMvStmt.Exec(mv.ID, mv.TMDBID, mv.TMDBID, mv.TMDBID, mv.TMDBID, mv.TMDBID, cleanTitle, mv.Year, cleanTitle, mv.Year)
-		_, _ = delSoftStmt.Exec(folderName, folderName)
+		_, _ = delSoftStmt.Exec(folderName, folderName, mv.TMDBID, mv.TMDBID, mv.TMDBID)
 	}
 
 	return tx.Commit()
@@ -1806,7 +2279,7 @@ func (d *DB) BatchStageSeries(items []models.Series) error {
 	if len(items) == 0 {
 		return nil
 	}
-	now := time.Now()
+	now := formatDBTime(time.Now())
 	tx, err := d.conn.Begin()
 	if err != nil {
 		return err
@@ -1899,6 +2372,18 @@ func (d *DB) BatchStageSeries(items []models.Series) error {
 	}
 	defer stateStmt.Close()
 
+	findSupersededSrsStmt, err := tx.Prepare(`
+	SELECT series_id, folder_name FROM series_state
+	WHERE series_id != ? AND (
+		(? != '' AND ? != '0' AND tmdb_id = ?)
+		OR ((? = '' OR ? = '0') AND ? != '' AND ? > 0 AND title = ? AND year = ?)
+	);
+	`)
+	if err != nil {
+		return err
+	}
+	defer findSupersededSrsStmt.Close()
+
 	supersedeSrsStmt, err := tx.Prepare(`
 	DELETE FROM series_state
 	WHERE series_id != ? AND (
@@ -1911,8 +2396,32 @@ func (d *DB) BatchStageSeries(items []models.Series) error {
 	}
 	defer supersedeSrsStmt.Close()
 
+	transferSrsVariantsStmt, err := tx.Prepare(`
+	UPDATE OR IGNORE stream_variants
+	SET item_id = ?
+	WHERE item_type = 'series' AND item_id = ?;
+	`)
+	if err != nil {
+		return err
+	}
+	defer transferSrsVariantsStmt.Close()
+
+	cleanupOldSrsVariantsStmt, err := tx.Prepare(`
+	DELETE FROM stream_variants WHERE item_type = 'series' AND item_id = ?;
+	`)
+	if err != nil {
+		return err
+	}
+	defer cleanupOldSrsVariantsStmt.Close()
+
 	delSoftStmt, err := tx.Prepare(`
-	DELETE FROM soft_deleted_items WHERE item_path = ? OR item_path LIKE '%/' || ?;
+	DELETE FROM soft_deleted_items
+	WHERE item_type = 'series'
+	  AND (
+		  item_path = ?
+		  OR item_path LIKE '%/' || ?
+		  OR (? != '' AND ? != '0' AND item_path LIKE '%[tmdbid=' || ? || ']')
+	  );
 	`)
 	if err != nil {
 		return err
@@ -1977,14 +2486,26 @@ func (d *DB) BatchStageSeries(items []models.Series) error {
 			}
 		}
 
+		type supersededRow struct {
+			id     int
+			folder string
+		}
+		var superseded []supersededRow
+		if sRows, sErr := findSupersededSrsStmt.Query(srs.ID, srs.TMDBID, srs.TMDBID, srs.TMDBID, srs.TMDBID, srs.TMDBID, cleanTitle, srs.Year, cleanTitle, srs.Year); sErr == nil {
+			for sRows.Next() {
+				var sr supersededRow
+				if scErr := sRows.Scan(&sr.id, &sr.folder); scErr == nil {
+					superseded = append(superseded, sr)
+				}
+			}
+			sRows.Close()
+		}
+
 		if _, err := queueStmt.Exec(srs.ID, now, now, srs.ID, srs.TMDBID, srs.TMDBID, srs.TMDBID, cleanTitle, srs.Year, cleanTitle, srs.Year); err != nil {
 			return err
 		}
 
-		var dispUpdatedParam any = nil
-		if !srs.UpdatedAt.IsZero() {
-			dispUpdatedParam = srs.UpdatedAt
-		}
+		dispUpdatedParam := formatNullableDBTime(srs.UpdatedAt)
 		if _, err := stateStmt.Exec(
 			srs.ID, srs.TMDBID, srs.IMDBID, cleanTitle, srs.Year, folderName,
 			srs.TMDBID, srs.TMDBID, srs.TMDBID, srs.TMDBID, srs.TMDBID, srs.TMDBID,
@@ -1992,9 +2513,18 @@ func (d *DB) BatchStageSeries(items []models.Series) error {
 		); err != nil {
 			return err
 		}
+
+		for _, sr := range superseded {
+			_, _ = transferSrsVariantsStmt.Exec(srs.ID, sr.id)
+			_, _ = cleanupOldSrsVariantsStmt.Exec(sr.id)
+			if sr.folder != "" && sr.folder != folderName {
+				_, _ = delSoftStmt.Exec(sr.folder, sr.folder, "", "", "")
+			}
+		}
+
 		// Prune older superseded series_state rows for this exact same series
 		_, _ = supersedeSrsStmt.Exec(srs.ID, srs.TMDBID, srs.TMDBID, srs.TMDBID, srs.TMDBID, srs.TMDBID, cleanTitle, srs.Year, cleanTitle, srs.Year)
-		_, _ = delSoftStmt.Exec(folderName, folderName)
+		_, _ = delSoftStmt.Exec(folderName, folderName, srs.TMDBID, srs.TMDBID, srs.TMDBID)
 	}
 
 	return tx.Commit()
