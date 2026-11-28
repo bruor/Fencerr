@@ -1183,6 +1183,32 @@ func TestDeduplicateSupersededStatesPreservesPendingGraceTimers(t *testing.T) {
 	}
 }
 
+func TestAtomicRemovalAuditWindow(t *testing.T) {
+	d, err := Open(filepath.Join(t.TempDir(), "test_audit.db"))
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer d.Close()
+
+	if err := d.RecordAtomicRemoval("movie", 101); err != nil {
+		t.Fatalf("RecordAtomicRemoval failed: %v", err)
+	}
+	if err := d.RecordAtomicRemoval("series", 202); err != nil {
+		t.Fatalf("RecordAtomicRemoval failed: %v", err)
+	}
+
+	// Inject an old entry (30h ago) that should not count toward 24h cap
+	_, _ = d.conn.Exec(`INSERT INTO removal_audit (item_type, item_id, removed_at) VALUES ('movie', 99, ?)`, formatDBTime(time.Now().Add(-30*time.Hour)))
+
+	cnt, err := d.GetRecentAtomicRemovalCount(24 * time.Hour)
+	if err != nil {
+		t.Fatalf("GetRecentAtomicRemovalCount failed: %v", err)
+	}
+	if cnt != 2 {
+		t.Errorf("Expected 2 removals in 24h window, got %d", cnt)
+	}
+}
+
 
 
 

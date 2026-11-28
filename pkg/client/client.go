@@ -15,7 +15,10 @@ import (
 	"dp2strm/pkg/models"
 )
 
-var ErrRateLimited = fmt.Errorf("HTTP 429 Too Many Requests (Rate Limited)")
+var (
+	ErrRateLimited = fmt.Errorf("HTTP 429 Too Many Requests (Rate Limited)")
+	ErrNotFound    = fmt.Errorf("HTTP 404 Not Found")
+)
 
 // Client handles REST API interactions with the Dispatcharr server.
 type Client struct {
@@ -82,6 +85,11 @@ func (c *Client) doRequest(ctx context.Context, method, path string, query url.V
 	if resp.StatusCode == http.StatusTooManyRequests {
 		resp.Body.Close()
 		return nil, ErrRateLimited
+	}
+
+	if resp.StatusCode == http.StatusNotFound {
+		resp.Body.Close()
+		return nil, ErrNotFound
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {

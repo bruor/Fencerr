@@ -19,6 +19,10 @@ type Config struct {
 	FetchAheadCount       int           `json:"fetch_ahead_count"`
 	PrefetchDelay         time.Duration `json:"prefetch_delay"`
 	RetentionGraceDays    int           `json:"retention_grace_days"`
+	AtomicDeleteMaxItems  int           `json:"atomic_delete_max_items"`
+	AtomicDeleteMaxPct    float64       `json:"atomic_delete_max_pct"`
+	AtomicDeleteDailyCap  int           `json:"atomic_delete_daily_cap"`
+	MassDeleteGuardrailPct float64      `json:"mass_delete_guardrail_pct"`
 	Port                  int           `json:"port"`
 	URL                   string        `json:"url"`
 	SyncInterval          time.Duration `json:"sync_interval"`

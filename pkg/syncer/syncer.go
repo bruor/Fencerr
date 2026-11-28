@@ -2,6 +2,7 @@ package syncer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -1974,114 +1975,15 @@ func (s *Syncer) StageCatalogDelta(ctx context.Context) error {
 
 	// 4. Detect disappeared Movies and Series (only if full sync completed without errors and circuit breaker was not tripped)
 	if !s.isCircuitTripped() && s.database != nil {
+		softDeletedMap, _ := s.database.GetSoftDeletedPathsMap()
 		if movieFetchComplete {
-			moviesRoot := filepath.Join(s.cfg.OutputDir, "Movies")
-			if staleMovies, err := s.database.GetStaleMovieStates(start); err == nil && len(staleMovies) > 0 {
-				actualStaleMovies := make([]*db.MovieState, 0)
-				for _, sm := range staleMovies {
-					ct := sanitizer.CleanTitle(sm.Title)
-					fp := fmt.Sprintf("%s_%d", strings.ToLower(ct), sm.Year)
-					if (sm.TMDBID != "" && sm.TMDBID != "0" && seenMovieTMDB[sm.TMDBID]) ||
-						(ct != "" && sm.Year > 0 && seenMovieFingerprint[fp]) {
-						// Content is active in Dispatcharr under a different ID; prune the superseded ghost record
-						_ = s.database.DeleteMovieWithCleanup(sm.MovieID)
-						continue
-					}
-					actualStaleMovies = append(actualStaleMovies, sm)
-				}
-
-				allMovies, _ := s.database.GetAllMovieStates()
-				// Safety Anomaly Guardrail: If existing database has > 100 movies and more than 50% disappeared at once,
-				// abort stale marking to prevent catastrophic library wipe from an upstream outage.
-				if len(allMovies) > 100 && len(actualStaleMovies) > len(allMovies)/2 {
-					log.Printf("[Stager] ⚠️ Safety guardrail tripped: %d of %d movies (%.1f%%) missing from upstream catalog! Aborting mass soft-deletion.",
-						len(actualStaleMovies), len(allMovies), float64(len(actualStaleMovies))/float64(len(allMovies))*100.0)
-				} else {
-					newlyMarked := 0
-					alreadyPending := 0
-					for _, sm := range actualStaleMovies {
-						folderName := sm.FolderName
-						if folderName == "" {
-							folderName = sanitizer.BuildMovieFolderName(sanitizer.CleanTitle(sm.Title), sm.Year, sm.TMDBID, sm.IMDBID)
-						}
-						moviePath := filepath.Join(moviesRoot, folderName)
-						if s.cfg.RetentionGraceDays > 0 {
-							inserted, sErr := s.database.SoftDeleteItem(moviePath, "movie")
-							if sErr != nil {
-								log.Printf("[Stager] Warning: Failed to soft-delete movie %q (ID %d): %v", sm.Title, sm.MovieID, sErr)
-							} else if inserted {
-								newlyMarked++
-								log.Printf("[Stager] Disappeared movie %q (ID %d) marked for soft deletion (%d-day grace period).", sm.Title, sm.MovieID, s.cfg.RetentionGraceDays)
-							} else {
-								alreadyPending++
-							}
-						} else {
-							_ = os.RemoveAll(moviePath)
-							_ = s.database.DeleteMovieWithCleanup(sm.MovieID)
-							log.Printf("[Stager] Pruned disappeared movie %q (ID %d) from disk and database.", sm.Title, sm.MovieID)
-						}
-					}
-					if alreadyPending > 0 {
-						log.Printf("[Stager] %d newly disappeared movie(s) marked for soft deletion, %d existing movie(s) pending retention timer.", newlyMarked, alreadyPending)
-					}
-				}
-			}
+			s.reconcileStaleMovies(ctx, start, seenMovieTMDB, seenMovieFingerprint, softDeletedMap)
 		} else {
 			log.Printf("[Stager] Movie staging pass was incomplete (skipped stale detection to prevent false deletions).")
 		}
 
 		if seriesFetchComplete {
-			tvRoot := filepath.Join(s.cfg.OutputDir, "TV Shows")
-			if staleSeries, err := s.database.GetStaleSeriesStates(start); err == nil && len(staleSeries) > 0 {
-				actualStaleSeries := make([]*db.SeriesState, 0)
-				for _, ss := range staleSeries {
-					ct := sanitizer.CleanTitle(ss.Title)
-					fp := fmt.Sprintf("%s_%d", strings.ToLower(ct), ss.Year)
-					if (ss.TMDBID != "" && ss.TMDBID != "0" && seenSeriesTMDB[ss.TMDBID]) ||
-						(ct != "" && ss.Year > 0 && seenSeriesFingerprint[fp]) {
-						// Content is active in Dispatcharr under a different ID; prune the superseded ghost record
-						_ = s.database.DeleteSeriesWithCleanup(ss.SeriesID)
-						continue
-					}
-					actualStaleSeries = append(actualStaleSeries, ss)
-				}
-
-				allSeries, _ := s.database.GetAllSeriesStates()
-				// Safety Anomaly Guardrail: If existing database has > 100 series and more than 50% disappeared at once,
-				// abort stale marking to prevent catastrophic library wipe from an upstream outage.
-				if len(allSeries) > 100 && len(actualStaleSeries) > len(allSeries)/2 {
-					log.Printf("[Stager] ⚠️ Safety guardrail tripped: %d of %d series (%.1f%%) missing from upstream catalog! Aborting mass soft-deletion.",
-						len(actualStaleSeries), len(allSeries), float64(len(actualStaleSeries))/float64(len(allSeries))*100.0)
-				} else {
-					newlyMarked := 0
-					alreadyPending := 0
-					for _, ss := range actualStaleSeries {
-						folderName := ss.FolderName
-						if folderName == "" {
-							folderName = sanitizer.BuildMovieFolderName(sanitizer.CleanTitle(ss.Title), ss.Year, ss.TMDBID, ss.IMDBID)
-						}
-						seriesPath := filepath.Join(tvRoot, folderName)
-						if s.cfg.RetentionGraceDays > 0 {
-							inserted, sErr := s.database.SoftDeleteItem(seriesPath, "series")
-							if sErr != nil {
-								log.Printf("[Stager] Warning: Failed to soft-delete TV show %q (ID %d): %v", ss.Title, ss.SeriesID, sErr)
-							} else if inserted {
-								newlyMarked++
-								log.Printf("[Stager] Disappeared TV show %q (ID %d) marked for soft deletion (%d-day grace period).", ss.Title, ss.SeriesID, s.cfg.RetentionGraceDays)
-							} else {
-								alreadyPending++
-							}
-						} else {
-							_ = os.RemoveAll(seriesPath)
-							_ = s.database.DeleteSeriesWithCleanup(ss.SeriesID)
-							log.Printf("[Stager] Pruned disappeared TV show %q (ID %d) from disk and database.", ss.Title, ss.SeriesID)
-						}
-					}
-					if alreadyPending > 0 {
-						log.Printf("[Stager] %d newly disappeared TV show(s) marked for soft deletion, %d existing show(s) pending retention timer.", newlyMarked, alreadyPending)
-					}
-				}
-			}
+			s.reconcileStaleSeries(ctx, start, seenSeriesTMDB, seenSeriesFingerprint, softDeletedMap)
 		} else {
 			log.Printf("[Stager] TV series staging pass was incomplete (skipped stale detection to prevent false deletions).")
 		}
@@ -2091,6 +1993,343 @@ func (s *Syncer) StageCatalogDelta(ctx context.Context) error {
 	log.Printf("[Stager] Catalog delta staged in %v. Total: %d movies, %d series. Queue state -> %s | %s | %s",
 		time.Since(start), moviesCount, seriesCount, summary.ProgressString(), summary.RemainingString(), summary.EstimateString())
 	return nil
+}
+
+type upstreamCheckStatus int
+
+const (
+	upstreamConfirmedMissing upstreamCheckStatus = iota
+	upstreamStillPresent
+	upstreamTransientError
+)
+
+type staleCandidate struct {
+	itemID     int
+	itemType   string // "movie" or "series"
+	title      string
+	folderName string
+	itemPath   string
+	verify     func(ctx context.Context) upstreamCheckStatus
+}
+
+// evaluateRemovalTier determines whether to abort (Tier 3), verify & fast-purge atomically (Tier 1),
+// or defer to the retention grace period (Tier 2).
+func evaluateRemovalTier(newlyCount, alreadyPendingCount, totalTracked, recentAtomic int, cfg *models.Config) (abort, tryAtomic bool) {
+	guardrailPct := cfg.MassDeleteGuardrailPct
+	if guardrailPct <= 0 {
+		guardrailPct = 50.0
+	}
+	if totalTracked > 100 && float64(newlyCount+alreadyPendingCount) > float64(totalTracked)*(guardrailPct/100.0) {
+		return true, false
+	}
+
+	if cfg.RetentionGraceDays <= 0 {
+		return false, true
+	}
+
+	if cfg.AtomicDeleteMaxItems <= 0 || newlyCount == 0 {
+		return false, false
+	}
+
+	allowed := cfg.AtomicDeleteMaxItems
+	if totalTracked > 100 && cfg.AtomicDeleteMaxPct > 0 {
+		pctCap := int(float64(totalTracked) * (cfg.AtomicDeleteMaxPct / 100.0))
+		if pctCap < 1 {
+			pctCap = 1
+		}
+		if pctCap < allowed {
+			allowed = pctCap
+		}
+	}
+	if newlyCount > allowed {
+		return false, false
+	}
+	if cfg.AtomicDeleteDailyCap > 0 && recentAtomic+newlyCount > cfg.AtomicDeleteDailyCap {
+		return false, false
+	}
+	return false, true
+}
+
+func (s *Syncer) applyTieredRemovals(ctx context.Context, mediaLabel string, candidates []staleCandidate, alreadyPendingCount, totalTracked int) {
+	if len(candidates) == 0 && alreadyPendingCount == 0 {
+		return
+	}
+
+	recentAtomic := 0
+	if s.cfg.AtomicDeleteDailyCap > 0 && s.database != nil {
+		recentAtomic, _ = s.database.GetRecentAtomicRemovalCount(24 * time.Hour)
+	}
+
+	abort, tryAtomic := evaluateRemovalTier(len(candidates), alreadyPendingCount, totalTracked, recentAtomic, s.cfg)
+	if abort {
+		log.Printf("[Stager] ⚠️ Safety guardrail tripped: %d of %d %s (%.1f%%) missing from upstream catalog! Aborting mass soft-deletion.",
+			len(candidates)+alreadyPendingCount, totalTracked, mediaLabel, float64(len(candidates)+alreadyPendingCount)/float64(totalTracked)*100.0)
+		return
+	}
+
+	newlyMarked := 0
+	purgedAtomic := 0
+	healedCount := 0
+	deferredDueToError := 0
+
+	softDeleteFallback := func(c staleCandidate) {
+		if s.cfg.RetentionGraceDays <= 0 {
+			_ = os.RemoveAll(c.itemPath)
+			s.deleteItemWithCleanup(c.itemType, c.itemID)
+			purgedAtomic++
+			log.Printf("[Stager] Pruned disappeared %s %q (ID %d) from disk and database.", c.itemType, c.title, c.itemID)
+			return
+		}
+		inserted, sErr := s.database.SoftDeleteItem(c.itemPath, c.itemType)
+		if sErr != nil {
+			log.Printf("[Stager] Warning: Failed to soft-delete %s %q (ID %d): %v", c.itemType, c.title, c.itemID, sErr)
+			return
+		}
+		if inserted {
+			newlyMarked++
+			log.Printf("[Stager] Disappeared %s %q (ID %d) marked for soft deletion (%d-day grace period).", c.itemType, c.title, c.itemID, s.cfg.RetentionGraceDays)
+		}
+	}
+
+	for _, c := range candidates {
+		if !tryAtomic {
+			softDeleteFallback(c)
+			continue
+		}
+
+		// Zero-grace mode removes without requiring upstream verification
+		if s.cfg.RetentionGraceDays <= 0 {
+			_ = os.RemoveAll(c.itemPath)
+			s.deleteItemWithCleanup(c.itemType, c.itemID)
+			purgedAtomic++
+			log.Printf("[Stager] Pruned disappeared %s %q (ID %d) from disk and database.", c.itemType, c.title, c.itemID)
+			continue
+		}
+
+		if s.client == nil {
+			softDeleteFallback(c)
+			continue
+		}
+
+		switch c.verify(ctx) {
+		case upstreamConfirmedMissing:
+			_ = os.RemoveAll(c.itemPath)
+			s.deleteItemWithCleanup(c.itemType, c.itemID)
+			_ = s.database.RecordAtomicRemoval(c.itemType, c.itemID)
+			if s.embyClient != nil && s.embyClient.IsConfigured() {
+				_ = s.embyClient.NotifyMediaUpdated(ctx, c.itemType, c.folderName)
+			}
+			purgedAtomic++
+			log.Printf("[Stager] Verified upstream 404 for %s %q (ID %d): atomically purged from disk and database.", c.itemType, c.title, c.itemID)
+		case upstreamStillPresent:
+			healedCount++
+			log.Printf("[Stager] Pagination drift healed for %s %q (ID %d): confirmed still present upstream.", c.itemType, c.title, c.itemID)
+		default:
+			deferredDueToError++
+			softDeleteFallback(c)
+		}
+	}
+
+	if alreadyPendingCount > 0 || purgedAtomic > 0 || healedCount > 0 || deferredDueToError > 0 {
+		log.Printf("[Stager] %s removal summary: %d atomic purge(s), %d healed upstream, %d newly soft-deleted (%d deferred by transient error), %d pending retention timer.",
+			mediaLabel, purgedAtomic, healedCount, newlyMarked, deferredDueToError, alreadyPendingCount)
+	}
+}
+
+func (s *Syncer) deleteItemWithCleanup(itemType string, itemID int) {
+	if itemType == "movie" {
+		_ = s.database.DeleteMovieWithCleanup(itemID)
+		return
+	}
+	_ = s.database.DeleteSeriesWithCleanup(itemID)
+}
+
+func (s *Syncer) reconcileStaleMovies(ctx context.Context, start time.Time, seenTMDB, seenFingerprint, softDeletedMap map[string]bool) {
+	staleMovies, err := s.database.GetStaleMovieStates(start)
+	if err != nil || len(staleMovies) == 0 {
+		return
+	}
+
+	moviesRoot := filepath.Join(s.cfg.OutputDir, "Movies")
+	var candidates []staleCandidate
+	alreadyPending := 0
+
+	for _, sm := range staleMovies {
+		ct := sanitizer.CleanTitle(sm.Title)
+		fp := fmt.Sprintf("%s_%d", strings.ToLower(ct), sm.Year)
+		if (sm.TMDBID != "" && sm.TMDBID != "0" && seenTMDB[sm.TMDBID]) ||
+			(ct != "" && sm.Year > 0 && seenFingerprint[fp]) {
+			_ = s.database.DeleteMovieWithCleanup(sm.MovieID)
+			continue
+		}
+
+		folderName := sm.FolderName
+		if folderName == "" {
+			folderName = sanitizer.BuildMovieFolderName(ct, sm.Year, sm.TMDBID, sm.IMDBID)
+		}
+		moviePath := filepath.Join(moviesRoot, folderName)
+		if softDeletedMap[moviePath] || (folderName != "" && softDeletedMap[folderName]) {
+			alreadyPending++
+			continue
+		}
+
+		movieState := sm
+		candidates = append(candidates, staleCandidate{
+			itemID:     movieState.MovieID,
+			itemType:   "movie",
+			title:      movieState.Title,
+			folderName: folderName,
+			itemPath:   moviePath,
+			verify: func(vCtx context.Context) upstreamCheckStatus {
+				return s.verifyMovieUpstreamMissing(vCtx, movieState)
+			},
+		})
+	}
+
+	allMovies, _ := s.database.GetAllMovieStates()
+	s.applyTieredRemovals(ctx, "movies", candidates, alreadyPending, len(allMovies))
+}
+
+func (s *Syncer) reconcileStaleSeries(ctx context.Context, start time.Time, seenTMDB, seenFingerprint, softDeletedMap map[string]bool) {
+	staleSeries, err := s.database.GetStaleSeriesStates(start)
+	if err != nil || len(staleSeries) == 0 {
+		return
+	}
+
+	tvRoot := filepath.Join(s.cfg.OutputDir, "TV Shows")
+	var candidates []staleCandidate
+	alreadyPending := 0
+
+	for _, ss := range staleSeries {
+		ct := sanitizer.CleanTitle(ss.Title)
+		fp := fmt.Sprintf("%s_%d", strings.ToLower(ct), ss.Year)
+		if (ss.TMDBID != "" && ss.TMDBID != "0" && seenTMDB[ss.TMDBID]) ||
+			(ct != "" && ss.Year > 0 && seenFingerprint[fp]) {
+			_ = s.database.DeleteSeriesWithCleanup(ss.SeriesID)
+			continue
+		}
+
+		folderName := ss.FolderName
+		if folderName == "" {
+			folderName = sanitizer.BuildMovieFolderName(ct, ss.Year, ss.TMDBID, ss.IMDBID)
+		}
+		seriesPath := filepath.Join(tvRoot, folderName)
+		if softDeletedMap[seriesPath] || (folderName != "" && softDeletedMap[folderName]) {
+			alreadyPending++
+			continue
+		}
+
+		seriesState := ss
+		candidates = append(candidates, staleCandidate{
+			itemID:     seriesState.SeriesID,
+			itemType:   "series",
+			title:      seriesState.Title,
+			folderName: folderName,
+			itemPath:   seriesPath,
+			verify: func(vCtx context.Context) upstreamCheckStatus {
+				return s.verifySeriesUpstreamMissing(vCtx, seriesState)
+			},
+		})
+	}
+
+	allSeries, _ := s.database.GetAllSeriesStates()
+	s.applyTieredRemovals(ctx, "series", candidates, alreadyPending, len(allSeries))
+}
+
+func (s *Syncer) verifyMovieUpstreamMissing(ctx context.Context, sm *db.MovieState) upstreamCheckStatus {
+	mv, err := s.client.FetchSingleMovie(ctx, sm.MovieID)
+	if err == nil && mv != nil && mv.ID > 0 {
+		if s.shouldSkipMovie(*mv) {
+			return upstreamConfirmedMissing
+		}
+		_ = s.database.BatchStageMovies([]models.Movie{*mv})
+		return upstreamStillPresent
+	}
+	if errors.Is(err, client.ErrRateLimited) {
+		if s.cfg.CircuitBreakerEnabled {
+			s.tripCircuitBreaker()
+		}
+		return upstreamTransientError
+	}
+	if !errors.Is(err, client.ErrNotFound) {
+		return upstreamTransientError
+	}
+
+	if searchTerm := rediscoverSearchTerm(sm.Title, sm.Year); searchTerm != "" {
+		cands, sErr := s.client.SearchMovies(ctx, searchTerm)
+		if sErr == nil {
+			for i := range cands {
+				cand := cands[i]
+				if s.shouldSkipMovie(cand) {
+					continue
+				}
+				if matchesCatalogFingerprint(sm.TMDBID, sm.IMDBID, sm.Title, sm.Year, cand.TMDBID, cand.IMDBID, cand.Name, cand.Year) {
+					_ = s.database.BatchStageMovies([]models.Movie{cand})
+					return upstreamStillPresent
+				}
+			}
+			return upstreamConfirmedMissing
+		}
+		if errors.Is(sErr, client.ErrRateLimited) {
+			if s.cfg.CircuitBreakerEnabled {
+				s.tripCircuitBreaker()
+			}
+			return upstreamTransientError
+		}
+		if !errors.Is(sErr, client.ErrNotFound) {
+			return upstreamTransientError
+		}
+	}
+
+	return upstreamConfirmedMissing
+}
+
+func (s *Syncer) verifySeriesUpstreamMissing(ctx context.Context, ss *db.SeriesState) upstreamCheckStatus {
+	srs, err := s.client.FetchSingleSeries(ctx, ss.SeriesID)
+	if err == nil && srs != nil && srs.ID > 0 {
+		if s.shouldSkipSeries(*srs) {
+			return upstreamConfirmedMissing
+		}
+		_ = s.database.BatchStageSeries([]models.Series{*srs})
+		return upstreamStillPresent
+	}
+	if errors.Is(err, client.ErrRateLimited) {
+		if s.cfg.CircuitBreakerEnabled {
+			s.tripCircuitBreaker()
+		}
+		return upstreamTransientError
+	}
+	if !errors.Is(err, client.ErrNotFound) {
+		return upstreamTransientError
+	}
+
+	if searchTerm := rediscoverSearchTerm(ss.Title, ss.Year); searchTerm != "" {
+		cands, sErr := s.client.SearchSeries(ctx, searchTerm)
+		if sErr == nil {
+			for i := range cands {
+				cand := cands[i]
+				if s.shouldSkipSeries(cand) {
+					continue
+				}
+				if matchesCatalogFingerprint(ss.TMDBID, ss.IMDBID, ss.Title, ss.Year, cand.TMDBID, cand.IMDBID, cand.Name, cand.Year) {
+					_ = s.database.BatchStageSeries([]models.Series{cand})
+					return upstreamStillPresent
+				}
+			}
+			return upstreamConfirmedMissing
+		}
+		if errors.Is(sErr, client.ErrRateLimited) {
+			if s.cfg.CircuitBreakerEnabled {
+				s.tripCircuitBreaker()
+			}
+			return upstreamTransientError
+		}
+		if !errors.Is(sErr, client.ErrNotFound) {
+			return upstreamTransientError
+		}
+	}
+
+	return upstreamConfirmedMissing
 }
 
 type itemSummary struct {

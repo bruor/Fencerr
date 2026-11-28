@@ -25,6 +25,10 @@ func DefaultConfig() *models.Config {
 		FetchAheadCount:           0,
 		PrefetchDelay:             5 * time.Minute,
 		RetentionGraceDays:        7,
+		AtomicDeleteMaxItems:      25,
+		AtomicDeleteMaxPct:        1.0,
+		AtomicDeleteDailyCap:      50,
+		MassDeleteGuardrailPct:    25.0,
 		Port:                  8080,
 		URL:                   "http://localhost:8080",
 		SyncInterval:          4 * time.Hour,
@@ -181,6 +185,26 @@ func LoadConfig() *models.Config {
 	if v := os.Getenv("RETENTION_GRACE_DAYS"); v != "" {
 		if d, err := strconv.Atoi(v); err == nil {
 			cfg.RetentionGraceDays = d
+		}
+	}
+	if v := os.Getenv("ATOMIC_DELETE_MAX_ITEMS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			cfg.AtomicDeleteMaxItems = n
+		}
+	}
+	if v := os.Getenv("ATOMIC_DELETE_MAX_PCT"); v != "" {
+		if p, err := strconv.ParseFloat(v, 64); err == nil && p >= 0 {
+			cfg.AtomicDeleteMaxPct = p
+		}
+	}
+	if v := os.Getenv("ATOMIC_DELETE_DAILY_CAP"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			cfg.AtomicDeleteDailyCap = n
+		}
+	}
+	if v := os.Getenv("MASS_DELETE_GUARDRAIL_PCT"); v != "" {
+		if p, err := strconv.ParseFloat(v, 64); err == nil && p > 0 && p <= 100 {
+			cfg.MassDeleteGuardrailPct = p
 		}
 	}
 	if v := os.Getenv("BATCH_SIZE"); v != "" {

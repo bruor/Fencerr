@@ -245,4 +245,21 @@ func TestPrefetchCountConfiguration(t *testing.T) {
 	os.Unsetenv("FETCH_AHEAD_COUNT")
 }
 
+func TestTieredRemovalConfig(t *testing.T) {
+	cfg := DefaultConfig()
+	if cfg.AtomicDeleteMaxItems != 25 || cfg.AtomicDeleteMaxPct != 1.0 || cfg.AtomicDeleteDailyCap != 50 || cfg.MassDeleteGuardrailPct != 25.0 {
+		t.Fatalf("Unexpected tiered removal defaults: %+v", cfg)
+	}
+
+	t.Setenv("ATOMIC_DELETE_MAX_ITEMS", "10")
+	t.Setenv("ATOMIC_DELETE_MAX_PCT", "2.5")
+	t.Setenv("ATOMIC_DELETE_DAILY_CAP", "30")
+	t.Setenv("MASS_DELETE_GUARDRAIL_PCT", "15.0")
+
+	loaded := LoadConfig()
+	if loaded.AtomicDeleteMaxItems != 10 || loaded.AtomicDeleteMaxPct != 2.5 || loaded.AtomicDeleteDailyCap != 30 || loaded.MassDeleteGuardrailPct != 15.0 {
+		t.Errorf("Unexpected tiered removal loaded config: %+v", loaded)
+	}
+}
+
 

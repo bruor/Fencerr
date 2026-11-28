@@ -1722,6 +1722,302 @@ func TestStageCatalogDeltaActivatedMovieSoftDeleteAndRediscovery(t *testing.T) {
 	}
 }
 
+func TestTieredRemovalAtomicVsCooldown(t *testing.T) {
+	// 1. Confirmed 404 on single missing movie -> Tier 1 immediate purge (bypasses cooldown)
+	t.Run("AtomicConfirmed404BypassesCooldown", func(t *testing.T) {
+		tempDir := t.TempDir()
+		database, err := db.Open(filepath.Join(tempDir, "atomic_404.db"))
+		if err != nil {
+			t.Fatalf("Open DB failed: %v", err)
+		}
+		defer database.Close()
+
+		movieFolder := filepath.Join(tempDir, "Movies", "Gone Film (2026) [tmdbid=111]")
+		_ = os.MkdirAll(movieFolder, 0755)
+		_ = os.WriteFile(filepath.Join(movieFolder, "Gone Film (2026).strm"), []byte("http://localhost:9199/play/movie/tmdb:111"), 0644)
+
+		_ = database.UpsertInitialMovieState(101, "111", "", "Gone Film", 2026, "Gone Film (2026) [tmdbid=111]")
+		_ = database.SetMovieActivated(101, "111", "Gone Film")
+		_ = database.SaveStreamVariant(&db.StreamVariant{ItemID: 101, ItemType: "movie", VariantKey: "base", TargetURL: "http://dispatcharr/101"})
+
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.URL.Path == "/api/vod/movies/" && r.URL.Query().Get("search") != "":
+				_, _ = w.Write([]byte(`{"count": 0, "results": []}`))
+			case r.URL.Path == "/api/vod/movies/":
+				_, _ = w.Write([]byte(`{"count": 1, "results": [{"id": 999, "name": "Keep Film", "year": 2026, "tmdb_id": "999"}]}`))
+			case r.URL.Path == "/api/vod/series/":
+				_, _ = w.Write([]byte(`{"count": 0, "results": []}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer ts.Close()
+
+		cfg := &models.Config{
+			DispatcharrURL:       ts.URL,
+			OutputDir:            tempDir,
+			RetentionGraceDays:   7,
+			AtomicDeleteMaxItems: 5,
+			AtomicDeleteMaxPct:   1.0,
+			AtomicDeleteDailyCap: 10,
+		}
+		s := NewSyncer(cfg, client.NewClient(ts.URL, "k"), database)
+		if err := s.StageCatalogDelta(context.Background()); err != nil {
+			t.Fatalf("StageCatalogDelta failed: %v", err)
+		}
+
+		if _, statErr := os.Stat(movieFolder); !os.IsNotExist(statErr) {
+			t.Errorf("Expected movie folder to be hard-deleted immediately on confirmed 404")
+		}
+		if st, _ := database.GetMovieState(101); st != nil {
+			t.Errorf("Expected movie_state 101 to be deleted, got %+v", st)
+		}
+		if vars, _ := database.GetMovieStreamVariants(101); len(vars) != 0 {
+			t.Errorf("Expected stream_variants 101 to be deleted, got %d", len(vars))
+		}
+		if cnt, _ := database.GetPendingSoftDeletedCount(); cnt != 0 {
+			t.Errorf("Expected 0 soft_deleted_items after confirmed atomic purge, got %d", cnt)
+		}
+		if auditCnt, _ := database.GetRecentAtomicRemovalCount(24 * time.Hour); auditCnt != 1 {
+			t.Errorf("Expected 1 atomic removal recorded, got %d", auditCnt)
+		}
+	})
+
+	// 2. Single missing movie returns 200 on FetchSingleMovie (pagination drift) -> healed, NOT deleted
+	t.Run("PaginationDriftHealedOnSingleLookup", func(t *testing.T) {
+		tempDir := t.TempDir()
+		database, err := db.Open(filepath.Join(tempDir, "drift.db"))
+		if err != nil {
+			t.Fatalf("Open DB failed: %v", err)
+		}
+		defer database.Close()
+
+		movieFolder := filepath.Join(tempDir, "Movies", "Drifted Film (2026) [tmdbid=222]")
+		_ = os.MkdirAll(movieFolder, 0755)
+		_ = database.UpsertInitialMovieState(201, "222", "", "Drifted Film", 2026, "Drifted Film (2026) [tmdbid=222]")
+		_ = database.SetMovieActivated(201, "222", "Drifted Film")
+
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/api/vod/movies/":
+				_, _ = w.Write([]byte(`{"count": 1, "results": [{"id": 999, "name": "Keep Film", "year": 2026, "tmdb_id": "999"}]}`))
+			case "/api/vod/series/":
+				_, _ = w.Write([]byte(`{"count": 0, "results": []}`))
+			case "/api/vod/movies/201/":
+				_, _ = w.Write([]byte(`{"id": 201, "name": "Drifted Film", "year": 2026, "tmdb_id": "222"}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer ts.Close()
+
+		cfg := &models.Config{
+			DispatcharrURL:       ts.URL,
+			OutputDir:            tempDir,
+			RetentionGraceDays:   7,
+			AtomicDeleteMaxItems: 5,
+		}
+		s := NewSyncer(cfg, client.NewClient(ts.URL, "k"), database)
+		_ = s.StageCatalogDelta(context.Background())
+
+		if _, statErr := os.Stat(movieFolder); os.IsNotExist(statErr) {
+			t.Errorf("Expected movie folder to remain on disk after pagination drift heal")
+		}
+		if st, _ := database.GetMovieState(201); st == nil || !st.IsActivated {
+			t.Errorf("Expected movie_state 201 to remain activated, got %+v", st)
+		}
+		if cnt, _ := database.GetPendingSoftDeletedCount(); cnt != 0 {
+			t.Errorf("Expected 0 soft_deleted_items, got %d", cnt)
+		}
+	})
+
+	// 3. Transient 502 error on FetchSingleMovie -> falls back to Tier 2 grace period
+	t.Run("TransientAPIErrorFallsBackToGracePeriod", func(t *testing.T) {
+		tempDir := t.TempDir()
+		database, err := db.Open(filepath.Join(tempDir, "transient.db"))
+		if err != nil {
+			t.Fatalf("Open DB failed: %v", err)
+		}
+		defer database.Close()
+
+		movieFolder := filepath.Join(tempDir, "Movies", "Glitch Film (2026) [tmdbid=333]")
+		_ = os.MkdirAll(movieFolder, 0755)
+		_ = database.UpsertInitialMovieState(301, "333", "", "Glitch Film", 2026, "Glitch Film (2026) [tmdbid=333]")
+
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/api/vod/movies/":
+				_, _ = w.Write([]byte(`{"count": 1, "results": [{"id": 999, "name": "Keep Film", "year": 2026, "tmdb_id": "999"}]}`))
+			case "/api/vod/series/":
+				_, _ = w.Write([]byte(`{"count": 0, "results": []}`))
+			case "/api/vod/movies/301/":
+				w.WriteHeader(http.StatusBadGateway)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer ts.Close()
+
+		cfg := &models.Config{
+			DispatcharrURL:       ts.URL,
+			OutputDir:            tempDir,
+			RetentionGraceDays:   7,
+			AtomicDeleteMaxItems: 5,
+		}
+		s := NewSyncer(cfg, client.NewClient(ts.URL, "k"), database)
+		_ = s.StageCatalogDelta(context.Background())
+
+		if _, statErr := os.Stat(movieFolder); os.IsNotExist(statErr) {
+			t.Errorf("Expected movie folder to remain on disk during grace fallback")
+		}
+		if cnt, _ := database.GetPendingSoftDeletedCount(); cnt != 1 {
+			t.Errorf("Expected 1 soft_deleted_item on 502 fallback, got %d", cnt)
+		}
+	})
+
+	// 4. Bulk removal exceeding AtomicDeleteMaxItems -> Tier 2 grace period without calling single-item probe
+	t.Run("BulkRemovalRespectsGracePeriod", func(t *testing.T) {
+		tempDir := t.TempDir()
+		database, err := db.Open(filepath.Join(tempDir, "bulk.db"))
+		if err != nil {
+			t.Fatalf("Open DB failed: %v", err)
+		}
+		defer database.Close()
+
+		for i := 1; i <= 3; i++ {
+			_ = database.UpsertInitialMovieState(400+i, fmt.Sprintf("40%d", i), "", fmt.Sprintf("Bulk Film %d", i), 2026, fmt.Sprintf("Bulk Film %d (2026) [tmdbid=40%d]", i, i))
+		}
+
+		singleProbeCalls := 0
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/api/vod/movies/":
+				_, _ = w.Write([]byte(`{"count": 1, "results": [{"id": 999, "name": "Keep Film", "year": 2026, "tmdb_id": "999"}]}`))
+			case "/api/vod/series/":
+				_, _ = w.Write([]byte(`{"count": 0, "results": []}`))
+			default:
+				singleProbeCalls++
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer ts.Close()
+
+		cfg := &models.Config{
+			DispatcharrURL:       ts.URL,
+			OutputDir:            tempDir,
+			RetentionGraceDays:   7,
+			AtomicDeleteMaxItems: 2, // 3 missing > 2
+		}
+		s := NewSyncer(cfg, client.NewClient(ts.URL, "k"), database)
+		_ = s.StageCatalogDelta(context.Background())
+
+		if singleProbeCalls != 0 {
+			t.Errorf("Expected 0 single-item probes when bulk threshold exceeded, got %d", singleProbeCalls)
+		}
+		if cnt, _ := database.GetPendingSoftDeletedCount(); cnt != 3 {
+			t.Errorf("Expected all 3 bulk-removed items in soft_deleted_items, got %d", cnt)
+		}
+	})
+
+	// 5. Daily atomic cap exhausted -> falls back to Tier 2 grace period
+	t.Run("DailyAtomicCapFallsBackToGracePeriod", func(t *testing.T) {
+		tempDir := t.TempDir()
+		database, err := db.Open(filepath.Join(tempDir, "cap.db"))
+		if err != nil {
+			t.Fatalf("Open DB failed: %v", err)
+		}
+		defer database.Close()
+
+		_ = database.RecordAtomicRemoval("movie", 1)
+		_ = database.RecordAtomicRemoval("movie", 2)
+		_ = database.UpsertInitialMovieState(501, "501", "", "Capped Film", 2026, "Capped Film (2026) [tmdbid=501]")
+
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/api/vod/movies/":
+				_, _ = w.Write([]byte(`{"count": 1, "results": [{"id": 999, "name": "Keep Film", "year": 2026, "tmdb_id": "999"}]}`))
+			case "/api/vod/series/":
+				_, _ = w.Write([]byte(`{"count": 0, "results": []}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer ts.Close()
+
+		cfg := &models.Config{
+			DispatcharrURL:       ts.URL,
+			OutputDir:            tempDir,
+			RetentionGraceDays:   7,
+			AtomicDeleteMaxItems: 5,
+			AtomicDeleteDailyCap: 2, // Already reached
+		}
+		s := NewSyncer(cfg, client.NewClient(ts.URL, "k"), database)
+		_ = s.StageCatalogDelta(context.Background())
+
+		if cnt, _ := database.GetPendingSoftDeletedCount(); cnt != 1 {
+			t.Errorf("Expected capped item to fall back to soft_deleted_items, got %d", cnt)
+		}
+		if st, _ := database.GetMovieState(501); st == nil {
+			t.Errorf("Expected movie_state 501 to be kept during grace fallback")
+		}
+	})
+
+	// 6. Catastrophic guardrail (> MassDeleteGuardrailPct with > 100 tracked items) -> aborts all removals
+	t.Run("MassDeleteGuardrailAbortsAllRemovals", func(t *testing.T) {
+		tempDir := t.TempDir()
+		database, err := db.Open(filepath.Join(tempDir, "guardrail.db"))
+		if err != nil {
+			t.Fatalf("Open DB failed: %v", err)
+		}
+		defer database.Close()
+
+		for i := 1; i <= 110; i++ {
+			_ = database.UpsertInitialMovieState(600+i, fmt.Sprintf("6%03d", i), "", fmt.Sprintf("Movie %d", i), 2026, fmt.Sprintf("Movie %d (2026) [tmdbid=6%03d]", i, i))
+		}
+
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/api/vod/movies/":
+				// Return only 50 of 110 movies (> 50% missing > 25% guardrail)
+				var results []string
+				for i := 1; i <= 50; i++ {
+					results = append(results, fmt.Sprintf(`{"id": %d, "name": "Movie %d", "year": 2026, "tmdb_id": "6%03d"}`, 600+i, i, i))
+				}
+				_, _ = w.Write([]byte(fmt.Sprintf(`{"count": 50, "results": [%s]}`, strings.Join(results, ","))))
+			case "/api/vod/series/":
+				_, _ = w.Write([]byte(`{"count": 0, "results": []}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer ts.Close()
+
+		cfg := &models.Config{
+			DispatcharrURL:         ts.URL,
+			OutputDir:              tempDir,
+			RetentionGraceDays:     7,
+			AtomicDeleteMaxItems:   25,
+			MassDeleteGuardrailPct: 25.0,
+		}
+		s := NewSyncer(cfg, client.NewClient(ts.URL, "k"), database)
+		_ = s.StageCatalogDelta(context.Background())
+
+		if cnt, _ := database.GetPendingSoftDeletedCount(); cnt != 0 {
+			t.Errorf("Expected 0 soft_deleted_items when mass delete guardrail trips, got %d", cnt)
+		}
+		if all, _ := database.GetAllMovieStates(); len(all) != 110 {
+			t.Errorf("Expected all 110 movies preserved when guardrail trips, got %d", len(all))
+		}
+	})
+}
+
 
 
 

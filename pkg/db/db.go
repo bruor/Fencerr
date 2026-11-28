@@ -188,6 +188,13 @@ func (d *DB) initSchema() error {
 		UNIQUE(item_type, item_id, action)
 	);
 
+	CREATE TABLE IF NOT EXISTS removal_audit (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		item_type TEXT NOT NULL,
+		item_id INTEGER NOT NULL,
+		removed_at DATETIME NOT NULL
+	);
+
 	CREATE INDEX IF NOT EXISTS idx_series_state_activated ON series_state(is_activated, status);
 	CREATE INDEX IF NOT EXISTS idx_series_state_tmdb ON series_state(tmdb_id);
 	CREATE INDEX IF NOT EXISTS idx_series_state_imdb ON series_state(imdb_id);
@@ -198,6 +205,7 @@ func (d *DB) initSchema() error {
 	CREATE INDEX IF NOT EXISTS idx_movie_state_title_year ON movie_state(title, year);
 	CREATE INDEX IF NOT EXISTS idx_stream_variants_lookup ON stream_variants(item_id, item_type, season_num, episode_num, variant_key);
 	CREATE INDEX IF NOT EXISTS idx_sync_queue_poll ON sync_queue(status, priority DESC, id ASC);
+	CREATE INDEX IF NOT EXISTS idx_removal_audit_time ON removal_audit(removed_at);
 	`
 
 	if _, err := d.conn.Exec(schema); err != nil {
@@ -1575,6 +1583,23 @@ func (d *DB) DeleteSeriesWithCleanup(seriesID int) error {
 		return err
 	}
 	return tx.Commit()
+}
+
+// RecordAtomicRemoval records an atomic hard deletion for rolling daily cap accounting and prunes entries older than 48h.
+func (d *DB) RecordAtomicRemoval(itemType string, itemID int) error {
+	now := time.Now()
+	pruneCutoff := formatDBTime(now.Add(-48 * time.Hour))
+	_, _ = d.conn.Exec(`DELETE FROM removal_audit WHERE removed_at < ?`, pruneCutoff)
+	_, err := d.conn.Exec(`INSERT INTO removal_audit (item_type, item_id, removed_at) VALUES (?, ?, ?)`, itemType, itemID, formatDBTime(now))
+	return err
+}
+
+// GetRecentAtomicRemovalCount returns the number of atomic hard removals recorded within the given time window.
+func (d *DB) GetRecentAtomicRemovalCount(window time.Duration) (int, error) {
+	cutoff := formatDBTime(time.Now().Add(-window))
+	var count int
+	err := d.conn.QueryRow(`SELECT COUNT(*) FROM removal_audit WHERE removed_at >= ?`, cutoff).Scan(&count)
+	return count, err
 }
 
 // PurgeExpiredSoftDeletedItem removes an expired item from soft deletion and cleans up all matching database records transactionally.
