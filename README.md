@@ -106,7 +106,7 @@ Existing v1 deployments upgrade automatically on first v2 startup:
 go test -v -race ./...
 
 # Build static CGO-free binary
-CGO_ENABLED=0 go build -o fencerr ./cmd/dp2strm
+CGO_ENABLED=0 go build -o fencerr ./cmd/fencerr
 
 # Run Dispatcharr companion plugin tests
 cd integrations/dispatcharr && python3 -m unittest discover -s tests -v

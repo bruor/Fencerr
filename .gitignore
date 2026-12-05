@@ -13,7 +13,9 @@ config.json
 *.db
 
 # Build & Binary Artifacts
-xctostrm
+/fencerr
+/dp2strm
+/xctostrm
 *.exe
 *.exe?
 *.dll

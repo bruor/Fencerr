@@ -17,8 +17,8 @@ COPY pkg/ ./pkg/
 # Build statically linked binary (0 CGO, pure Go modernc.org/sqlite)
 RUN CGO_ENABLED=0 GOOS=linux go build \
     -ldflags="-w -s" \
-    -o /build/dp2strm \
-    ./cmd/dp2strm
+    -o /build/fencerr \
+    ./cmd/fencerr
 
 # Stage 2: Final lightweight runtime container
 FROM alpine:3.19 AS final
@@ -28,10 +28,10 @@ RUN apk add --no-cache ca-certificates tzdata
 WORKDIR /app
 
 # Copy binary from builder
-COPY --from=builder /build/dp2strm /app/dp2strm
+COPY --from=builder /build/fencerr /app/fencerr
 
 # Create default output data directory
 RUN mkdir -p /data/strm
 
-# Run dp2strm daemon
-ENTRYPOINT ["/app/dp2strm"]
+# Run fencerr daemon
+ENTRYPOINT ["/app/fencerr"]

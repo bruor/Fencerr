@@ -3,7 +3,7 @@
 Fencerr is a standalone Go application (`module dp2strm`, CGO-free SQLite `fencerr.db`) plus an independently versioned standalone Dispatcharr companion plugin under `integrations/dispatcharr/`.
 
 ## Repository Layout
-- `cmd/dp2strm/`: Main application entrypoint (`Fencerr`).
+- `cmd/fencerr/`: Main application entrypoint (`Fencerr`).
 - `pkg/`: Core Go packages:
   - `pkg/source/xc`: Pure Xtream Codes API client, URL builder, and credential redactor (`RedactURL`).
   - `pkg/config`, `pkg/models`: v2 env configuration, deprecation warnings, DB path resolution (`fencerr.db`), priority constants.
@@ -25,5 +25,5 @@ Fencerr is a standalone Go application (`module dp2strm`, CGO-free SQLite `fence
 
 ## Verification Commands
 - **Go tests (with race detector)**: `go test -v -race ./...`
-- **CGO-free binary build**: `CGO_ENABLED=0 go build ./cmd/dp2strm`
+- **CGO-free binary build**: `CGO_ENABLED=0 go build ./cmd/fencerr`
 - **Dispatcharr plugin tests**: `cd integrations/dispatcharr && python3 -m unittest discover -s tests -v`
