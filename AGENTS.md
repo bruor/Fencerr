@@ -14,11 +14,11 @@ Fencerr is a standalone Go application (`module dp2strm`, CGO-free SQLite `fence
   - `pkg/sanitizer`, `pkg/nfo`, `pkg/versioning`, `pkg/strm`, `pkg/assets`.
 - `integrations/dispatcharr/`: Standalone Dispatcharr companion plugin (`manifest_version: 2`, `Fencerr-<version>.zip`), exposing upstream `last_modified` and triggering immediate episode refreshes when `last_modified` bumps.
 - `.github/workflows/dispatcharr-plugin-release.yml`: Plugin test & manifest-driven release workflow (`plugin-v<version>`).
-- `DISPATCHARR_API_SAFETY.md`: Mandatory safety constraints for Dispatcharr XC polling & pacing.
+- `docs/ARCHITECTURE.md`: v2 XC-first design invariants, Emby self-healing layers, XC server & companion-plugin safety guidelines, and v1 (`dp2strm`) migration details.
 
 ## Development Guidelines
 - Keep the Go build 100% CGO-free (`modernc.org/sqlite` pure-Go SQLite driver) so static Alpine Docker builds continue to work.
-- Read and follow `DISPATCHARR_API_SAFETY.md` before changing any XC polling, drip-activation pacing, or episode-refresh logic.
+- Read and follow `docs/ARCHITECTURE.md` (especially Section 5: *XC Server & Companion Plugin Safety Guidelines*) before changing any XC polling, drip-activation pacing, deletion logic, or episode-refresh logic, and keep it up to date with architectural changes.
 - Always scrub XC URLs with `xc.RedactURL` before logging; keep `/sync`, `/stage`, `/status`, and `/debug/*` gated by `requireAdminAuth`.
 - Do not write content `.nfo` or artwork files; keep only the temporary `S01E01` placeholder `.nfo` for unactivated series.
 - Maintain independent versioning for `integrations/dispatcharr/` (`plugin.json` `version` == `Plugin.version` in `plugin.py`).
