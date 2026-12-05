@@ -21,7 +21,9 @@ Fencerr is a standalone Go application (`module dp2strm`, CGO-free SQLite `fence
 - Read and follow `DISPATCHARR_API_SAFETY.md` before changing any XC polling, drip-activation pacing, or episode-refresh logic.
 - Always scrub XC URLs with `xc.RedactURL` before logging; keep `/sync`, `/stage`, `/status`, and `/debug/*` gated by `requireAdminAuth`.
 - Do not write content `.nfo` or artwork files; keep only the temporary `S01E01` placeholder `.nfo` for unactivated series.
-- Maintain independent versioning for `integrations/dispatcharr/` (`plugin.json` `version` == `Plugin.version` in `plugin.py`). Import Dispatcharr modules via `importlib.import_module(...)` (never `sys.modules.get(...)` before importing).
+- Maintain independent versioning for `integrations/dispatcharr/` (`plugin.json` `version` == `Plugin.version` in `plugin.py`).
+- **Manifest-driven plugin releases:** `.github/workflows/dispatcharr-plugin-release.yml` uploads `Fencerr-<version>.zip` as a workflow artifact on branch pushes and only creates a new `plugin-v<version>` GitHub Release on `main` when `plugin-v<version>` does not already exist on `origin`. Always bump `version` (`X.Y.Z`) in both `integrations/dispatcharr/plugin.json` and `integrations/dispatcharr/plugin.py` when shipping plugin changes for release.
+- Import Dispatcharr modules via `importlib.import_module(...)` (never `sys.modules.get(...)` before importing) to avoid partial-module races during concurrent worker/leader startup.
 
 ## Verification Commands
 - **Go tests (with race detector)**: `go test -v -race ./...`

@@ -1,97 +1,122 @@
-name: Release Dispatcharr Plugin
+name: Dispatcharr Plugin Release
 
 on:
   push:
     branches:
-      - main
+      - '**'
     paths:
-      - "integrations/dispatcharr/**"
-      - ".github/workflows/dispatcharr-plugin-release.yml"
+      - 'integrations/dispatcharr/**'
+      - '.github/workflows/dispatcharr-plugin-release.yml'
     tags:
-      - "plugin-v*"
+      - 'plugin-v*'
+  pull_request:
+    paths:
+      - 'integrations/dispatcharr/**'
   workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
-  build-and-release:
+  test:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: integrations/dispatcharr
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: '3.12'
 
-      - name: Run Dispatcharr plugin unit tests
-        working-directory: integrations/dispatcharr
+      - name: Run unit tests
         run: python3 -m unittest discover -s tests -v
 
-      - name: Verify manifest version matches Plugin.version
+  build-and-release:
+    needs: test
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: integrations/dispatcharr
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine and verify plugin version
         id: version
         run: |
-          VERSION=$(python3 - <<'PY'
+          python3 - <<'EOF'
           import ast
           import json
+          import os
+          import subprocess
           from pathlib import Path
 
-          manifest = json.loads(Path("integrations/dispatcharr/plugin.json").read_text(encoding="utf-8"))
-          m_ver = str(manifest["version"]).strip()
-
-          tree = ast.parse(Path("integrations/dispatcharr/plugin.py").read_text(encoding="utf-8"))
-          p_ver = None
+          manifest_ver = json.loads(Path("plugin.json").read_text(encoding="utf-8"))["version"].strip()
+          tree = ast.parse(Path("plugin.py").read_text(encoding="utf-8"))
+          py_ver = ""
           for node in tree.body:
               if isinstance(node, ast.ClassDef) and node.name == "Plugin":
                   for stmt in node.body:
                       if isinstance(stmt, ast.Assign):
                           for tgt in stmt.targets:
                               if isinstance(tgt, ast.Name) and tgt.id == "version":
-                                  p_ver = ast.literal_eval(stmt.value)
+                                  py_ver = str(ast.literal_eval(stmt.value)).strip()
 
-          if not m_ver or m_ver != str(p_ver).strip():
-              raise SystemExit(f"Version mismatch: plugin.json={m_ver!r}, plugin.py={p_ver!r}")
-          print(m_ver)
-          PY
+          assert manifest_ver and manifest_ver == py_ver, (
+              f"Version mismatch between plugin.json ({manifest_ver}) and plugin.py ({py_ver})"
           )
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "tag=plugin-v${VERSION}" >> "$GITHUB_OUTPUT"
 
-      - name: Package Fencerr plugin ZIP archive
+          ref = os.environ.get("GITHUB_REF", "")
+          if ref.startswith("refs/tags/plugin-v"):
+              tag_ver = os.environ["GITHUB_REF_NAME"].removeprefix("plugin-v")
+              assert manifest_ver == tag_ver, (
+                  f"Tag version mismatch: tag={tag_ver}, plugin.json={manifest_ver}, plugin.py={py_ver}"
+              )
+
+          tag = f"plugin-v{manifest_ver}"
+          exists = subprocess.run(
+              ["git", "ls-remote", "--exit-code", "--tags", "origin", f"refs/tags/{tag}"],
+              stdout=subprocess.DEVNULL,
+              stderr=subprocess.DEVNULL,
+          ).returncode == 0
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={manifest_ver}\n")
+              out.write(f"tag={tag}\n")
+              out.write(f"exists={'true' if exists else 'false'}\n")
+          print(f"Verified plugin version {manifest_ver} (tag={tag}, exists={exists})")
+          EOF
+
+      - name: Package Fencerr plugin zip
         run: |
-          VERSION="${{ steps.version.outputs.version }}"
-          ARCHIVE="Fencerr-${VERSION}.zip"
+          PLUGIN_VER="${{ steps.version.outputs.version }}"
           rm -rf build && mkdir -p build/fencerr
-          cp integrations/dispatcharr/plugin.json \
-             integrations/dispatcharr/plugin.py \
-             integrations/dispatcharr/README.md \
-             build/fencerr/
-          (cd build && zip -r "../${ARCHIVE}" fencerr/)
-          sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
-          echo "archive=${ARCHIVE}" >> "$GITHUB_OUTPUT"
-        id: pkg
+          cp plugin.json plugin.py README.md build/fencerr/
+          cd build && zip -r "../Fencerr-${PLUGIN_VER}.zip" fencerr/
+          cd ..
+          sha256sum "Fencerr-${PLUGIN_VER}.zip" > "Fencerr-${PLUGIN_VER}.zip.sha256"
 
-      - name: Check whether plugin tag already exists
-        id: tag_check
-        run: |
-          TAG="${{ steps.version.outputs.tag }}"
-          if git ls-remote --tags origin "refs/tags/${TAG}" | grep -q "${TAG}"; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-          fi
+      - name: Upload plugin build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Fencerr-${{ steps.version.outputs.version }}
+          path: |
+            integrations/dispatcharr/Fencerr-${{ steps.version.outputs.version }}.zip
+            integrations/dispatcharr/Fencerr-${{ steps.version.outputs.version }}.zip.sha256
 
       - name: Publish GitHub Release
-        if: steps.tag_check.outputs.exists == 'false'
+        if: (github.ref == 'refs/heads/main' && steps.version.outputs.exists != 'true') || startsWith(github.ref, 'refs/tags/plugin-v') || github.event_name == 'workflow_dispatch'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.version.outputs.tag }}
-          name: Fencerr Dispatcharr Plugin ${{ steps.version.outputs.version }}
-          generate_release_notes: true
+          name: Fencerr Dispatcharr Plugin ${{ steps.version.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           files: |
-            ${{ steps.pkg.outputs.archive }}
-            ${{ steps.pkg.outputs.archive }}.sha256
+            integrations/dispatcharr/Fencerr-${{ steps.version.outputs.version }}.zip
+            integrations/dispatcharr/Fencerr-${{ steps.version.outputs.version }}.zip.sha256
+          generate_release_notes: true
+          make_latest: true
