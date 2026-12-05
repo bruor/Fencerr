@@ -104,9 +104,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: Fencerr-${{ steps.version.outputs.version }}
-          path: |
-            integrations/dispatcharr/Fencerr-${{ steps.version.outputs.version }}.zip
-            integrations/dispatcharr/Fencerr-${{ steps.version.outputs.version }}.zip.sha256
+          path: integrations/dispatcharr/build
 
       - name: Publish GitHub Release
         if: (github.ref == 'refs/heads/main' && steps.version.outputs.exists != 'true') || startsWith(github.ref, 'refs/tags/plugin-v') || github.event_name == 'workflow_dispatch'

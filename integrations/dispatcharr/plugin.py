@@ -108,7 +108,7 @@ def _parse_upstream_last_modified(custom_properties, now_ts=None):
 
 class Plugin:
     name = "Fencerr"
-    version = "1.0.0"
+    version = "1.0.1"
     description = (
         "Improves Dispatcharr's Xtream Codes (XC) series update detection for Fencerr and any "
         "standalone XC client by exposing upstream last_modified timestamps on get_series/get_series_info "
@@ -243,6 +243,13 @@ class Plugin:
         if default is not None:
             return default
         return DEFAULT_SETTINGS.get(key)
+
+    def is_enabled(self) -> bool:
+        """Return True only when both Dispatcharr's PluginConfig.enabled and settings['enabled'] are True."""
+        cfg = self._get_plugin_config()
+        if cfg is not None and hasattr(cfg, "enabled") and not bool(cfg.enabled):
+            return False
+        return _coerce_bool(self.get_setting("enabled", True), default=True)
 
     def _enrich_series_list(self, series_list, category_id=None) -> int:
         """
@@ -412,7 +419,7 @@ class Plugin:
             def hooked_xc_get_series(request, user, category_id=None):
                 result = orig_get_series(request, user, category_id)
                 plugin = ACTIVE_PLUGIN or self
-                if not _coerce_bool(plugin.get_setting("enabled", True), default=True):
+                if not plugin.is_enabled():
                     return result
                 try:
                     enriched = plugin._enrich_series_list(result, category_id=category_id)
@@ -439,7 +446,7 @@ class Plugin:
             @wraps(orig_get_series_info)
             def hooked_xc_get_series_info(request, user, series_id):
                 plugin = ACTIVE_PLUGIN or self
-                enabled = _coerce_bool(plugin.get_setting("enabled", True), default=True)
+                enabled = plugin.is_enabled()
                 upstream_ts = None
                 triggered_rel_pk = None
 
@@ -505,7 +512,7 @@ class Plugin:
             status = {
                 "status": "ok" if (hooked_series and hooked_info) else "degraded",
                 "version": self.version,
-                "enabled": _coerce_bool(self.get_setting("enabled", True), default=True),
+                "enabled": self.is_enabled(),
                 "refresh_on_modified": _coerce_bool(self.get_setting("refresh_on_modified", True), default=True),
                 "log_level": str(self.get_setting("log_level", "standard")),
                 "hooks": {

@@ -175,15 +175,18 @@ def install_fake_dispatcharr(rows, plugin_settings=None):
     vod_models_mod.M3USeriesRelation = FakeM3USeriesRelation
 
     class FakePluginCfgRow:
-        def __init__(self, s):
+        def __init__(self, s, enabled=True):
             self.settings = s
+            self.enabled = enabled
+
+    cfg_row = FakePluginCfgRow(settings, enabled=True)
 
     class FakePluginConfig:
         class _Mgr:
             def filter(self, **kwargs):
                 class _QS:
                     def first(self):
-                        return FakePluginCfgRow(settings)
+                        return cfg_row
                 return _QS()
         objects = _Mgr()
 
@@ -197,7 +200,7 @@ def install_fake_dispatcharr(rows, plugin_settings=None):
     sys.modules["apps.plugins"] = apps_plugins_pkg
     sys.modules["apps.plugins.models"] = plugins_models_mod
 
-    return views_mod, calls, settings
+    return views_mod, calls, settings, cfg_row
 
 
 class FencerrDispatcharrPluginTests(unittest.TestCase):
@@ -235,7 +238,7 @@ class FencerrDispatcharrPluginTests(unittest.TestCase):
             # Series 103: missing basic_data falls back to Dispatcharr updated_at
             FakeRelation(4, 103, priority=10, custom_properties={}),
         ]
-        views_mod, calls, _ = install_fake_dispatcharr(rows)
+        views_mod, calls, _settings, _cfg_row = install_fake_dispatcharr(rows)
         import plugin as plugin_mod
 
         inst = plugin_mod.Plugin()
@@ -261,7 +264,7 @@ class FencerrDispatcharrPluginTests(unittest.TestCase):
             custom_properties={"basic_data": {"last_modified": str(bumped_ts)}},
             last_episode_refresh=initial_refresh,
         )
-        views_mod, calls, settings = install_fake_dispatcharr([rel])
+        views_mod, calls, settings, cfg_row = install_fake_dispatcharr([rel])
         import plugin as plugin_mod
 
         inst = plugin_mod.Plugin()
@@ -292,6 +295,15 @@ class FencerrDispatcharrPluginTests(unittest.TestCase):
             res4 = views_mod.xc_get_series_info(None, object(), 2001)
             self.assertEqual(calls["upstream_refreshes"], 2)
             self.assertEqual(res4["info"]["last_modified"], "1700000001")
+
+            # Disabled PluginConfig.enabled across other Gunicorn workers also bypasses both hooks
+            settings["enabled"] = True
+            cfg_row.enabled = False
+            list_when_disabled = views_mod.xc_get_series(None, object())
+            self.assertEqual(list_when_disabled[0]["last_modified"], "1700000001")
+            res5 = views_mod.xc_get_series_info(None, object(), 2001)
+            self.assertEqual(calls["upstream_refreshes"], 2)
+            self.assertEqual(res5["info"]["last_modified"], "1700000001")
         finally:
             inst.stop()
 
@@ -303,7 +315,7 @@ class FencerrDispatcharrPluginTests(unittest.TestCase):
             custom_properties={"basic_data": {"last_modified": str(now_ts - 100)}},
             last_episode_refresh=datetime.fromtimestamp(now_ts - 500, tz=timezone.utc),
         )
-        views_mod, _, _ = install_fake_dispatcharr([rel])
+        views_mod, _, _, _ = install_fake_dispatcharr([rel])
         orig_series = views_mod.xc_get_series
         orig_info = views_mod.xc_get_series_info
 
