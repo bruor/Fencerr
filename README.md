@@ -70,7 +70,7 @@ Existing v1 deployments upgrade automatically on first v2 startup:
 | `ADULT_CONTENT` | `disabled` | Set to `enabled` to allow adult items and adult categories. |
 | `ADULT_GROUP_FILTER` | `18+,adult,porn,xxx,nutflix` | Comma-separated case-insensitive substrings filtered when adult content is disabled. |
 | `RETENTION_GRACE_DAYS` | `7` | Grace period in days before disappeared upstream titles are purged from disk (`0` prunes immediately). |
-| `MASS_DELETE_GUARDRAIL_PCT` | `25` | Aborts mass deletion if removed items exceed this percentage of the catalog. |
+| `MASS_DELETE_GUARDRAIL_PCT` | `5` | Aborts mass deletion if removed items exceed this percentage of the catalog. |
 | `CIRCUIT_BREAKER_ENABLED` | `true` | Halts current XC pass cleanly on HTTP `429`. |
 
 ### Emby Integration, Drip Activation & Self-Healing

@@ -32,7 +32,7 @@ services:
       - RECONCILE_INTERVAL=24h
       - ADULT_CONTENT=disabled
       - RETENTION_GRACE_DAYS=7
-      - MASS_DELETE_GUARDRAIL_PCT=25
+      - MASS_DELETE_GUARDRAIL_PCT=5.0
 
       # Emby Integration & Gradual Drip Series Activation
       - EMBY_URL=http://emby:8096

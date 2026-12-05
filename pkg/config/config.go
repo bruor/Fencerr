@@ -46,7 +46,7 @@ func DefaultConfig() *models.Config {
 		EmbyEpisodeBatchSize:          150,
 		ActivationRefreshDelay:        10 * time.Second,
 		RetentionGraceDays:            7,
-		MassDeleteGuardrailPct:        25.0,
+		MassDeleteGuardrailPct:        5.0,
 		CircuitBreakerEnabled:         true,
 		AutoActivateDailyLimit:        0,
 		AutoActivateBatchSize:         5,

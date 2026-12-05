@@ -3,6 +3,7 @@ package syncer
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -378,5 +379,115 @@ func TestDripAutoActivationDailyCapActivePlaybackPauseAndEpisodeBatchFlush(t *te
 	// 3. Daily limit = 2 already reached -> next EnqueueDripBatch enqueues 0!
 	if n := s.EnqueueDripBatch(context.Background()); n != 0 {
 		t.Errorf("expected 0 drip tasks after reaching daily limit, got %d", n)
+	}
+}
+
+func TestMassDeleteGuardrailPerTypeIsolationAndReconcilerPurgeGuard(t *testing.T) {
+	tempDir := t.TempDir()
+	database, err := db.Open(filepath.Join(tempDir, "fencerr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	oldChecked := time.Now().Add(-2 * time.Hour)
+	for i := 1; i <= 200; i++ {
+		folder := fmt.Sprintf("Movie %d (2024)", i)
+		if _, _, _, err := database.UpsertMovieFromSync(db.MovieState{
+			MovieID:    i,
+			Title:      fmt.Sprintf("Movie %d", i),
+			Year:       2024,
+			FolderName: folder,
+		}, oldChecked); err != nil {
+			t.Fatal(err)
+		}
+		movieDir := filepath.Join(tempDir, "Movies", folder)
+		if err := os.MkdirAll(movieDir, 0777); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(movieDir, folder+".strm"), []byte("http://localhost:8080/play/movie/"+fmt.Sprint(i)), 0666); err != nil {
+			t.Fatal(err)
+		}
+
+		sFolder := fmt.Sprintf("Series %d (2024)", i)
+		if _, _, _, _, err := database.UpsertSeriesFromSync(db.SeriesState{
+			SeriesID:   i,
+			Title:      fmt.Sprintf("Series %d", i),
+			Year:       2024,
+			FolderName: sFolder,
+		}, oldChecked); err != nil {
+			t.Fatal(err)
+		}
+		sDir := filepath.Join(tempDir, "TV Shows", sFolder, "Season 01")
+		if err := os.MkdirAll(sDir, 0777); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfg := &models.Config{
+		OutputDir:              tempDir,
+		URL:                    "http://fencerr:8080",
+		RetentionGraceDays:     3,
+		MassDeleteGuardrailPct: 5.0,
+	}
+	s := NewSyncer(cfg, nil, database)
+	passStart := time.Now().Add(-1 * time.Minute)
+
+	// 1. 15 pending soft-deleted movies (7.5% of movies) must NOT block 1 missing series (0.5% of series).
+	for i := 1; i <= 15; i++ {
+		_ = database.MarkMovieDeleted(i, time.Now().Add(-1*time.Hour))
+	}
+	seenSeries := make(map[int]bool, 199)
+	for i := 2; i <= 200; i++ {
+		seenSeries[i] = true
+	}
+	s.detectDisappearedSeries(passStart, seenSeries)
+	s1, _ := database.GetSeriesState(1)
+	if s1 == nil || s1.DeletedAt == nil {
+		t.Fatalf("expected series 1 to enter soft-delete grace despite 15 pending-deleted movies, got %+v", s1)
+	}
+
+	// 2. Restore movies 1..15 with oldChecked timestamp (0 pending deletes), then drop 11 movies (5.5% > 5.0%)
+	//    -> movie guardrail MUST trip and abort soft-deletion.
+	for i := 1; i <= 15; i++ {
+		if _, _, _, uErr := database.UpsertMovieFromSync(db.MovieState{
+			MovieID:    i,
+			Title:      fmt.Sprintf("Movie %d", i),
+			Year:       2024,
+			FolderName: fmt.Sprintf("Movie %d (2024)", i),
+		}, oldChecked); uErr != nil {
+			t.Fatal(uErr)
+		}
+	}
+	staleMovies, err := database.GetStaleMovies(passStart)
+	if err != nil || len(staleMovies) != 200 {
+		t.Fatalf("expected 200 stale movies before Scenario 2, got %d (err=%v)", len(staleMovies), err)
+	}
+	seenMovies := make(map[int]bool, 189)
+	for i := 12; i <= 200; i++ {
+		seenMovies[i] = true
+	}
+	s.detectDisappearedMovies(passStart, seenMovies)
+	for i := 1; i <= 11; i++ {
+		m, _ := database.GetMovieState(i)
+		if m != nil && m.DeletedAt != nil {
+			t.Fatalf("expected movie guardrail (5.0%%) to abort soft-delete for movie %d", i)
+		}
+	}
+
+	// 3. 12 expired soft-deleted movies (6.0% > 5.0%) must trip ReconcileDiskState purge guard and keep disk folders.
+	expiredAt := time.Now().Add(-5 * 24 * time.Hour)
+	for i := 1; i <= 12; i++ {
+		_ = database.MarkMovieDeleted(i, expiredAt)
+	}
+	if err := s.ReconcileDiskState(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	cnt, err := database.GetMovieCount()
+	if err != nil || cnt != 200 {
+		t.Fatalf("expected reconciler purge guardrail to preserve all 200 movies, got count=%d err=%v", cnt, err)
+	}
+	if _, statErr := os.Stat(filepath.Join(tempDir, "Movies", "Movie 1 (2024)")); statErr != nil {
+		t.Fatalf("expected Movie 1 folder preserved on disk after purge guardrail trip: %v", statErr)
 	}
 }

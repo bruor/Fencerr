@@ -822,12 +822,41 @@ func (d *DB) GetRecentAutoActivationCount(window time.Duration) (int, error) {
 	return count, err
 }
 
+// GetMovieCount returns the total number of tracked movie rows via COUNT(*).
+func (d *DB) GetMovieCount() (int, error) {
+	var count int
+	err := d.conn.QueryRow(`SELECT COUNT(*) FROM movie_state`).Scan(&count)
+	return count, err
+}
+
+// GetSeriesCount returns the total number of tracked series rows via COUNT(*).
+func (d *DB) GetSeriesCount() (int, error) {
+	var count int
+	err := d.conn.QueryRow(`SELECT COUNT(*) FROM series_state`).Scan(&count)
+	return count, err
+}
+
+// GetPendingDeletedMovieCount returns the number of soft-deleted movies waiting in the grace period.
+func (d *DB) GetPendingDeletedMovieCount() (int, error) {
+	var count int
+	err := d.conn.QueryRow(`SELECT COUNT(*) FROM movie_state WHERE deleted_at IS NOT NULL`).Scan(&count)
+	return count, err
+}
+
+// GetPendingDeletedSeriesCount returns the number of soft-deleted series waiting in the grace period.
+func (d *DB) GetPendingDeletedSeriesCount() (int, error) {
+	var count int
+	err := d.conn.QueryRow(`SELECT COUNT(*) FROM series_state WHERE deleted_at IS NOT NULL`).Scan(&count)
+	return count, err
+}
+
 func (d *DB) GetPendingDeletedCount() (int, error) {
-	var mCount, sCount int
-	if err := d.conn.QueryRow(`SELECT COUNT(*) FROM movie_state WHERE deleted_at IS NOT NULL`).Scan(&mCount); err != nil {
+	mCount, err := d.GetPendingDeletedMovieCount()
+	if err != nil {
 		return 0, err
 	}
-	if err := d.conn.QueryRow(`SELECT COUNT(*) FROM series_state WHERE deleted_at IS NOT NULL`).Scan(&sCount); err != nil {
+	sCount, err := d.GetPendingDeletedSeriesCount()
+	if err != nil {
 		return 0, err
 	}
 	return mCount + sCount, nil

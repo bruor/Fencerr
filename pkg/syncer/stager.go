@@ -478,9 +478,9 @@ func (s *Syncer) detectDisappearedMovies(passStart time.Time, seenIDs map[int]bo
 		return
 	}
 
-	all, _ := s.database.GetAllMovieStates()
-	pendingDel, _ := s.database.GetPendingDeletedCount()
-	if s.massDeleteGuardrailTripped("movies", len(missing), pendingDel, len(all)) {
+	totalMovies, _ := s.database.GetMovieCount()
+	pendingDel, _ := s.database.GetPendingDeletedMovieCount()
+	if s.massDeleteGuardrailTripped("movies", len(missing), pendingDel, totalMovies) {
 		return
 	}
 
@@ -515,9 +515,9 @@ func (s *Syncer) detectDisappearedSeries(passStart time.Time, seenIDs map[int]bo
 		return
 	}
 
-	all, _ := s.database.GetAllSeriesStates()
-	pendingDel, _ := s.database.GetPendingDeletedCount()
-	if s.massDeleteGuardrailTripped("series", len(missing), pendingDel, len(all)) {
+	totalSeries, _ := s.database.GetSeriesCount()
+	pendingDel, _ := s.database.GetPendingDeletedSeriesCount()
+	if s.massDeleteGuardrailTripped("series", len(missing), pendingDel, totalSeries) {
 		return
 	}
 
@@ -543,7 +543,7 @@ func (s *Syncer) massDeleteGuardrailTripped(label string, newlyMissing, alreadyP
 	}
 	pct := s.cfg.MassDeleteGuardrailPct
 	if pct <= 0 {
-		pct = 25.0
+		pct = 5.0
 	}
 	totalMissing := newlyMissing + alreadyPending
 	if float64(totalMissing) > float64(totalTracked)*(pct/100.0) {
