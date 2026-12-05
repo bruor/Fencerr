@@ -251,7 +251,7 @@ func (d *DB) UpsertMovieFromSync(m MovieState, checkedAt time.Time) (oldFolder s
 		var sFolder string
 		var sAct bool
 		var sActAt sql.NullTime
-		sErr := tx.QueryRow(`SELECT movie_id, folder_name, is_activated, activated_at FROM movie_state WHERE title = ? AND year = ? AND movie_id != ? ORDER BY movie_id DESC LIMIT 1`, m.Title, m.Year, m.MovieID).
+		sErr := tx.QueryRow(`SELECT movie_id, folder_name, is_activated, activated_at FROM movie_state WHERE title = ? AND year = ? AND movie_id != ? AND (tmdb_id = '' OR tmdb_id = '0') AND imdb_id = '' ORDER BY movie_id DESC LIMIT 1`, m.Title, m.Year, m.MovieID).
 			Scan(&sID, &sFolder, &sAct, &sActAt)
 		if sErr == nil && sID > 0 {
 			supersededID = sID
@@ -383,8 +383,8 @@ func (d *DB) FindMovieByFingerprint(excludeMovieID int, tmdbID, imdbID, title st
 	}
 	if title != "" && year > 0 {
 		m, err := d.scanMovieRow(d.conn.QueryRow(
-			`SELECT `+movieSelectColumns+` FROM movie_state WHERE title = ? AND year = ? AND movie_id != ? ORDER BY (deleted_at IS NOT NULL) ASC, movie_id DESC LIMIT 1`,
-			title, year, excludeMovieID,
+			`SELECT `+movieSelectColumns+` FROM movie_state WHERE title = ? AND year = ? AND movie_id != ? AND (tmdb_id = '' OR tmdb_id = '0' OR ? = '' OR ? = '0') AND (imdb_id = '' OR ? = '') ORDER BY (deleted_at IS NOT NULL) ASC, movie_id DESC LIMIT 1`,
+			title, year, excludeMovieID, tmdbID, tmdbID, imdbID,
 		))
 		if err == nil && m != nil {
 			return m, nil
@@ -506,7 +506,7 @@ func (d *DB) UpsertSeriesFromSync(s SeriesState, checkedAt time.Time) (existing 
 		sup, _ = d.scanSeriesRow(tx.QueryRow(`SELECT `+seriesSelectColumns+` FROM series_state WHERE imdb_id = ? AND series_id != ? ORDER BY series_id DESC LIMIT 1`, s.IMDBID, s.SeriesID))
 	}
 	if sup == nil && s.Title != "" && s.Year > 0 {
-		sup, _ = d.scanSeriesRow(tx.QueryRow(`SELECT `+seriesSelectColumns+` FROM series_state WHERE title = ? AND year = ? AND series_id != ? ORDER BY series_id DESC LIMIT 1`, s.Title, s.Year, s.SeriesID))
+		sup, _ = d.scanSeriesRow(tx.QueryRow(`SELECT `+seriesSelectColumns+` FROM series_state WHERE title = ? AND year = ? AND series_id != ? AND (tmdb_id = '' OR tmdb_id = '0') AND imdb_id = '' ORDER BY series_id DESC LIMIT 1`, s.Title, s.Year, s.SeriesID))
 	}
 
 	if sup != nil {
@@ -716,8 +716,8 @@ func (d *DB) FindSeriesByFingerprint(excludeSeriesID int, tmdbID, imdbID, title 
 	}
 	if title != "" && year > 0 {
 		s, err := d.scanSeriesRow(d.conn.QueryRow(
-			`SELECT `+seriesSelectColumns+` FROM series_state WHERE title = ? AND year = ? AND series_id != ? ORDER BY (deleted_at IS NOT NULL) ASC, series_id DESC LIMIT 1`,
-			title, year, excludeSeriesID,
+			`SELECT `+seriesSelectColumns+` FROM series_state WHERE title = ? AND year = ? AND series_id != ? AND (tmdb_id = '' OR tmdb_id = '0' OR ? = '' OR ? = '0') AND (imdb_id = '' OR ? = '') ORDER BY (deleted_at IS NOT NULL) ASC, series_id DESC LIMIT 1`,
+			title, year, excludeSeriesID, tmdbID, tmdbID, imdbID,
 		))
 		if err == nil && s != nil {
 			return s, nil

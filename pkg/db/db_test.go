@@ -305,3 +305,94 @@ func TestDripCandidatesBackoffOrderingAndQueuePriority(t *testing.T) {
 		t.Fatalf("expected AutoActivate task third, got %+v", t3)
 	}
 }
+
+func TestSameTitleYearDifferentTMDBIDsCoexist(t *testing.T) {
+	tempDir := t.TempDir()
+	database, err := Open(filepath.Join(tempDir, "fencerr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	now := time.Now()
+
+	// 1. Legacy un-ID'd movie "Chaos" (2005) IS superseded when TMDB-tagged "Chaos" (2005, TMDB 5289) arrives.
+	_, sup0, _, err := database.UpsertMovieFromSync(MovieState{
+		MovieID:    900,
+		Title:      "Chaos",
+		Year:       2005,
+		FolderName: "Chaos (2005)",
+	}, now)
+	if err != nil || sup0 != 0 {
+		t.Fatalf("initial insert failed: sup=%d err=%v", sup0, err)
+	}
+
+	oldFolder, sup1, _, err := database.UpsertMovieFromSync(MovieState{
+		MovieID:    901,
+		TMDBID:     "5289",
+		Title:      "Chaos",
+		Year:       2005,
+		FolderName: "Chaos (2005) [tmdbid=5289]",
+	}, now)
+	if err != nil || sup1 != 900 || oldFolder != "Chaos (2005)" {
+		t.Fatalf("expected TMDB 5289 to supersede legacy un-ID'd ID 900: sup=%d oldFolder=%q err=%v", sup1, oldFolder, err)
+	}
+
+	// 2. A distinct movie with the same title & year ("Chaos", 2005, TMDB 39914) MUST coexist cleanly.
+	_, sup2, _, err := database.UpsertMovieFromSync(MovieState{
+		MovieID:    902,
+		TMDBID:     "39914",
+		Title:      "Chaos",
+		Year:       2005,
+		FolderName: "Chaos (2005) [tmdbid=39914]",
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sup2 != 0 {
+		t.Fatalf("expected different TMDB ID 39914 NOT to supersede TMDB 5289, got supersededID=%d", sup2)
+	}
+	cnt, _ := database.GetMovieCount()
+	if cnt != 2 {
+		t.Fatalf("expected both Chaos (2005) movies to coexist (count=2), got %d", cnt)
+	}
+
+	// FindMovieByFingerprint must NOT cross-match TMDB 5289 with TMDB 39914.
+	if match, mErr := database.FindMovieByFingerprint(901, "5289", "", "Chaos", 2005); mErr != nil || match != nil {
+		t.Fatalf("expected nil fingerprint match across distinct TMDB IDs, got %+v (err=%v)", match, mErr)
+	}
+
+	// 3. Same guarantee for two distinct TV series sharing Title + Year with different TMDB IDs.
+	_, _, supS1, _, err := database.UpsertSeriesFromSync(SeriesState{
+		SeriesID:   1001,
+		TMDBID:     "11111",
+		Title:      "Life",
+		Year:       2009,
+		FolderName: "Life (2009) [tmdbid=11111]",
+	}, now)
+	if err != nil || supS1 != 0 {
+		t.Fatalf("series 1 insert failed: sup=%d err=%v", supS1, err)
+	}
+
+	_, _, supS2, _, err := database.UpsertSeriesFromSync(SeriesState{
+		SeriesID:   1002,
+		TMDBID:     "22222",
+		Title:      "Life",
+		Year:       2009,
+		FolderName: "Life (2009) [tmdbid=22222]",
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if supS2 != 0 {
+		t.Fatalf("expected series TMDB 22222 NOT to supersede TMDB 11111, got supersededID=%d", supS2)
+	}
+	sCnt, _ := database.GetSeriesCount()
+	if sCnt != 2 {
+		t.Fatalf("expected both Life (2009) series to coexist (count=2), got %d", sCnt)
+	}
+
+	if match, sErr := database.FindSeriesByFingerprint(1001, "11111", "", "Life", 2009); sErr != nil || match != nil {
+		t.Fatalf("expected nil series fingerprint match across distinct TMDB IDs, got %+v (err=%v)", match, sErr)
+	}
+}
