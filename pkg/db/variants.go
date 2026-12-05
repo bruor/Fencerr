@@ -23,10 +23,12 @@ type StreamVariant struct {
 
 // EpisodeTarget represents an upcoming sequential episode for Skimmarr &next_url= prehydration.
 type EpisodeTarget struct {
-	SeasonNum  int
-	EpisodeNum int
-	TargetURL  string
-	VariantKey string
+	SeasonNum          int
+	EpisodeNum         int
+	TargetURL          string
+	VariantKey         string
+	StreamID           string
+	ContainerExtension string
 }
 
 // SaveStreamVariant inserts or updates a stream target mapping and reports whether
@@ -253,7 +255,7 @@ func (d *DB) GetNextSeriesEpisodes(seriesID, seasonNum, episodeNum int, variantK
 		ORDER BY season_num ASC, episode_num ASC
 		LIMIT ?
 	)
-	SELECT ne.season_num, ne.episode_num, sv.target_url, sv.variant_key
+	SELECT ne.season_num, ne.episode_num, sv.target_url, sv.variant_key, sv.stream_id, sv.container_extension
 	FROM next_eps ne
 	JOIN stream_variants sv ON sv.item_id = ? AND sv.item_type = 'series'
 	  AND sv.season_num = ne.season_num AND sv.episode_num = ne.episode_num
@@ -276,10 +278,10 @@ func (d *DB) GetNextSeriesEpisodes(seriesID, seasonNum, episodeNum int, variantK
 	var targets []EpisodeTarget
 	for rows.Next() {
 		var t EpisodeTarget
-		if err := rows.Scan(&t.SeasonNum, &t.EpisodeNum, &t.TargetURL, &t.VariantKey); err != nil {
+		if err := rows.Scan(&t.SeasonNum, &t.EpisodeNum, &t.TargetURL, &t.VariantKey, &t.StreamID, &t.ContainerExtension); err != nil {
 			return nil, err
 		}
-		if strings.TrimSpace(t.TargetURL) != "" {
+		if strings.TrimSpace(t.TargetURL) != "" || strings.TrimSpace(t.StreamID) != "" {
 			targets = append(targets, t)
 		}
 	}

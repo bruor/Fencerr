@@ -331,6 +331,24 @@ func (s *Server) waitForSeriesActivation(seriesID int) error {
 	return err
 }
 
+// resolveVariantURL dynamically builds the live XC playback URL from current Server config
+// and StreamID when available (so host/credential changes take effect immediately), and
+// rejects stale v1 Dispatcharr /proxy/vod/ URLs that cannot resolve outside Dispatcharr's docker network.
+func (s *Server) resolveVariantURL(itemType, streamID, containerExt, fallbackURL string) string {
+	if s.cfg != nil && s.cfg.GetPlaybackBaseURL() != "" && s.cfg.XCUser != "" && s.cfg.XCPassword != "" {
+		if id, err := strconv.Atoi(strings.TrimSpace(streamID)); err == nil && id > 0 {
+			if itemType == "movie" {
+				return xc.BuildMovieURL(s.cfg.GetPlaybackBaseURL(), s.cfg.XCUser, s.cfg.XCPassword, id, containerExt)
+			}
+			return xc.BuildEpisodeURL(s.cfg.GetPlaybackBaseURL(), s.cfg.XCUser, s.cfg.XCPassword, id, containerExt)
+		}
+	}
+	if strings.Contains(fallbackURL, "/proxy/vod/") {
+		return ""
+	}
+	return fallbackURL
+}
+
 func (s *Server) handleMoviePlay(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/play/movie/")
 	parts := strings.Split(strings.Trim(path, "/"), "/")
@@ -383,18 +401,18 @@ func (s *Server) handleMoviePlay(w http.ResponseWriter, r *http.Request) {
 	containerExt := "mkv"
 	quality := string(models.QualityBase)
 	if sv != nil {
-		if targetURL == "" {
-			targetURL = sv.TargetURL
-		}
 		if sv.ContainerExtension != "" {
 			containerExt = sv.ContainerExtension
 		}
 		if sv.Quality != "" {
 			quality = sv.Quality
 		}
+		if targetURL == "" {
+			targetURL = s.resolveVariantURL("movie", sv.StreamID, containerExt, sv.TargetURL)
+		}
 	}
 
-	if targetURL == "" && s.cfg != nil && s.cfg.GetPlaybackBaseURL() != "" {
+	if targetURL == "" && s.cfg != nil && s.cfg.GetPlaybackBaseURL() != "" && s.cfg.XCUser != "" && s.cfg.XCPassword != "" {
 		targetURL = xc.BuildMovieURL(s.cfg.GetPlaybackBaseURL(), s.cfg.XCUser, s.cfg.XCPassword, movieID, containerExt)
 	}
 	if targetURL == "" {
@@ -494,12 +512,36 @@ func (s *Server) handleSeriesPlay(w http.ResponseWriter, r *http.Request) {
 
 	var targetURL, containerExt string
 	if sv != nil {
-		targetURL = sv.TargetURL
 		containerExt = sv.ContainerExtension
+		targetURL = s.resolveVariantURL("series", sv.StreamID, containerExt, sv.TargetURL)
+	}
+	if targetURL == "" && sv != nil && strings.Contains(sv.TargetURL, "/proxy/vod/") && s.onActivation != nil {
+		log.Printf("[Proxy] Migrated Series %s (ID %d S%02dE%02d) still holds legacy /proxy/vod/ target; refreshing upstream XC episodes now...", ident, seriesID, seasonNum, episodeNum)
+		if actErr := s.waitForSeriesActivation(seriesID); actErr != nil {
+			log.Printf("[Proxy] Legacy episode refresh failed for Series ID %d: %v", seriesID, actErr)
+		} else {
+			st, _ = s.database.GetSeriesState(seriesID)
+			if refreshedSV, _ := s.database.GetSeriesEpisodeVariant(seriesID, seasonNum, episodeNum, effKey); refreshedSV != nil {
+				sv = refreshedSV
+				containerExt = sv.ContainerExtension
+				targetURL = s.resolveVariantURL("series", sv.StreamID, containerExt, sv.TargetURL)
+			}
+		}
 	}
 	if targetURL == "" {
 		// Fallback for Season 01 E01 placeholders pointing at shows whose episodes begin in Season 2+
-		targetURL, _ = s.database.GetFirstAvailableSeriesTargetURL(seriesID, effKey)
+		if firstURL, _ := s.database.GetFirstAvailableSeriesTargetURL(seriesID, effKey); firstURL != "" {
+			if strings.Contains(firstURL, "/proxy/vod/") && s.onActivation != nil {
+				if actErr := s.waitForSeriesActivation(seriesID); actErr == nil {
+					st, _ = s.database.GetSeriesState(seriesID)
+					if refreshedFirst, _ := s.database.GetFirstAvailableSeriesTargetURL(seriesID, effKey); !strings.Contains(refreshedFirst, "/proxy/vod/") {
+						targetURL = refreshedFirst
+					}
+				}
+			} else if !strings.Contains(firstURL, "/proxy/vod/") {
+				targetURL = firstURL
+			}
+		}
 	}
 	if targetURL == "" {
 		http.Error(w, fmt.Sprintf("Episode S%02dE%02d not found for series %d", seasonNum, episodeNum, seriesID), http.StatusNotFound)
@@ -510,8 +552,8 @@ func (s *Server) handleSeriesPlay(w http.ResponseWriter, r *http.Request) {
 	if s.cfg != nil && strings.TrimSpace(s.cfg.SkimmarrURL) != "" && s.cfg.PrehydrateCount > 0 {
 		if nextEps, nErr := s.database.GetNextSeriesEpisodes(seriesID, seasonNum, episodeNum, effKey, s.cfg.PrehydrateCount); nErr == nil {
 			for _, ep := range nextEps {
-				if ep.TargetURL != "" {
-					nextURLs = append(nextURLs, ep.TargetURL)
+				if nextTarget := s.resolveVariantURL("series", ep.StreamID, ep.ContainerExtension, ep.TargetURL); nextTarget != "" {
+					nextURLs = append(nextURLs, nextTarget)
 				}
 			}
 		}

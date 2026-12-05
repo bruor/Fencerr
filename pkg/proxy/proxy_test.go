@@ -76,7 +76,7 @@ func TestMovieAndSeriesRedirectTopologiesAndCredentialRedaction(t *testing.T) {
 			VariantKey:         "base",
 			TargetURL:          "http://xc.example.com:8080/series/alice/supersecret/" + string(rune('0'+ep)) + ".mp4",
 			Quality:            "1080p",
-			StreamID:           "50" + string(rune('0'+ep)),
+			StreamID:           string(rune('0' + ep)),
 			ContainerExtension: "mp4",
 		}); err != nil {
 			t.Fatal(err)
@@ -377,5 +377,86 @@ func TestPlaybackCallbackFiresOnGETAndSkipsHEAD(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for PlaybackEvent on GET")
+	}
+}
+
+func TestLegacyProxyVodSeriesTriggersImmediateRefreshAndDynamicConfigURL(t *testing.T) {
+	database, dir := openTestProxyDB(t)
+	now := time.Now()
+
+	// Seed an activated migrated series whose stream_variants still holds a dead v1 /proxy/vod/ URL
+	_, _, _, _, err := database.UpsertSeriesFromSync(db.SeriesState{
+		SeriesID:    2947,
+		TMDBID:      "2947",
+		Title:       "Migrated Show",
+		Year:        2020,
+		FolderName:  "Migrated Show (2020) [tmdbid=2947]",
+		IsActivated: true,
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = database.SetSeriesActivated(2947, "2947", "Migrated Show")
+	_, err = database.SaveStreamVariant(&db.StreamVariant{
+		ItemID:             2947,
+		ItemType:           "series",
+		SeasonNum:          3,
+		EpisodeNum:         1,
+		VariantKey:         "base",
+		TargetURL:          "http://dispatcharr:9191/proxy/vod/episode/99",
+		Quality:            "1080p",
+		StreamID:           "",
+		ContainerExtension: "mkv",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &models.Config{
+		XCURL:         "https://dp.wizardsolutions.ca",
+		XCPlaybackURL: "https://dp.wizardsolutions.ca",
+		XCUser:        "alice",
+		XCPassword:    "secret1",
+		OutputDir:     dir,
+	}
+
+	var refreshed atomic.Int32
+	srv := NewServer(cfg, database, func(seriesID int) error {
+		refreshed.Add(1)
+		_, _ = database.SaveStreamVariant(&db.StreamVariant{
+			ItemID:             seriesID,
+			ItemType:           "series",
+			SeasonNum:          3,
+			EpisodeNum:         1,
+			VariantKey:         "base",
+			TargetURL:          "http://old-host/series/alice/old/7777.mp4",
+			Quality:            "1080p",
+			StreamID:           "7777",
+			ContainerExtension: "mp4",
+		})
+		return nil
+	})
+	h := srv.Handler()
+
+	// First play must refuse /proxy/vod/, refresh via onActivation, and emit live config XC URL
+	rec1 := httptest.NewRecorder()
+	h.ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, "/play/series/tmdb:2947/3/1", nil))
+	if rec1.Code != http.StatusFound || refreshed.Load() != 1 {
+		t.Fatalf("expected 302 after legacy /proxy/vod/ refresh, got code=%d refreshed=%d (%s)", rec1.Code, refreshed.Load(), rec1.Body.String())
+	}
+	if loc := rec1.Header().Get("Location"); loc != "https://dp.wizardsolutions.ca/series/alice/secret1/7777.mp4" {
+		t.Fatalf("unexpected first redirect location: %q", loc)
+	}
+
+	// Updating live config host/password reflects immediately on the next request without touching SQLite
+	cfg.XCPlaybackURL = "http://localhost:9191"
+	cfg.XCPassword = "secret2"
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/play/series/tmdb:2947/3/1", nil))
+	if rec2.Code != http.StatusFound {
+		t.Fatalf("expected 302 on second play, got %d", rec2.Code)
+	}
+	if loc := rec2.Header().Get("Location"); loc != "http://localhost:9191/series/alice/secret2/7777.mp4" {
+		t.Fatalf("expected live config host/password in redirect location, got %q", loc)
 	}
 }
