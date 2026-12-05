@@ -112,6 +112,31 @@ func (d *DB) MarkTaskComplete(taskID int) error {
 	return err
 }
 
+// MarkTasksComplete removes a slice of completed queue task IDs in a single transaction.
+func (d *DB) MarkTasksComplete(taskIDs []int) error {
+	if len(taskIDs) == 0 {
+		return nil
+	}
+	tx, err := d.conn.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	stmt, err := tx.Prepare(`DELETE FROM sync_queue WHERE id = ?`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+
+	for _, id := range taskIDs {
+		if _, err := stmt.Exec(id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 func (d *DB) MarkTaskFailed(taskID int, errMsg string) error {
 	_, err := d.conn.Exec(`UPDATE sync_queue SET status = 'failed', attempts = attempts + 1, last_error = ?, updated_at = ? WHERE id = ?`, errMsg, formatDBTime(time.Now()), taskID)
 	return err

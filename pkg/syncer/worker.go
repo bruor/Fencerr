@@ -29,6 +29,7 @@ func (s *Syncer) embyWorkerLoop(ctx context.Context) {
 
 	itemBatchLimit := s.embyItemBatchSize()
 	epBatchLimit := s.embyEpisodeBatchSize()
+	var lastScanCheck time.Time
 
 	for {
 		select {
@@ -45,13 +46,17 @@ func (s *Syncer) embyWorkerLoop(ctx context.Context) {
 
 		s.WaitForVIPActivations(ctx)
 
-		if s.embyClient != nil && s.embyClient.IsConfigured() && s.embyClient.IsLibraryScanRunning(ctx) {
-			log.Println("[Ingest] Emby library scan running; pausing worker until Idle...")
-			scanStart := time.Now()
-			if s.embyClient.WaitForScanCompletion(ctx, 24*time.Hour) {
-				dur := time.Since(scanStart)
-				s.recordEmbyScanDuration(dur)
-				log.Printf("[Ingest] Emby library scan completed in %s. Resuming worker.", formatDuration(dur))
+		if s.embyClient != nil && s.embyClient.IsConfigured() && time.Since(lastScanCheck) >= 5*time.Second {
+			lastScanCheck = time.Now()
+			if s.embyClient.IsLibraryScanRunning(ctx) {
+				log.Println("[Ingest] Emby library scan running; pausing worker until Idle...")
+				scanStart := time.Now()
+				if s.embyClient.WaitForScanCompletion(ctx, 24*time.Hour) {
+					dur := time.Since(scanStart)
+					s.recordEmbyScanDuration(dur)
+					log.Printf("[Ingest] Emby library scan completed in %s. Resuming worker.", formatDuration(dur))
+				}
+				lastScanCheck = time.Now()
 			}
 		}
 
@@ -305,9 +310,11 @@ func (s *Syncer) flushMaintenanceBatch(ctx context.Context, tasks []*models.Queu
 	if len(tasks) == 0 {
 		return
 	}
-	for _, t := range tasks {
-		_ = s.database.MarkTaskComplete(t.ID)
+	ids := make([]int, len(tasks))
+	for i, t := range tasks {
+		ids[i] = t.ID
 	}
+	_ = s.database.MarkTasksComplete(ids)
 	s.progressMu.Lock()
 	s.completedTasks += int64(len(tasks))
 	s.progressMu.Unlock()
@@ -328,6 +335,7 @@ func (s *Syncer) flushEmbyBatch(ctx context.Context, tasks []*models.QueueItem, 
 
 	var mAdds, mRec, mDel int
 	var sAdds, sUpd, sRec, sAct, sDel int
+	ids := make([]int, 0, len(tasks))
 	for _, t := range tasks {
 		if t.ItemType == "movie" {
 			switch {
@@ -352,8 +360,9 @@ func (s *Syncer) flushEmbyBatch(ctx context.Context, tasks []*models.QueueItem, 
 				sDel++
 			}
 		}
-		_ = s.database.MarkTaskComplete(t.ID)
+		ids = append(ids, t.ID)
 	}
+	_ = s.database.MarkTasksComplete(ids)
 
 	s.progressMu.Lock()
 	s.completedTasks += int64(len(tasks))

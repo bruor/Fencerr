@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -237,6 +238,84 @@ func TestStreamVariantChangeDetectionAndNextEpisodes(t *testing.T) {
 	endNext, _ := database.GetNextSeriesEpisodes(50, 2, 1, "base", 2)
 	if len(endNext) != 0 {
 		t.Errorf("expected 0 next episodes at finale, got %+v", endNext)
+	}
+
+	// 5. Legacy /proxy/vod/ URL -> XC URL upgrade saves cleanly with changed=false (no spurious Emby invalidation)
+	_, err = database.SaveStreamVariant(&StreamVariant{
+		ItemID: 77, ItemType: "movie", VariantKey: "base", TargetURL: "http://dispatcharr:9191/proxy/vod/movie/77",
+		Quality: "Base", StreamID: "77", ContainerExtension: "mkv",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed, err = database.SaveStreamVariant(&StreamVariant{
+		ItemID: 77, ItemType: "movie", VariantKey: "base", TargetURL: "http://xc.local/movie/u/p/77.mkv",
+		Quality: "Base", StreamID: "77", ContainerExtension: "mkv",
+	})
+	if err != nil || changed {
+		t.Fatalf("expected /proxy/vod/ -> XC upgrade changed=false, got changed=%v err=%v", changed, err)
+	}
+	gotURL, _ := database.GetMovieTargetURL(77, "base")
+	if gotURL != "http://xc.local/movie/u/p/77.mkv" {
+		t.Fatalf("expected updated XC URL in DB, got %q", gotURL)
+	}
+}
+
+func TestBatchMarkTasksCompleteAndQueueTypeIndex(t *testing.T) {
+	database, err := Open(filepath.Join(t.TempDir(), "fencerr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	// Verify EXPLAIN QUERY PLAN uses idx_sync_queue_type_poll for round-robin item_type polling
+	rows, err := database.conn.Query(`
+		EXPLAIN QUERY PLAN
+		SELECT id, item_type, item_id, action, priority, status, attempts, last_error, created_at, updated_at
+		FROM sync_queue
+		WHERE status = 'pending'
+		  AND priority = (SELECT MAX(priority) FROM sync_queue WHERE status = 'pending')
+		  AND item_type = 'series'
+		ORDER BY id ASC
+		LIMIT 1
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var planText strings.Builder
+	for rows.Next() {
+		var id, parent, notused int
+		var detail string
+		if sErr := rows.Scan(&id, &parent, &notused, &detail); sErr == nil {
+			planText.WriteString(detail)
+			planText.WriteByte('\n')
+		}
+	}
+	rows.Close()
+	if !strings.Contains(planText.String(), "idx_sync_queue_type_poll") {
+		t.Fatalf("expected query plan to use idx_sync_queue_type_poll, got:\n%s", planText.String())
+	}
+
+	// Verify MarkTasksComplete removes a batch of tasks atomically
+	for i := 1; i <= 5; i++ {
+		if err := database.EnqueueTask("movie", i, "write_movie", models.PriorityBatch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var poppedIDs []int
+	for i := 0; i < 3; i++ {
+		tk, pErr := database.PopNextTask("movie")
+		if pErr != nil || tk == nil {
+			t.Fatalf("pop failed: %v", pErr)
+		}
+		poppedIDs = append(poppedIDs, tk.ID)
+	}
+	if err := database.MarkTasksComplete(poppedIDs); err != nil {
+		t.Fatalf("MarkTasksComplete failed: %v", err)
+	}
+	pending, inProg, _, err := database.GetQueueStats()
+	if err != nil || pending != 2 || inProg != 0 {
+		t.Fatalf("expected pending=2, in_progress=0 after batch delete, got pending=%d inProg=%d err=%v", pending, inProg, err)
 	}
 }
 

@@ -132,6 +132,7 @@ func (d *DB) initAndMigrateSchema() error {
 	CREATE INDEX IF NOT EXISTS idx_movie_state_title_year ON movie_state(title, year);
 	CREATE INDEX IF NOT EXISTS idx_stream_variants_lookup ON stream_variants(item_id, item_type, season_num, episode_num, variant_key);
 	CREATE INDEX IF NOT EXISTS idx_sync_queue_poll ON sync_queue(status, priority DESC, id ASC);
+	CREATE INDEX IF NOT EXISTS idx_sync_queue_type_poll ON sync_queue(status, priority DESC, item_type, id ASC);
 	CREATE INDEX IF NOT EXISTS idx_activation_audit_time ON activation_audit(source, activated_at);
 	`
 	if _, err := d.conn.Exec(indexes); err != nil {

@@ -45,7 +45,10 @@ func (d *DB) SaveStreamVariant(v *StreamVariant) (changed bool, err error) {
 	).Scan(&prevURL, &prevStreamID, &prevExt)
 
 	if lookupErr == nil {
-		if prevURL != v.TargetURL || prevStreamID != v.StreamID || prevExt != v.ContainerExtension {
+		// One-time v1 -> v2 upgrade from Dispatcharr /proxy/vod/ URLs keeps the same upstream
+		// stream without triggering Emby metadata invalidation across every catalog item.
+		if !strings.Contains(prevURL, "/proxy/vod/") &&
+			(prevURL != v.TargetURL || prevStreamID != v.StreamID || prevExt != v.ContainerExtension) {
 			changed = true
 		}
 	} else if lookupErr != sql.ErrNoRows {
