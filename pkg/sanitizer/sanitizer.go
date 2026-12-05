@@ -13,6 +13,7 @@ var (
 	consecutiveYearGroupRegex = regexp.MustCompile(`(?:\s*[\(\[]\s*(?:19\d{2}|20\d{2})\s*[\)\]]){2,}`)
 	parenthesizedYearRegex    = regexp.MustCompile(`[\(\[]\s*(19\d{2}|20\d{2})\s*[\)\]]`)
 	trailingYearRegex         = regexp.MustCompile(`\s*[\(\[]\s*(?:19\d{2}|20\d{2})\s*[\)\]]\s*$`)
+	trailingLangTagRegex      = regexp.MustCompile(`\s*\[[A-Z]{2}\]\s*$`)
 	multipleSpaceRegex        = regexp.MustCompile(`\s+`)
 )
 
@@ -24,6 +25,11 @@ func SanitizeFileName(name string) string {
 	return cleaned
 }
 
+// StripLanguageTag strips trailing Dispatcharr XC language suffixes such as " [EN]" or " [FR]".
+func StripLanguageTag(title string) string {
+	return strings.TrimSpace(trailingLangTagRegex.ReplaceAllString(title, ""))
+}
+
 // CleanTitle removes quality/resolution/codec tags and collapses duplicate parenthesized year tags.
 func CleanTitle(title string) string {
 	cleaned := qualityTagRegex.ReplaceAllString(title, "")
@@ -32,7 +38,6 @@ func CleanTitle(title string) string {
 	cleaned = consecutiveYearGroupRegex.ReplaceAllStringFunc(cleaned, func(match string) string {
 		submatches := parenthesizedYearRegex.FindAllStringSubmatch(match, -1)
 		if len(submatches) > 0 {
-			// Extract first year and collapse to single "(YYYY)"
 			return fmt.Sprintf(" (%s)", submatches[0][1])
 		}
 		return match
@@ -49,7 +54,7 @@ func CleanTitle(title string) string {
 	return cleaned
 }
 
-// StripYearFromTitle removes trailing parenthesized or bracketed release year from the title for clean NFO <title> tags.
+// StripYearFromTitle removes trailing parenthesized or bracketed release year from the title.
 func StripYearFromTitle(title string, year int) string {
 	cleaned := CleanTitle(title)
 	for {
@@ -69,9 +74,9 @@ func StripYearFromTitle(title string, year int) string {
 	return cleaned
 }
 
-// BuildMovieFolderName constructs the strict Emby directory name with TMDB ID or IMDb ID:
+// BuildFolderName constructs the strict Emby directory name with TMDB ID or IMDb ID:
 // e.g. "The Thing (1982) [tmdbid=1091]" or "The Hunting Wives (2025) [imdbid=tt31038430]"
-func BuildMovieFolderName(cleanTitle string, year int, tmdbID string, imdbIDs ...string) string {
+func BuildFolderName(cleanTitle string, year int, tmdbID string, imdbIDs ...string) string {
 	safeTitle := SanitizeFileName(cleanTitle)
 
 	var yearStr string
@@ -83,7 +88,7 @@ func BuildMovieFolderName(cleanTitle string, year int, tmdbID string, imdbIDs ..
 	}
 
 	var idStr string
-	if tmdbID != "" {
+	if tmdbID != "" && tmdbID != "0" {
 		idStr = fmt.Sprintf(" [tmdbid=%s]", tmdbID)
 	} else if len(imdbIDs) > 0 && imdbIDs[0] != "" {
 		imdb := imdbIDs[0]
@@ -94,6 +99,11 @@ func BuildMovieFolderName(cleanTitle string, year int, tmdbID string, imdbIDs ..
 	}
 
 	return fmt.Sprintf("%s%s%s", safeTitle, yearStr, idStr)
+}
+
+// BuildMovieFolderName delegates to BuildFolderName for compatibility.
+func BuildMovieFolderName(cleanTitle string, year int, tmdbID string, imdbIDs ...string) string {
+	return BuildFolderName(cleanTitle, year, tmdbID, imdbIDs...)
 }
 
 // GetLegacyFolderCandidates returns all plausible non-ID legacy folder names on disk for an item:
@@ -143,14 +153,12 @@ func CleanEpisodeTitle(epName, seriesName string, season, episode int) string {
 	cleaned := SanitizeFileName(epName)
 	cleanSeries := SanitizeFileName(seriesName)
 
-	// Remove leading series name if present
 	if strings.HasPrefix(strings.ToLower(cleaned), strings.ToLower(cleanSeries)) {
 		cleaned = strings.TrimSpace(cleaned[len(cleanSeries):])
 		cleaned = strings.TrimPrefix(cleaned, "-")
 		cleaned = strings.TrimSpace(cleaned)
 	}
 
-	// Remove S01E01 / S1E1 pattern if present
 	seasonEpTag := fmt.Sprintf("S%02dE%02d", season, episode)
 	if idx := strings.Index(strings.ToUpper(cleaned), seasonEpTag); idx >= 0 {
 		cleaned = strings.TrimSpace(cleaned[idx+len(seasonEpTag):])
@@ -158,7 +166,6 @@ func CleanEpisodeTitle(epName, seriesName string, season, episode int) string {
 		cleaned = strings.TrimSpace(cleaned)
 	}
 
-	// Remove leading hyphen/colon again if any
 	cleaned = strings.TrimPrefix(cleaned, "-")
 	cleaned = strings.TrimPrefix(cleaned, ":")
 	cleaned = strings.TrimSpace(cleaned)
@@ -169,7 +176,7 @@ func CleanEpisodeTitle(epName, seriesName string, season, episode int) string {
 	return cleaned
 }
 
-// ExtractYearAndTitle extracts the clean title and year from a folder name like "The Hawk (2026)".
+// ExtractYearAndTitle extracts the clean title and year from a folder name like "The Hawk (2026) [tmdbid=123]".
 func ExtractYearAndTitle(folderName string) (title string, year int) {
 	name := folderName
 	if idx := strings.Index(name, "["); idx > 0 {

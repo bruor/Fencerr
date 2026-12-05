@@ -1,861 +1,381 @@
 package proxy
 
 import (
-	"context"
-	"fmt"
+	"encoding/json"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"dp2strm/pkg/db"
+	"dp2strm/pkg/emby"
 	"dp2strm/pkg/models"
 )
 
-func TestProxyServerExtensionlessAndQueryURL(t *testing.T) {
-	tempDir, err := os.MkdirTemp("", "dp2strm_proxy_test_*")
+func openTestProxyDB(t *testing.T) (*db.DB, string) {
+	t.Helper()
+	dir := t.TempDir()
+	database, err := db.Open(filepath.Join(dir, "fencerr.db"))
 	if err != nil {
-		t.Fatalf("Failed to create temp dir: %v", err)
+		t.Fatal(err)
 	}
-	defer os.RemoveAll(tempDir)
+	t.Cleanup(func() { _ = database.Close() })
+	return database, dir
+}
 
-	database, err := db.Open(filepath.Join(tempDir, "proxy_test.db"))
+func TestMovieAndSeriesRedirectTopologiesAndCredentialRedaction(t *testing.T) {
+	database, dir := openTestProxyDB(t)
+	now := time.Now()
+
+	_, _, _, err := database.UpsertMovieFromSync(db.MovieState{
+		MovieID:    1001,
+		TMDBID:     "603",
+		Title:      "The Matrix",
+		Year:       1999,
+		FolderName: "The Matrix (1999) [tmdbid=603]",
+	}, now)
 	if err != nil {
-		t.Fatalf("Failed to open DB: %v", err)
+		t.Fatal(err)
 	}
-	defer database.Close()
+	if _, err := database.SaveStreamVariant(&db.StreamVariant{
+		ItemID:             1001,
+		ItemType:           "movie",
+		VariantKey:         "base",
+		TargetURL:          "http://xc.example.com:8080/movie/alice/supersecret/1001.mkv",
+		Quality:            "1080p",
+		StreamID:           "1001",
+		ContainerExtension: "mkv",
+	}); err != nil {
+		t.Fatal(err)
+	}
 
-	// Seed test data in SQLite
-	movieTarget := "https://dp.example.com/movie/agy/agypassword/1058902.mkv"
-	movie4kTarget := "https://dp.example.com/movie/agy/agypassword/1652156.mkv"
-	seriesTarget := "https://dp.example.com/series/agy/agypassword/438365.mkv"
+	_, _, _, _, err = database.UpsertSeriesFromSync(db.SeriesState{
+		SeriesID:    2001,
+		TMDBID:      "1396",
+		Title:       "Breaking Bad",
+		Year:        2008,
+		FolderName:  "Breaking Bad (2008) [tmdbid=1396]",
+		IsActivated: true,
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = database.SetSeriesActivated(2001, "1396", "Breaking Bad")
+	for ep := 1; ep <= 3; ep++ {
+		if _, err := database.SaveStreamVariant(&db.StreamVariant{
+			ItemID:             2001,
+			ItemType:           "series",
+			SeasonNum:          1,
+			EpisodeNum:         ep,
+			VariantKey:         "base",
+			TargetURL:          "http://xc.example.com:8080/series/alice/supersecret/" + string(rune('0'+ep)) + ".mp4",
+			Quality:            "1080p",
+			StreamID:           "50" + string(rune('0'+ep)),
+			ContainerExtension: "mp4",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
 
-	database.SaveStreamVariant(&db.StreamVariant{
-		ItemID: 1058902, ItemType: "movie", VariantKey: "base", TargetURL: movieTarget, StreamID: "1058902",
-	})
-	database.SaveStreamVariant(&db.StreamVariant{
-		ItemID: 1058902, ItemType: "movie", VariantKey: "4k", TargetURL: movie4kTarget, StreamID: "1652156",
-	})
-	database.SaveStreamVariant(&db.StreamVariant{
-		ItemID: 30998, ItemType: "series", SeasonNum: 1, EpisodeNum: 1, VariantKey: "base", TargetURL: seriesTarget, StreamID: "438365",
-	})
+	// Capture log output into GlobalLogBuffer
+	prevWriter := log.Writer()
+	log.SetOutput(GlobalLogBuffer)
+	defer log.SetOutput(prevWriter)
 
+	// Topology A: SkimmarrURL empty -> direct XC 302
+	cfgA := &models.Config{
+		XCURL:      "http://xc.example.com:8080",
+		XCUser:     "alice",
+		XCPassword: "supersecret",
+		OutputDir:  dir,
+	}
+	srvA := NewServer(cfgA, database, nil)
+
+	recA := httptest.NewRecorder()
+	reqA := httptest.NewRequest(http.MethodGet, "/play/movie/tmdb:603", nil)
+	srvA.Handler().ServeHTTP(recA, reqA)
+	if recA.Code != http.StatusFound {
+		t.Fatalf("Topology A movie status: want 302, got %d (%s)", recA.Code, recA.Body.String())
+	}
+	if got := recA.Header().Get("Location"); got != "http://xc.example.com:8080/movie/alice/supersecret/1001.mkv" {
+		t.Fatalf("Topology A movie Location mismatch: got %q", got)
+	}
+
+	// Topology B: SkimmarrURL set -> /stream?url=...&user=...&next_url=...
+	cfgB := &models.Config{
+		XCURL:           "http://xc.example.com:8080",
+		XCUser:          "alice",
+		XCPassword:      "supersecret",
+		SkimmarrURL:     "http://skimmarr:8080/",
+		PrehydrateCount: 2,
+		OutputDir:       dir,
+	}
+	srvB := NewServer(cfgB, database, nil)
+
+	recB := httptest.NewRecorder()
+	reqB := httptest.NewRequest(http.MethodGet, "/play/series/tmdb:1396/1/1", nil)
+	srvB.Handler().ServeHTTP(recB, reqB)
+	if recB.Code != http.StatusFound {
+		t.Fatalf("Topology B series status: want 302, got %d", recB.Code)
+	}
+	loc := recB.Header().Get("Location")
+	parsedLoc, pErr := url.Parse(loc)
+	if pErr != nil {
+		t.Fatalf("invalid redirect Location %q: %v", loc, pErr)
+	}
+	if parsedLoc.Scheme != "http" || parsedLoc.Host != "skimmarr:8080" || parsedLoc.Path != "/stream" {
+		t.Fatalf("unexpected Skimmarr redirect base: %s", loc)
+	}
+	q := parsedLoc.Query()
+	if q.Get("user") != "alice" {
+		t.Errorf("expected user=alice, got %q", q.Get("user"))
+	}
+	if !strings.HasSuffix(q.Get("url"), "/series/alice/supersecret/1.mp4") {
+		t.Errorf("unexpected target url param: %q", q.Get("url"))
+	}
+	nextURLs := q["next_url"]
+	if len(nextURLs) != 2 || !strings.HasSuffix(nextURLs[0], "/2.mp4") || !strings.HasSuffix(nextURLs[1], "/3.mp4") {
+		t.Errorf("expected 2 sequential next_url params, got %v", nextURLs)
+	}
+
+	// Verify credentials were never written to GlobalLogBuffer
+	logs := strings.Join(GlobalLogBuffer.GetLogs(), "\n")
+	if strings.Contains(logs, "supersecret") {
+		t.Errorf("credential leaked into GlobalLogBuffer:\n%s", logs)
+	}
+}
+
+func TestAdminAuthEnforcementAndPublicHealthz(t *testing.T) {
+	database, dir := openTestProxyDB(t)
 	cfg := &models.Config{
-		DispatcharrURL:  "https://dp.example.com",
-		StreamcacheURL:  "http://streamcache:8080",
-		Port:            8080,
-		FetchAheadCount: 0,
+		OutputDir:  dir,
+		AdminToken: "top-secret-admin-token",
 	}
-
-	activatedSeries := make(chan int, 1)
-	onActivation := func(sid int) error {
-		activatedSeries <- sid
+	srv := NewServer(cfg, database, nil)
+	var synced atomic.Bool
+	srv.SetSyncCallback(func() error {
+		synced.Store(true)
 		return nil
-	}
+	})
+	h := srv.Handler()
 
-	srv := NewServer(cfg, database, onActivation)
-
-	// 1. Test Extensionless Movie Base Playback with ?url= parameter
-	req := httptest.NewRequest("GET", "/play/movie/1058902", nil)
+	// /healthz remains public
 	rec := httptest.NewRecorder()
-	srv.httpServer.Handler.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusFound {
-		t.Errorf("Expected 302 Found for movie play, got %d", rec.Code)
-	}
-	expectedQueryMovie := url.QueryEscape(movieTarget)
-	expectedLocation := "http://streamcache:8080/stream?url=" + expectedQueryMovie
-	if loc := rec.Header().Get("Location"); loc != expectedLocation {
-		t.Errorf("Expected 302 Location %s, got %s", expectedLocation, loc)
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected /healthz 200 without auth, got %d", rec.Code)
 	}
 
-	// 2. Test Extensionless Movie 4K Variant Playback with ?url= parameter
-	req = httptest.NewRequest("GET", "/play/movie/1058902/4k", nil)
-	rec = httptest.NewRecorder()
-	srv.httpServer.Handler.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusFound {
-		t.Errorf("Expected 302 Found for 4k movie play, got %d", rec.Code)
-	}
-	expectedQuery4k := url.QueryEscape(movie4kTarget)
-	expectedLocation4k := "http://streamcache:8080/stream?url=" + expectedQuery4k
-	if loc := rec.Header().Get("Location"); loc != expectedLocation4k {
-		t.Errorf("Expected 302 Location %s, got %s", expectedLocation4k, loc)
-	}
-
-	// 3. Test Extensionless Series Playback + Async Activation Trigger
-	req = httptest.NewRequest("GET", "/play/series/30998/1/1", nil)
-	rec = httptest.NewRecorder()
-	srv.httpServer.Handler.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusFound {
-		t.Errorf("Expected 302 Found for series play, got %d", rec.Code)
-	}
-	expectedQuerySeries := url.QueryEscape(seriesTarget)
-	expectedSeriesLoc := "http://streamcache:8080/stream?url=" + expectedQuerySeries
-	if loc := rec.Header().Get("Location"); loc != expectedSeriesLoc {
-		t.Errorf("Expected 302 Location %s, got %s", expectedSeriesLoc, loc)
-	}
-
-	select {
-	case sid := <-activatedSeries:
-		if sid != 30998 {
-			t.Errorf("Expected activation for series 30998, got %d", sid)
+	// Protected routes must reject missing/invalid token with 401
+	protected := []string{"/status", "/sync", "/stage", "/debug/logs", "/debug/queue"}
+	for _, ep := range protected {
+		r := httptest.NewRecorder()
+		h.ServeHTTP(r, httptest.NewRequest(http.MethodGet, ep, nil))
+		if r.Code != http.StatusUnauthorized {
+			t.Errorf("%s without token: expected 401, got %d", ep, r.Code)
 		}
-	case <-time.After(1 * time.Second):
-		t.Errorf("Expected activation callback to be triggered asynchronously")
-	}
 
-	// 4. Test Movie Activation Callback for Uncached Movie (Unactivated)
-	unactivatedMovieID := 99999
-	unactivatedTarget := "https://dp.example.com/movie/agy/agypassword/99999.mkv"
-	srv.SetMovieActivationCallback(func(mid int) (string, error) {
-		if mid == unactivatedMovieID {
-			database.SaveStreamVariant(&db.StreamVariant{
-				ItemID: mid, ItemType: "movie", VariantKey: "base", TargetURL: unactivatedTarget, StreamID: "99999",
-			})
-			return unactivatedTarget, nil
+		rBad := httptest.NewRecorder()
+		reqBad := httptest.NewRequest(http.MethodGet, ep, nil)
+		reqBad.Header.Set("Authorization", "Bearer wrong-token")
+		h.ServeHTTP(rBad, reqBad)
+		if rBad.Code != http.StatusUnauthorized {
+			t.Errorf("%s with wrong token: expected 401, got %d", ep, rBad.Code)
 		}
-		return "", nil
-	})
-
-	req = httptest.NewRequest("GET", "/play/movie/99999", nil)
-	rec = httptest.NewRecorder()
-	srv.httpServer.Handler.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusFound {
-		t.Errorf("Expected 302 Found for unactivated movie play, got %d", rec.Code)
-	}
-	expectedUnactLoc := "http://streamcache:8080/stream?url=" + url.QueryEscape(unactivatedTarget)
-	if loc := rec.Header().Get("Location"); loc != expectedUnactLoc {
-		t.Errorf("Expected 302 Location %s, got %s", expectedUnactLoc, loc)
 	}
 
-	// 5. Test Variant Extension Stripping (/play/movie/1058902/4k.mkv)
-	req = httptest.NewRequest("GET", "/play/movie/1058902/4k.mkv", nil)
-	rec = httptest.NewRecorder()
-	srv.httpServer.Handler.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusFound {
-		t.Errorf("Expected 302 Found for 4k.mkv movie play, got %d", rec.Code)
+	// Valid Bearer token works
+	rBearer := httptest.NewRecorder()
+	reqBearer := httptest.NewRequest(http.MethodGet, "/status", nil)
+	reqBearer.Header.Set("Authorization", "Bearer top-secret-admin-token")
+	h.ServeHTTP(rBearer, reqBearer)
+	if rBearer.Code != http.StatusOK {
+		t.Fatalf("/status with Bearer token: expected 200, got %d", rBearer.Code)
 	}
-	if loc := rec.Header().Get("Location"); loc != expectedLocation4k {
-		t.Errorf("Expected 302 Location %s for stripped 4k.mkv, got %s", expectedLocation4k, loc)
-	}
-
-	// 6. Test TMDB Identifier Playback (/play/movie/tmdb:1739639)
-	_ = database.UpsertInitialMovieState(1058902, "1739639", "", "Test Movie", 2026, "Test Movie (2026)")
-	req = httptest.NewRequest("GET", "/play/movie/tmdb:1739639", nil)
-	rec = httptest.NewRecorder()
-	srv.httpServer.Handler.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusFound {
-		t.Errorf("Expected 302 Found for tmdb movie play, got %d", rec.Code)
-	}
-	if loc := rec.Header().Get("Location"); loc != expectedLocation {
-		t.Errorf("Expected 302 Location %s for tmdb:1739639, got %s", expectedLocation, loc)
+	var payload map[string]any
+	if err := json.Unmarshal(rBearer.Body.Bytes(), &payload); err != nil || payload["status"] != "ok" {
+		t.Fatalf("unexpected /status payload: %s (%v)", rBearer.Body.String(), err)
 	}
 
-	// 7. Test TMDB Identifier Series Playback (/play/series/tmdb:61381/1/1)
-	_ = database.UpsertInitialSeriesState(30998, "61381", "", "Test Series", 2014, "Test Series (2014)")
-	req = httptest.NewRequest("GET", "/play/series/tmdb:61381/1/1", nil)
-	rec = httptest.NewRecorder()
-	srv.httpServer.Handler.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusFound {
-		t.Errorf("Expected 302 Found for tmdb series play, got %d", rec.Code)
+	// Valid X-Admin-Token works on /stage
+	rHeader := httptest.NewRecorder()
+	reqHeader := httptest.NewRequest(http.MethodPost, "/stage", nil)
+	reqHeader.Header.Set("X-Admin-Token", "top-secret-admin-token")
+	h.ServeHTTP(rHeader, reqHeader)
+	if rHeader.Code != http.StatusAccepted {
+		t.Fatalf("/stage with X-Admin-Token: expected 202, got %d", rHeader.Code)
 	}
-	if loc := rec.Header().Get("Location"); loc != expectedSeriesLoc {
-		t.Errorf("Expected 302 Location %s for tmdb:61381, got %s", expectedSeriesLoc, loc)
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) && !synced.Load() {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !synced.Load() {
+		t.Errorf("expected onSync callback to run")
 	}
 }
 
-func TestPredictiveFetchAhead(t *testing.T) {
-	var mu sync.Mutex
-	var interceptedURLs []string
+func TestSingleFlightSeriesActivationAndSoftDeleteRediscovery(t *testing.T) {
+	database, dir := openTestProxyDB(t)
+	now := time.Now()
 
-	mockStreamcache := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		target := r.URL.Query().Get("url")
-		mu.Lock()
-		interceptedURLs = append(interceptedURLs, target)
-		mu.Unlock()
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("mock streamcache ok"))
-	}))
-	defer mockStreamcache.Close()
-
-	tempDir, err := os.MkdirTemp("", "dp2strm_fetch_ahead_test_*")
+	// Seed unactivated series
+	_, _, _, _, err := database.UpsertSeriesFromSync(db.SeriesState{
+		SeriesID:   3001,
+		TMDBID:     "999",
+		Title:      "Andor",
+		Year:       2022,
+		FolderName: "Andor (2022) [tmdbid=999]",
+	}, now)
 	if err != nil {
-		t.Fatalf("Failed to create temp dir: %v", err)
-	}
-	defer os.RemoveAll(tempDir)
-
-	database, err := db.Open(filepath.Join(tempDir, "proxy_test.db"))
-	if err != nil {
-		t.Fatalf("Failed to open DB: %v", err)
-	}
-	defer database.Close()
-
-	seriesID := 500
-	_ = database.UpsertInitialSeriesState(seriesID, "12345", "", "Test Show", 2024, "Test Show (2024)")
-	_ = database.SetSeriesActivated(seriesID, "12345", "Test Show")
-
-	// Seed episodes:
-	// S01E01, S01E02, S02E01
-	episodes := []struct {
-		sNum, eNum int
-		target     string
-	}{
-		{1, 1, "https://dp.example.com/s01e01.mkv"},
-		{1, 2, "https://dp.example.com/s01e02.mkv"},
-		{2, 1, "https://dp.example.com/s02e01.mkv"},
-	}
-	for _, ep := range episodes {
-		_ = database.SaveStreamVariant(&db.StreamVariant{
-			ItemID:     seriesID,
-			ItemType:   "series",
-			SeasonNum:  ep.sNum,
-			EpisodeNum: ep.eNum,
-			VariantKey: "base",
-			TargetURL:  ep.target,
-		})
+		t.Fatal(err)
 	}
 
-	cfg := &models.Config{
-		StreamcacheURL:  mockStreamcache.URL,
-		FetchAheadCount: 2,
-		Port:            8080,
-	}
-
-	srv := NewServer(cfg, database, nil)
-
-	// 1. Play S01E01 with FetchAheadCount=2 -> should append S01E02 and S02E01 (season rollover) via &next_url=
-	req := httptest.NewRequest("GET", "/play/series/500/1/1", nil)
-	rec := httptest.NewRecorder()
-	srv.httpServer.Handler.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusFound {
-		t.Fatalf("Expected 302 Found, got %d", rec.Code)
-	}
-
-	loc := rec.Header().Get("Location")
-	parsedLoc, err := url.Parse(loc)
-	if err != nil {
-		t.Fatalf("Failed to parse redirect location: %v", err)
-	}
-	if parsedLoc.Query().Get("url") != "https://dp.example.com/s01e01.mkv" {
-		t.Errorf("url want https://dp.example.com/s01e01.mkv, got %s", parsedLoc.Query().Get("url"))
-	}
-	nextURLs := parsedLoc.Query()["next_url"]
-	if len(nextURLs) != 2 {
-		t.Fatalf("Expected 2 next_url parameters, got %d: %v", len(nextURLs), nextURLs)
-	}
-	if nextURLs[0] != "https://dp.example.com/s01e02.mkv" {
-		t.Errorf("next_url 0 want https://dp.example.com/s01e02.mkv, got %s", nextURLs[0])
-	}
-	if nextURLs[1] != "https://dp.example.com/s02e01.mkv" {
-		t.Errorf("next_url 1 want https://dp.example.com/s02e01.mkv (season rollover), got %s", nextURLs[1])
-	}
-
-	// 2. Play S02E01 (series finale / last episode) -> should have 0 next_url parameters
-	req = httptest.NewRequest("GET", "/play/series/500/2/1", nil)
-	rec = httptest.NewRecorder()
-	srv.httpServer.Handler.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusFound {
-		t.Fatalf("Expected 302 Found, got %d", rec.Code)
-	}
-	parsedLoc, _ = url.Parse(rec.Header().Get("Location"))
-	if len(parsedLoc.Query()["next_url"]) != 0 {
-		t.Errorf("Expected 0 next_urls at end of series, got %v", parsedLoc.Query()["next_url"])
-	}
-
-	// 3. Play S01E01 with StreamcacheURL empty -> raw redirect without &next_url=
-	cfgNoSC := &models.Config{
-		StreamcacheURL:  "",
-		FetchAheadCount: 2,
-		Port:            8080,
-	}
-	srvNoSC := NewServer(cfgNoSC, database, nil)
-
-	req = httptest.NewRequest("GET", "/play/series/500/1/1", nil)
-	rec = httptest.NewRecorder()
-	srvNoSC.httpServer.Handler.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusFound {
-		t.Fatalf("Expected 302 Found, got %d", rec.Code)
-	}
-	if rec.Header().Get("Location") != "https://dp.example.com/s01e01.mkv" {
-		t.Errorf("Expected direct target URL when StreamcacheURL is empty, got %s", rec.Header().Get("Location"))
-	}
-
-	// 4. Play S01E01 with FetchAheadCount = 0 -> 0 next_url parameters
-	cfgZeroCount := &models.Config{
-		StreamcacheURL:  mockStreamcache.URL,
-		FetchAheadCount: 0,
-		Port:            8080,
-	}
-	srvZeroCount := NewServer(cfgZeroCount, database, nil)
-
-	req = httptest.NewRequest("GET", "/play/series/500/1/1", nil)
-	rec = httptest.NewRecorder()
-	srvZeroCount.httpServer.Handler.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusFound {
-		t.Fatalf("Expected 302 Found, got %d", rec.Code)
-	}
-	parsedLoc, _ = url.Parse(rec.Header().Get("Location"))
-	if len(parsedLoc.Query()["next_url"]) != 0 {
-		t.Errorf("Expected 0 next_urls when FetchAheadCount is 0, got %v", parsedLoc.Query()["next_url"])
-	}
-
-	// 5. Play S01E01 with variant "4k" -> should resolve 4K variant for S01E02 and fallback to base for S02E01
-	_ = database.SaveStreamVariant(&db.StreamVariant{
-		ItemID:     seriesID,
-		ItemType:   "series",
-		SeasonNum:  1,
-		EpisodeNum: 1,
-		VariantKey: "4k",
-		TargetURL:  "https://dp.example.com/s01e01_4k.mkv",
-	})
-	_ = database.SaveStreamVariant(&db.StreamVariant{
-		ItemID:     seriesID,
-		ItemType:   "series",
-		SeasonNum:  1,
-		EpisodeNum: 2,
-		VariantKey: "4k",
-		TargetURL:  "https://dp.example.com/s01e02_4k.mkv",
-	})
-
-	srv4k := NewServer(cfg, database, nil)
-	req = httptest.NewRequest("GET", "/play/series/500/1/1/4k", nil)
-	rec = httptest.NewRecorder()
-	srv4k.httpServer.Handler.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusFound {
-		t.Fatalf("Expected 302 Found for 4k play, got %d", rec.Code)
-	}
-	parsedLoc, _ = url.Parse(rec.Header().Get("Location"))
-	nextURLs = parsedLoc.Query()["next_url"]
-	if len(nextURLs) != 2 {
-		t.Fatalf("Expected 2 variant next_urls, got %d: %v", len(nextURLs), nextURLs)
-	}
-	if nextURLs[0] != "https://dp.example.com/s01e02_4k.mkv" {
-		t.Errorf("next_url[0] want 4k URL https://dp.example.com/s01e02_4k.mkv, got %s", nextURLs[0])
-	}
-	if nextURLs[1] != "https://dp.example.com/s02e01.mkv" {
-		t.Errorf("next_url[1] want base fallback URL https://dp.example.com/s02e01.mkv, got %s", nextURLs[1])
-	}
-}
-
-func TestStreamcacheDispatcharrURLOverride(t *testing.T) {
-	tempDir, err := os.MkdirTemp("", "dp2strm_url_override_test_*")
-	if err != nil {
-		t.Fatalf("Failed to create temp dir: %v", err)
-	}
-	defer os.RemoveAll(tempDir)
-
-	database, err := db.Open(filepath.Join(tempDir, "proxy_test.db"))
-	if err != nil {
-		t.Fatalf("Failed to open DB: %v", err)
-	}
-	defer database.Close()
-
-	// Seed movie with internal docker URL
-	movieTarget := "http://dispatcharr:9191/movie/dp2strm/mockpassword/1288105.mkv"
-	database.SaveStreamVariant(&db.StreamVariant{
-		ItemID:     1288105,
-		ItemType:   "movie",
-		VariantKey: "base",
-		TargetURL:  movieTarget,
-	})
-
-	// Seed series episode with internal docker URL
-	seriesTarget := "http://dispatcharr:9191/series/dp2strm/mockpassword/438365.mkv"
-	database.SaveStreamVariant(&db.StreamVariant{
-		ItemID:     30998,
-		ItemType:   "series",
-		SeasonNum:  1,
-		EpisodeNum: 1,
-		VariantKey: "base",
-		TargetURL:  seriesTarget,
-	})
-
-	cfg := &models.Config{
-		DispatcharrURL:            "http://dispatcharr:9191",
-		StreamcacheURL:            "http://streamcache:8080",
-		StreamcacheDispatcharrURL: "https://dp.example.com",
-		Port:                      8080,
-	}
-
-	srv := NewServer(cfg, database, nil)
-
-	// 1. Test Movie Redirect: http://dispatcharr:9191 should be replaced with https://dp.example.com
-	req := httptest.NewRequest("GET", "/play/movie/1288105", nil)
-	rec := httptest.NewRecorder()
-	srv.httpServer.Handler.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusFound {
-		t.Errorf("Expected 302 Found for movie play, got %d", rec.Code)
-	}
-	expectedRewrittenMovie := "https://dp.example.com/movie/dp2strm/mockpassword/1288105.mkv"
-	expectedMovieLoc := "http://streamcache:8080/stream?url=" + url.QueryEscape(expectedRewrittenMovie)
-	if loc := rec.Header().Get("Location"); loc != expectedMovieLoc {
-		t.Errorf("Expected movie location:\n%s\ngot:\n%s", expectedMovieLoc, loc)
-	}
-
-	// 2. Test Series Redirect: http://dispatcharr:9191 should be replaced with https://dp.example.com
-	req = httptest.NewRequest("GET", "/play/series/30998/1/1", nil)
-	rec = httptest.NewRecorder()
-	srv.httpServer.Handler.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusFound {
-		t.Errorf("Expected 302 Found for series play, got %d", rec.Code)
-	}
-	expectedRewrittenSeries := "https://dp.example.com/series/dp2strm/mockpassword/438365.mkv"
-	expectedSeriesLoc := "http://streamcache:8080/stream?url=" + url.QueryEscape(expectedRewrittenSeries)
-	if loc := rec.Header().Get("Location"); loc != expectedSeriesLoc {
-		t.Errorf("Expected series location:\n%s\ngot:\n%s", expectedSeriesLoc, loc)
-	}
-
-	// 3. Test without StreamcacheURL: should redirect directly to https://dp.example.com
-	cfgDirect := &models.Config{
-		DispatcharrURL:            "http://dispatcharr:9191",
-		StreamcacheURL:            "",
-		StreamcacheDispatcharrURL: "https://dp.example.com",
-		Port:                      8080,
-	}
-	srvDirect := NewServer(cfgDirect, database, nil)
-
-	req = httptest.NewRequest("GET", "/play/movie/1288105", nil)
-	rec = httptest.NewRecorder()
-	srvDirect.httpServer.Handler.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusFound {
-		t.Errorf("Expected 302 Found for direct movie play, got %d", rec.Code)
-	}
-	if loc := rec.Header().Get("Location"); loc != expectedRewrittenMovie {
-		t.Errorf("Expected direct location %s, got %s", expectedRewrittenMovie, loc)
-	}
-}
-
-func TestConcurrentSeriesActivationWaits(t *testing.T) {
-	tempDir, err := os.MkdirTemp("", "dp2strm_concurrent_act_*")
-	if err != nil {
-		t.Fatalf("Failed to create temp dir: %v", err)
-	}
-	defer os.RemoveAll(tempDir)
-
-	database, err := db.Open(filepath.Join(tempDir, "proxy_concurrent.db"))
-	if err != nil {
-		t.Fatalf("Failed to open DB: %v", err)
-	}
-	defer database.Close()
-
-	seriesID := 77777
-	targetStream := "https://dp.example.com/episodes/real_stream.mkv"
-
-	// Mock onActivation that takes 50ms and saves stream variant
-	onActivation := func(sid int) error {
-		time.Sleep(50 * time.Millisecond)
-		_ = database.SaveStreamVariant(&db.StreamVariant{
-			ItemID:     sid,
-			ItemType:   "series",
-			SeasonNum:  1,
-			EpisodeNum: 1,
-			VariantKey: "base",
-			TargetURL:  targetStream,
+	var actCalls atomic.Int32
+	srv := NewServer(&models.Config{OutputDir: dir}, database, func(seriesID int) error {
+		actCalls.Add(1)
+		time.Sleep(40 * time.Millisecond)
+		_ = database.SetSeriesActivated(seriesID, "999", "Andor")
+		_, _ = database.SaveStreamVariant(&db.StreamVariant{
+			ItemID:             seriesID,
+			ItemType:           "series",
+			SeasonNum:          1,
+			EpisodeNum:         1,
+			VariantKey:         "base",
+			TargetURL:          "http://xc.example.com/series/u/p/777.mkv",
+			StreamID:           "777",
+			ContainerExtension: "mkv",
 		})
 		return nil
-	}
+	})
 
-	cfg := &models.Config{
-		DispatcharrURL: "http://dispatcharr:9191",
-		Port:           8080,
-	}
-
-	srv := NewServer(cfg, database, onActivation)
-
-	// Send two requests concurrently
+	// Launch 5 concurrent GET requests -> activation callback must run only ONCE
 	var wg sync.WaitGroup
-	results := make([]int, 2)
-	locations := make([]string, 2)
-
-	for i := 0; i < 2; i++ {
+	codes := make([]int, 5)
+	for i := 0; i < 5; i++ {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			req := httptest.NewRequest("GET", fmt.Sprintf("/play/series/%d/1/1", seriesID), nil)
 			rec := httptest.NewRecorder()
-			srv.httpServer.Handler.ServeHTTP(rec, req)
-			results[idx] = rec.Code
-			locations[idx] = rec.Header().Get("Location")
+			req := httptest.NewRequest(http.MethodGet, "/play/series/tmdb:999/1/1", nil)
+			srv.Handler().ServeHTTP(rec, req)
+			codes[idx] = rec.Code
 		}(i)
 	}
-
 	wg.Wait()
 
-	for idx, code := range results {
-		if code != http.StatusFound {
-			t.Errorf("Request %d expected 302 Found, got %d (bumper served instead of waiting!)", idx, code)
-		}
-		if locations[idx] != targetStream {
-			t.Errorf("Request %d expected location %s, got %s", idx, targetStream, locations[idx])
-		}
+	if actCalls.Load() != 1 {
+		t.Fatalf("expected single-flight activation to invoke callback once, got %d", actCalls.Load())
 	}
-}
-
-func TestProxyActivationErrorFailsPlaybackNoBumper(t *testing.T) {
-	tempDir := t.TempDir()
-	database, err := db.Open(filepath.Join(tempDir, "proxy_error_test.db"))
-	if err != nil {
-		t.Fatalf("Failed to open DB: %v", err)
-	}
-	defer database.Close()
-
-	seriesID := 88888
-	cfg := &models.Config{
-		DispatcharrURL: "http://dispatcharr:9191",
-		Port:           8080,
-	}
-
-	// Mock onActivation that fails
-	onActivation := func(sid int) error {
-		return fmt.Errorf("series %d has 0 episodes in Dispatcharr", sid)
-	}
-
-	srv := NewServer(cfg, database, onActivation)
-
-	req := httptest.NewRequest("GET", fmt.Sprintf("/play/series/%d/1/1", seriesID), nil)
-	rec := httptest.NewRecorder()
-	srv.httpServer.Handler.ServeHTTP(rec, req)
-
-	// Must fail with 502 Bad Gateway and NOT return MP4 bumper
-	if rec.Code != http.StatusBadGateway {
-		t.Errorf("Expected 502 Bad Gateway on activation error, got %d", rec.Code)
-	}
-	if rec.Header().Get("Content-Type") == "video/mp4" {
-		t.Errorf("Expected NO video/mp4 bumper when activation fails!")
-	}
-}
-
-func TestProxyActivationSuccessNoS01E01StreamsBumper(t *testing.T) {
-	tempDir := t.TempDir()
-	database, err := db.Open(filepath.Join(tempDir, "proxy_bumper_test.db"))
-	if err != nil {
-		t.Fatalf("Failed to open DB: %v", err)
-	}
-	defer database.Close()
-
-	seriesID := 99999
-	cfg := &models.Config{
-		DispatcharrURL: "http://dispatcharr:9191",
-		Port:           8080,
-	}
-
-	// Mock onActivation that activates series but only has Season 2+
-	onActivation := func(sid int) error {
-		_ = database.SetSeriesActivated(sid, "99999", "Season 2 Only Show")
-		_ = database.SaveStreamVariant(&db.StreamVariant{
-			ItemID:     sid,
-			ItemType:   "series",
-			SeasonNum:  2,
-			EpisodeNum: 1,
-			VariantKey: "base",
-			TargetURL:  "https://dp.example.com/s02e01.mkv",
-		})
-		return nil
-	}
-
-	srv := NewServer(cfg, database, onActivation)
-
-	// User played S01E01 placeholder
-	req := httptest.NewRequest("GET", fmt.Sprintf("/play/series/%d/1/1", seriesID), nil)
-	rec := httptest.NewRecorder()
-	srv.httpServer.Handler.ServeHTTP(rec, req)
-
-	// Because series IS activated but S01E01 does not exist, serve 5-second bumper MP4
-	if rec.Code != http.StatusOK {
-		t.Errorf("Expected 200 OK for bumper video, got %d", rec.Code)
-	}
-	if rec.Header().Get("Content-Type") != "video/mp4" {
-		t.Errorf("Expected video/mp4 Content-Type for bumper, got %s", rec.Header().Get("Content-Type"))
-	}
-}
-
-func TestPredictiveFetchAheadQueueFIFOAndDeduplication(t *testing.T) {
-	tempDir := t.TempDir()
-	database, err := db.Open(filepath.Join(tempDir, "fetch_ahead_queue.db"))
-	if err != nil {
-		t.Fatalf("Failed to open DB: %v", err)
-	}
-	defer database.Close()
-
-	seriesID := 555
-	_ = database.UpsertInitialSeriesState(seriesID, "555", "", "Test Show", 2024, "Test Show (2024)")
-	_ = database.SetSeriesActivated(seriesID, "555", "Test Show")
-
-	for i := 1; i <= 5; i++ {
-		_ = database.SaveStreamVariant(&db.StreamVariant{
-			ItemID:     seriesID,
-			ItemType:   "series",
-			SeasonNum:  1,
-			EpisodeNum: i,
-			VariantKey: "base",
-			TargetURL:  fmt.Sprintf("http://dispatcharr:9191/proxy/vod/episode/ep%d", i),
-		})
-	}
-
-	cfg := &models.Config{
-		StreamcacheURL:  "http://streamcache:8080",
-		FetchAheadCount: 2,
-		Port:            8080,
-	}
-	srv := NewServer(cfg, database, nil)
-	defer func() { _ = srv.Stop(context.Background()) }()
-
-	// Play ep1 with FetchAheadCount=2 -> should return next_urls for ep2 and ep3
-	req := httptest.NewRequest("GET", "/play/series/555/1/1", nil)
-	rec := httptest.NewRecorder()
-	srv.httpServer.Handler.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusFound {
-		t.Fatalf("Expected 302 Found, got %d", rec.Code)
-	}
-
-	loc := rec.Header().Get("Location")
-	parsed, err := url.Parse(loc)
-	if err != nil {
-		t.Fatalf("Failed to parse redirect Location: %v", err)
-	}
-	if parsed.Query().Get("url") != "http://dispatcharr:9191/proxy/vod/episode/ep1" {
-		t.Errorf("url want ep1, got %s", parsed.Query().Get("url"))
-	}
-	nextURLs := parsed.Query()["next_url"]
-	if len(nextURLs) != 2 {
-		t.Fatalf("Expected 2 next_urls, got %d: %v", len(nextURLs), nextURLs)
-	}
-	if nextURLs[0] != "http://dispatcharr:9191/proxy/vod/episode/ep2" {
-		t.Errorf("next_url[0] want ep2, got %s", nextURLs[0])
-	}
-	if nextURLs[1] != "http://dispatcharr:9191/proxy/vod/episode/ep3" {
-		t.Errorf("next_url[1] want ep3, got %s", nextURLs[1])
-	}
-}
-
-func TestFormat302TargetWithNext(t *testing.T) {
-	rawURL := "http://dispatcharr:9191/proxy/vod/episode/ep1"
-	nextURLs := []string{
-		"http://dispatcharr:9191/proxy/vod/episode/ep2",
-		"http://dispatcharr:9191/proxy/vod/episode/ep3",
-	}
-
-	// 1. Without StreamcacheURL -> returns rawURL
-	got := format302TargetWithNext(rawURL, nextURLs, "", "", "")
-	if got != rawURL {
-		t.Errorf("format302TargetWithNext without streamcache = %q; want %q", got, rawURL)
-	}
-
-	// 2. With StreamcacheURL -> returns stream URL with encoded url and next_url params
-	gotSC := format302TargetWithNext(rawURL, nextURLs, "http://streamcache:8080", "", "")
-	parsed, err := url.Parse(gotSC)
-	if err != nil {
-		t.Fatalf("Failed to parse URL: %v", err)
-	}
-	if parsed.Path != "/stream" {
-		t.Errorf("Path = %q; want /stream", parsed.Path)
-	}
-	if parsed.Query().Get("url") != rawURL {
-		t.Errorf("Query 'url' = %q; want %q", parsed.Query().Get("url"), rawURL)
-	}
-	gotNexts := parsed.Query()["next_url"]
-	if len(gotNexts) != 2 {
-		t.Fatalf("Query 'next_url' len = %d; want 2", len(gotNexts))
-	}
-	if gotNexts[0] != nextURLs[0] || gotNexts[1] != nextURLs[1] {
-		t.Errorf("Query 'next_url' = %v; want %v", gotNexts, nextURLs)
-	}
-
-	// 3. With StreamcacheDispatcharrURL rewrite
-	gotRewrite := format302TargetWithNext(
-		rawURL,
-		nextURLs,
-		"http://streamcache:8080",
-		"http://dispatcharr-internal:9191",
-		"http://dispatcharr:9191",
-	)
-	parsedRewrite, err := url.Parse(gotRewrite)
-	if err != nil {
-		t.Fatalf("Failed to parse URL: %v", err)
-	}
-	if parsedRewrite.Query().Get("url") != "http://dispatcharr-internal:9191/proxy/vod/episode/ep1" {
-		t.Errorf("Rewritten url = %q", parsedRewrite.Query().Get("url"))
-	}
-	rewrittenNexts := parsedRewrite.Query()["next_url"]
-	if len(rewrittenNexts) != 2 {
-		t.Fatalf("Expected 2 rewritten next_urls, got %d", len(rewrittenNexts))
-	}
-	if rewrittenNexts[0] != "http://dispatcharr-internal:9191/proxy/vod/episode/ep2" {
-		t.Errorf("Rewritten next_url[0] = %q", rewrittenNexts[0])
-	}
-}
-
-func TestSeriesPlayWithNextURLSequentialOrdering(t *testing.T) {
-	tempDir := t.TempDir()
-	database, err := db.Open(filepath.Join(tempDir, "sequential_test.db"))
-	if err != nil {
-		t.Fatalf("Failed to open DB: %v", err)
-	}
-	defer database.Close()
-
-	seriesID := 777
-	_ = database.UpsertInitialSeriesState(seriesID, "777", "", "Multi-Season Show", 2024, "Multi-Season Show (2024)")
-	_ = database.SetSeriesActivated(seriesID, "777", "Multi-Season Show")
-
-	// S1: E1, E2
-	// S2: E1, E2
-	for s := 1; s <= 2; s++ {
-		for e := 1; e <= 2; e++ {
-			_ = database.SaveStreamVariant(&db.StreamVariant{
-				ItemID:     seriesID,
-				ItemType:   "series",
-				SeasonNum:  s,
-				EpisodeNum: e,
-				VariantKey: "base",
-				TargetURL:  fmt.Sprintf("http://dispatcharr:9191/s%02de%02d.mkv", s, e),
-			})
+	for i, c := range codes {
+		if c != http.StatusFound {
+			t.Errorf("concurrent req %d expected 302, got %d", i, c)
 		}
 	}
 
-	cfg := &models.Config{
-		StreamcacheURL:  "http://streamcache:8080",
-		FetchAheadCount: 3,
-		Port:            8080,
-	}
-	srv := NewServer(cfg, database, nil)
-	defer func() { _ = srv.Stop(context.Background()) }()
-
-	// Play S01E01 with FetchAheadCount=3 -> next_urls should be S01E02, S02E01, S02E02
-	req := httptest.NewRequest("GET", "/play/series/777/1/1", nil)
-	rec := httptest.NewRecorder()
-	srv.httpServer.Handler.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusFound {
-		t.Fatalf("Expected 302 Found, got %d", rec.Code)
-	}
-	parsed, err := url.Parse(rec.Header().Get("Location"))
+	// Test soft-delete movie rediscovery
+	_, _, _, err = database.UpsertMovieFromSync(db.MovieState{
+		MovieID:    4001,
+		TMDBID:     "444",
+		Title:      "Alien",
+		Year:       1979,
+		FolderName: "Alien (1979) [tmdbid=444]",
+	}, now)
 	if err != nil {
-		t.Fatalf("Failed to parse Location: %v", err)
+		t.Fatal(err)
 	}
-	nextURLs := parsed.Query()["next_url"]
-	if len(nextURLs) != 3 {
-		t.Fatalf("Expected 3 next_urls across seasons, got %d: %v", len(nextURLs), nextURLs)
+	_ = database.MarkMovieDeleted(4001, now)
+	var movieRediscCalled atomic.Bool
+	srv.SetMovieRediscoveryCallback(func(movieID int) (int, string, error) {
+		movieRediscCalled.Store(true)
+		_ = database.ClearMovieDeleted(movieID)
+		return movieID, "http://xc.example.com/movie/u/p/9001.mkv", nil
+	})
+	recM := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recM, httptest.NewRequest(http.MethodGet, "/play/movie/tmdb:444", nil))
+	if recM.Code != http.StatusFound || !movieRediscCalled.Load() {
+		t.Fatalf("expected movie rediscovery 302, got code=%d called=%v", recM.Code, movieRediscCalled.Load())
 	}
-	expected := []string{
-		"http://dispatcharr:9191/s01e02.mkv",
-		"http://dispatcharr:9191/s02e01.mkv",
-		"http://dispatcharr:9191/s02e02.mkv",
+	if loc := recM.Header().Get("Location"); loc != "http://xc.example.com/movie/u/p/9001.mkv" {
+		t.Errorf("unexpected rediscovered movie URL %q", loc)
 	}
-	for i, exp := range expected {
-		if nextURLs[i] != exp {
-			t.Errorf("next_url[%d] = %q; want %q", i, nextURLs[i], exp)
-		}
+
+	// Test soft-delete series rediscovery
+	_ = database.MarkSeriesDeleted(3001, now)
+	var srsRediscCalled atomic.Bool
+	srv.SetSeriesRediscoveryCallback(func(seriesID int) (int, error) {
+		srsRediscCalled.Store(true)
+		_ = database.ClearSeriesDeleted(seriesID)
+		return seriesID, nil
+	})
+	recS := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recS, httptest.NewRequest(http.MethodGet, "/play/series/tmdb:999/1/1", nil))
+	if recS.Code != http.StatusFound || !srsRediscCalled.Load() {
+		t.Fatalf("expected series rediscovery 302, got code=%d called=%v", recS.Code, srsRediscCalled.Load())
 	}
 }
 
-func TestSoftDeletedMovieAndSeriesPlaybackRediscovery(t *testing.T) {
-	database, err := db.Open(filepath.Join(t.TempDir(), "proxy_rediscovery.db"))
+func TestPlaybackCallbackFiresOnGETAndSkipsHEAD(t *testing.T) {
+	database, dir := openTestProxyDB(t)
+	now := time.Now()
+
+	_, _, _, err := database.UpsertMovieFromSync(db.MovieState{
+		MovieID:    5001,
+		TMDBID:     "550",
+		Title:      "Fight Club",
+		Year:       1999,
+		FolderName: "Fight Club (1999) [tmdbid=550]",
+	}, now)
 	if err != nil {
-		t.Fatalf("Failed to open DB: %v", err)
+		t.Fatal(err)
 	}
-	defer database.Close()
-
-	// Seed an activated, soft-deleted movie (ID 1447440) and activated, soft-deleted series (ID 8001)
-	_ = database.UpsertInitialMovieState(1447440, "1153576", "", "Street Fighter", 2026, "Street Fighter (2026) [tmdbid=1153576]")
-	_ = database.SetMovieActivated(1447440, "1153576", "Street Fighter")
-	_ = database.SaveStreamVariant(&db.StreamVariant{
-		ItemID: 1447440, ItemType: "movie", VariantKey: "base", TargetURL: "http://dispatcharr/stale-movie-uuid",
-	})
-	_, _ = database.SoftDeleteItem("/data/strm/Movies/Street Fighter (2026) [tmdbid=1153576]", "movie")
-
-	_ = database.UpsertInitialSeriesState(8001, "88001", "", "Test Show", 2026, "Test Show (2026) [tmdbid=88001]")
-	_ = database.SetSeriesActivated(8001, "88001", "Test Show")
-	_ = database.SaveStreamVariant(&db.StreamVariant{
-		ItemID: 8001, ItemType: "series", SeasonNum: 1, EpisodeNum: 1, VariantKey: "base", TargetURL: "http://dispatcharr/stale-ep-uuid",
-	})
-	_, _ = database.SoftDeleteItem("/data/strm/TV Shows/Test Show (2026) [tmdbid=88001]", "series")
-
-	// Also seed a normal active movie (not soft-deleted) to confirm fast path does NOT trigger rediscovery
-	_ = database.UpsertInitialMovieState(555, "555", "", "Normal Movie", 2025, "Normal Movie (2025) [tmdbid=555]")
-	_ = database.SaveStreamVariant(&db.StreamVariant{
-		ItemID: 555, ItemType: "movie", VariantKey: "base", TargetURL: "http://dispatcharr/normal-uuid",
+	_, _ = database.SaveStreamVariant(&db.StreamVariant{
+		ItemID:             5001,
+		ItemType:           "movie",
+		VariantKey:         "base",
+		TargetURL:          "http://xc.example.com/movie/u/p/5001.mp4",
+		Quality:            "1080p",
+		StreamID:           "5001",
+		ContainerExtension: "mp4",
 	})
 
-	cfg := &models.Config{Port: 8080}
-	srv := NewServer(cfg, database, nil)
-	defer func() { _ = srv.Stop(context.Background()) }()
+	events := make(chan emby.PlaybackEvent, 4)
+	srv := NewServer(&models.Config{OutputDir: dir}, database, nil)
+	srv.SetPlaybackCallback(func(ev emby.PlaybackEvent) {
+		events <- ev
+	})
+	h := srv.Handler()
 
-	movieRediscoverCalls := 0
-	allowRecover := false
-	srv.SetMovieRediscoveryCallback(func(mid int) (int, string, error) {
-		movieRediscoverCalls++
-		if !allowRecover {
-			return 0, "", fmt.Errorf("not found upstream")
+	// HEAD must NOT emit playback callback
+	recHead := httptest.NewRecorder()
+	h.ServeHTTP(recHead, httptest.NewRequest(http.MethodHead, "/play/movie/tmdb:550", nil))
+	if recHead.Code != http.StatusFound {
+		t.Fatalf("HEAD expected 302, got %d", recHead.Code)
+	}
+	select {
+	case ev := <-events:
+		t.Fatalf("did not expect playback callback on HEAD, got %+v", ev)
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	// GET must emit playback callback with full STRMPath & ContainerExt
+	recGet := httptest.NewRecorder()
+	h.ServeHTTP(recGet, httptest.NewRequest(http.MethodGet, "/play/movie/tmdb:550", nil))
+	if recGet.Code != http.StatusFound {
+		t.Fatalf("GET expected 302, got %d", recGet.Code)
+	}
+	select {
+	case ev := <-events:
+		wantPath := filepath.Join(dir, "Movies", "Fight Club (1999) [tmdbid=550]", "Fight Club (1999).strm")
+		if ev.ItemType != "movie" || ev.ItemID != 5001 || ev.ContainerExt != "mp4" || ev.STRMPath != wantPath {
+			t.Fatalf("unexpected PlaybackEvent: got %+v (want STRMPath=%q)", ev, wantPath)
 		}
-		_ = database.SaveStreamVariant(&db.StreamVariant{
-			ItemID: 1500000, ItemType: "movie", VariantKey: "base", TargetURL: "http://dispatcharr/fresh-movie-uuid",
-		})
-		return 1500000, "http://dispatcharr/fresh-movie-uuid", nil
-	})
-	srv.SetSeriesRediscoveryCallback(func(sid int) (int, error) {
-		_ = database.SaveStreamVariant(&db.StreamVariant{
-			ItemID: 8002, ItemType: "series", SeasonNum: 1, EpisodeNum: 1, VariantKey: "base", TargetURL: "http://dispatcharr/fresh-ep-uuid",
-		})
-		return 8002, nil
-	})
-
-	// 1. Normal movie skips rediscovery completely
-	req := httptest.NewRequest("GET", "/play/movie/tmdb:555", nil)
-	rec := httptest.NewRecorder()
-	srv.httpServer.Handler.ServeHTTP(rec, req)
-	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "http://dispatcharr/normal-uuid" {
-		t.Fatalf("Expected fast-path 302 for normal movie, got %d (%q)", rec.Code, rec.Header().Get("Location"))
-	}
-	if movieRediscoverCalls != 0 {
-		t.Errorf("Expected 0 rediscovery calls for normal movie, got %d", movieRediscoverCalls)
-	}
-
-	// 2. Soft-deleted movie failing rediscovery returns 502 instead of redirecting to stale UUID
-	req = httptest.NewRequest("GET", "/play/movie/tmdb:1153576", nil)
-	rec = httptest.NewRecorder()
-	srv.httpServer.Handler.ServeHTTP(rec, req)
-	if rec.Code != http.StatusBadGateway {
-		t.Errorf("Expected 502 Bad Gateway when soft-deleted movie rediscovery fails, got %d", rec.Code)
-	}
-
-	// 3. Soft-deleted movie succeeding rediscovery returns 302 to fresh URL
-	allowRecover = true
-	req = httptest.NewRequest("GET", "/play/movie/tmdb:1153576", nil)
-	rec = httptest.NewRecorder()
-	srv.httpServer.Handler.ServeHTTP(rec, req)
-	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "http://dispatcharr/fresh-movie-uuid" {
-		t.Errorf("Expected 302 to fresh movie URL on rediscovery, got %d (%q)", rec.Code, rec.Header().Get("Location"))
-	}
-
-	// 4. Soft-deleted series succeeding rediscovery returns 302 to fresh episode URL
-	req = httptest.NewRequest("GET", "/play/series/tmdb:88001/1/1", nil)
-	rec = httptest.NewRecorder()
-	srv.httpServer.Handler.ServeHTTP(rec, req)
-	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "http://dispatcharr/fresh-ep-uuid" {
-		t.Errorf("Expected 302 to fresh series episode URL on rediscovery, got %d (%q)", rec.Code, rec.Header().Get("Location"))
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for PlaybackEvent on GET")
 	}
 }
-
-
-
-
-

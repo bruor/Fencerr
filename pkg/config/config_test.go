@@ -1,265 +1,153 @@
 package config
 
 import (
-	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
 
-func TestLoadConfigFromEnvironment(t *testing.T) {
-	// Set environment variables
-	os.Setenv("DISPATCHARR_URL", "https://dp.example.com")
-	os.Setenv("DISPATCHARR_API_KEY", "test-api-key-123")
-	os.Setenv("OUTPUT_DIR", "/custom/data/strm")
-	os.Setenv("PORT", "9090")
-	os.Setenv("SYNC_INTERVAL", "2h")
-	os.Setenv("EMBY_URL", "http://emby.example.com")
-	os.Setenv("EMBY_API_KEY", "emby-token-456")
-	os.Setenv("STREAMCACHE_URL", "http://streamcache.local:8080")
-	os.Setenv("STREAMCACHE_DISPATCHARR_URL", "https://dp-public.example.com")
+func TestLoadV2ConfigFromEnvironment(t *testing.T) {
+	t.Setenv("XC_URL", "https://dp.example.com/")
+	t.Setenv("XC_USER", "alice")
+	t.Setenv("XC_PASSWORD", "secret123")
+	t.Setenv("XC_PLAYBACK_URL", "http://dispatcharr:9191/")
+	t.Setenv("XC_FETCH_BY_CATEGORY", "true")
+	t.Setenv("XC_STRIP_LANGUAGE_TAGS", "false")
+	t.Setenv("OUTPUT_DIR", "/custom/data/strm")
+	t.Setenv("DB_PATH", "/custom/db/fencerr.db")
+	t.Setenv("PORT", "9090")
+	t.Setenv("ADMIN_TOKEN", "adm-tok")
+	t.Setenv("SYNC_INTERVAL", "2h")
+	t.Setenv("RECONCILE_CRON", "0 3 * * *")
+	t.Setenv("EMBY_URL", "http://emby.example.com/")
+	t.Setenv("EMBY_API_KEY", "emby-token-456")
+	t.Setenv("EMBY_EPISODE_BATCH_SIZE", "200")
+	t.Setenv("AUTO_ACTIVATE_DAILY_LIMIT", "25")
+	t.Setenv("AUTO_ACTIVATE_BATCH_SIZE", "3")
+	t.Setenv("AUTO_ACTIVATE_INTERVAL", "30m")
+	t.Setenv("AUTO_ACTIVATE_ORDER", "rating")
+	t.Setenv("AUTO_ACTIVATE_PACE_DELAY", "7")
+	t.Setenv("AUTO_ACTIVATE_COOLDOWN", "45s")
+	t.Setenv("AUTO_ACTIVATE_PAUSE_ON_PLAYBACK", "false")
+	t.Setenv("SERIES_FALLBACK_REFRESH_INTERVAL", "24h")
+	t.Setenv("SERIES_FALLBACK_REFRESH_BATCH", "15")
+	t.Setenv("EMBY_PLAYBACK_HEAL", "false")
+	t.Setenv("EMBY_HEAL_COOLDOWN", "15m")
+	t.Setenv("EMBY_HARD_PURGE_ON_REPEAT_FAIL", "true")
 
-	defer func() {
-		os.Unsetenv("DISPATCHARR_URL")
-		os.Unsetenv("DISPATCHARR_API_KEY")
-		os.Unsetenv("OUTPUT_DIR")
-		os.Unsetenv("PORT")
-		os.Unsetenv("SYNC_INTERVAL")
-		os.Unsetenv("EMBY_URL")
-		os.Unsetenv("EMBY_API_KEY")
-		os.Unsetenv("STREAMCACHE_URL")
-		os.Unsetenv("STREAMCACHE_DISPATCHARR_URL")
-	}()
-
-	// Load config strictly from environment variables
 	cfg := LoadConfig()
 
-	if cfg.DispatcharrURL != "https://dp.example.com" {
-		t.Errorf("DispatcharrURL = %q; want %q", cfg.DispatcharrURL, "https://dp.example.com")
+	if cfg.XCURL != "https://dp.example.com" {
+		t.Errorf("XCURL = %q; want %q", cfg.XCURL, "https://dp.example.com")
 	}
-	if cfg.APIKey != "test-api-key-123" {
-		t.Errorf("APIKey = %q; want %q", cfg.APIKey, "test-api-key-123")
+	if cfg.XCUser != "alice" || cfg.XCPassword != "secret123" {
+		t.Errorf("Unexpected XC creds: %q / %q", cfg.XCUser, cfg.XCPassword)
 	}
-	if cfg.Port != 9090 {
-		t.Errorf("Port = %d; want 9090", cfg.Port)
+	if cfg.GetPlaybackBaseURL() != "http://dispatcharr:9191" {
+		t.Errorf("GetPlaybackBaseURL() = %q; want %q", cfg.GetPlaybackBaseURL(), "http://dispatcharr:9191")
 	}
-	if cfg.SyncInterval != 2*time.Hour {
-		t.Errorf("SyncInterval = %v; want %v", cfg.SyncInterval, 2*time.Hour)
+	if !cfg.XCFetchByCategory || cfg.XCStripLanguageTags {
+		t.Errorf("Unexpected XC flags: byCat=%v stripLang=%v", cfg.XCFetchByCategory, cfg.XCStripLanguageTags)
 	}
-	if cfg.EmbyURL != "http://emby.example.com" {
-		t.Errorf("EmbyURL = %q; want %q", cfg.EmbyURL, "http://emby.example.com")
+	if cfg.Port != 9090 || cfg.AdminToken != "adm-tok" {
+		t.Errorf("Unexpected server config: port=%d token=%q", cfg.Port, cfg.AdminToken)
 	}
-	if cfg.StreamcacheURL != "http://streamcache.local:8080" {
-		t.Errorf("StreamcacheURL = %q; want %q", cfg.StreamcacheURL, "http://streamcache.local:8080")
+	if cfg.DBPath != "/custom/db/fencerr.db" || cfg.ResolveDBPath() != "/custom/db/fencerr.db" {
+		t.Errorf("Unexpected DB path: %q / %q", cfg.DBPath, cfg.ResolveDBPath())
 	}
-	if cfg.StreamcacheDispatcharrURL != "https://dp-public.example.com" {
-		t.Errorf("StreamcacheDispatcharrURL = %q; want %q", cfg.StreamcacheDispatcharrURL, "https://dp-public.example.com")
+	if cfg.SyncInterval != 2*time.Hour || cfg.ReconcileCron != "0 3 * * *" {
+		t.Errorf("Unexpected schedules: sync=%v reconcileCron=%q", cfg.SyncInterval, cfg.ReconcileCron)
 	}
-	if cfg.GetDispatcharrStreamURL() != "https://dp-public.example.com" {
-		t.Errorf("GetDispatcharrStreamURL() = %q; want %q", cfg.GetDispatcharrStreamURL(), "https://dp-public.example.com")
+	if cfg.EmbyURL != "http://emby.example.com" || cfg.EmbyEpisodeBatchSize != 200 {
+		t.Errorf("Unexpected Emby config: url=%q epBatch=%d", cfg.EmbyURL, cfg.EmbyEpisodeBatchSize)
+	}
+	if cfg.AutoActivateDailyLimit != 25 || cfg.AutoActivateBatchSize != 3 ||
+		cfg.AutoActivateInterval != 30*time.Minute || cfg.AutoActivateOrder != "rating" ||
+		cfg.AutoActivatePaceDelay != 7*time.Second || cfg.AutoActivateCooldown != 45*time.Second ||
+		cfg.AutoActivatePauseOnPlayback {
+		t.Errorf("Unexpected auto-activate config: %+v", cfg)
+	}
+	if cfg.SeriesFallbackRefreshInterval != 24*time.Hour || cfg.SeriesFallbackRefreshBatch != 15 {
+		t.Errorf("Unexpected fallback refresh config: %v / %d", cfg.SeriesFallbackRefreshInterval, cfg.SeriesFallbackRefreshBatch)
+	}
+	if cfg.EmbyPlaybackHeal || cfg.EmbyHealCooldown != 15*time.Minute || !cfg.EmbyHardPurgeOnRepeatFail {
+		t.Errorf("Unexpected Emby heal config: heal=%v cd=%v hard=%v", cfg.EmbyPlaybackHeal, cfg.EmbyHealCooldown, cfg.EmbyHardPurgeOnRepeatFail)
 	}
 }
 
-func TestURLPortNormalization(t *testing.T) {
-	// Case 1: Hostname without port and non-standard PORT
-	os.Setenv("URL", "http://dp2strm")
-	os.Setenv("PORT", "9199")
+func TestSkimmarrPrehydrateDefaults(t *testing.T) {
+	// 1. Without SKIMMARR_URL -> PrehydrateCount defaults to 0
+	cfgNoSkim := LoadConfig()
+	if cfgNoSkim.SkimmarrURL != "" || cfgNoSkim.PrehydrateCount != 0 {
+		t.Errorf("Expected empty SkimmarrURL and PrehydrateCount=0, got %q / %d", cfgNoSkim.SkimmarrURL, cfgNoSkim.PrehydrateCount)
+	}
+
+	// 2. With SKIMMARR_URL and no PREHYDRATE_COUNT -> auto-defaults to 1
+	t.Setenv("SKIMMARR_URL", "http://skimmarr:8080/")
+	cfgWithSkim := LoadConfig()
+	if cfgWithSkim.SkimmarrURL != "http://skimmarr:8080" || cfgWithSkim.PrehydrateCount != 1 {
+		t.Errorf("Expected SkimmarrURL normalized & PrehydrateCount=1, got %q / %d", cfgWithSkim.SkimmarrURL, cfgWithSkim.PrehydrateCount)
+	}
+
+	// 3. Explicit PREHYDRATE_COUNT=0 overrides auto-default
+	t.Setenv("PREHYDRATE_COUNT", "0")
+	cfgZero := LoadConfig()
+	if cfgZero.PrehydrateCount != 0 {
+		t.Errorf("Expected explicit PREHYDRATE_COUNT=0, got %d", cfgZero.PrehydrateCount)
+	}
+
+	// 4. Explicit PREHYDRATE_COUNT=3
+	t.Setenv("PREHYDRATE_COUNT", "3")
+	cfgThree := LoadConfig()
+	if cfgThree.PrehydrateCount != 3 {
+		t.Errorf("Expected explicit PREHYDRATE_COUNT=3, got %d", cfgThree.PrehydrateCount)
+	}
+}
+
+func TestURLPortNormalizationAndDBPathResolution(t *testing.T) {
+	t.Setenv("URL", "http://fencerr/")
+	t.Setenv("PORT", "9199")
 	cfg := LoadConfig()
-	want := "http://dp2strm:9199"
-	if cfg.URL != want {
-		t.Errorf("URL = %q; want %q", cfg.URL, want)
+	if cfg.URL != "http://fencerr:9199" {
+		t.Errorf("URL = %q; want %q", cfg.URL, "http://fencerr:9199")
 	}
 
-	// Case 2: URL with trailing slash and custom PORT
-	os.Setenv("URL", "http://dp2strm/")
-	os.Setenv("PORT", "9199")
-	cfg = LoadConfig()
-	if cfg.URL != want {
-		t.Errorf("URL with trailing slash = %q; want %q", cfg.URL, want)
-	}
-
-	// Case 3: PORT set without URL env var
-	os.Unsetenv("URL")
-	os.Setenv("PORT", "9199")
-	cfg = LoadConfig()
-	wantPortOnly := "http://localhost:9199"
-	if cfg.URL != wantPortOnly {
-		t.Errorf("URL without URL env = %q; want %q", cfg.URL, wantPortOnly)
-	}
-
-	os.Unsetenv("PORT")
-}
-
-func TestPrefetchDelayConfig(t *testing.T) {
-	// 1. Default should be 5 minutes
-	cfgDefault := DefaultConfig()
-	if cfgDefault.PrefetchDelay != 5*time.Minute {
-		t.Errorf("Default PrefetchDelay = %v, want 5m", cfgDefault.PrefetchDelay)
-	}
-
-	// 2. Custom duration string (e.g. 2m30s)
-	os.Setenv("PREFETCH_DELAY", "2m30s")
-	cfgParsed := LoadConfig()
-	if cfgParsed.PrefetchDelay != 150*time.Second {
-		t.Errorf("PrefetchDelay = %v, want 2m30s", cfgParsed.PrefetchDelay)
-	}
-
-	// 3. Integer seconds (e.g. 60)
-	os.Setenv("PREFETCH_DELAY", "60")
-	cfgSec := LoadConfig()
-	if cfgSec.PrefetchDelay != 60*time.Second {
-		t.Errorf("PrefetchDelay from integer = %v, want 1m0s", cfgSec.PrefetchDelay)
-	}
-
-	os.Unsetenv("PREFETCH_DELAY")
-}
-
-func TestActiveSeriesRefreshIntervalConfig(t *testing.T) {
-	// 1. Default should be 4 hours
-	cfgDefault := DefaultConfig()
-	if cfgDefault.ActiveSeriesRefreshInterval != 4*time.Hour {
-		t.Errorf("Default ActiveSeriesRefreshInterval = %v, want 4h", cfgDefault.ActiveSeriesRefreshInterval)
-	}
-
-	// 2. Custom duration string (e.g. 6h)
-	os.Setenv("ACTIVE_SERIES_REFRESH_INTERVAL", "6h")
-	cfgParsed := LoadConfig()
-	if cfgParsed.ActiveSeriesRefreshInterval != 6*time.Hour {
-		t.Errorf("ActiveSeriesRefreshInterval = %v, want 6h", cfgParsed.ActiveSeriesRefreshInterval)
-	}
-
-	// 3. Integer seconds (e.g. 7200)
-	os.Setenv("ACTIVE_SERIES_REFRESH_INTERVAL", "7200")
-	cfgSec := LoadConfig()
-	if cfgSec.ActiveSeriesRefreshInterval != 2*time.Hour {
-		t.Errorf("ActiveSeriesRefreshInterval from integer = %v, want 2h", cfgSec.ActiveSeriesRefreshInterval)
-	}
-
-	os.Unsetenv("ACTIVE_SERIES_REFRESH_INTERVAL")
-}
-
-func TestAdultContentConfig(t *testing.T) {
-	// 1. Default should be "disabled" and have default filter terms
-	cfgDefault := DefaultConfig()
-	if cfgDefault.AdultContent != "disabled" {
-		t.Errorf("Default AdultContent = %q, want 'disabled'", cfgDefault.AdultContent)
-	}
-	if !cfgDefault.IsAdultContentDisabled() {
-		t.Errorf("Default IsAdultContentDisabled() = false, want true")
-	}
-	expectedFilter := []string{"18+", "adult", "porn", "xxx", "nutflix"}
-	if len(cfgDefault.AdultGroupFilter) != len(expectedFilter) {
-		t.Fatalf("Default AdultGroupFilter len = %d, want %d", len(cfgDefault.AdultGroupFilter), len(expectedFilter))
-	}
-	for i, f := range expectedFilter {
-		if cfgDefault.AdultGroupFilter[i] != f {
-			t.Errorf("Default AdultGroupFilter[%d] = %q, want %q", i, cfgDefault.AdultGroupFilter[i], f)
-		}
-	}
-
-	// 2. ADULT_CONTENT=enabled
-	os.Setenv("ADULT_CONTENT", "enabled")
-	cfgEnabled := LoadConfig()
-	if cfgEnabled.AdultContent != "enabled" {
-		t.Errorf("AdultContent = %q, want 'enabled'", cfgEnabled.AdultContent)
-	}
-	if cfgEnabled.IsAdultContentDisabled() {
-		t.Errorf("IsAdultContentDisabled() = true for enabled, want false")
-	}
-
-	// 3. ADULT_CONTENT=true synonym
-	os.Setenv("ADULT_CONTENT", "true")
-	cfgTrue := LoadConfig()
-	if cfgTrue.IsAdultContentDisabled() {
-		t.Errorf("IsAdultContentDisabled() = true for 'true', want false")
-	}
-
-	// 4. ADULT_CONTENT=disabled / false synonym
-	os.Setenv("ADULT_CONTENT", "disabled")
-	cfgDisabled := LoadConfig()
-	if !cfgDisabled.IsAdultContentDisabled() {
-		t.Errorf("IsAdultContentDisabled() = false for 'disabled', want true")
-	}
-
-	os.Setenv("ADULT_CONTENT", "false")
-	cfgFalse := LoadConfig()
-	if !cfgFalse.IsAdultContentDisabled() {
-		t.Errorf("IsAdultContentDisabled() = false for 'false', want true")
-	}
-
-	// 5. Custom ADULT_GROUP_FILTER
-	os.Setenv("ADULT_GROUP_FILTER", "18+, Mature , Erotica, XXX ")
-	cfgFilter := LoadConfig()
-	expectedCustom := []string{"18+", "mature", "erotica", "xxx"}
-	if len(cfgFilter.AdultGroupFilter) != len(expectedCustom) {
-		t.Fatalf("Custom AdultGroupFilter len = %d, want %d", len(cfgFilter.AdultGroupFilter), len(expectedCustom))
-	}
-	for i, f := range expectedCustom {
-		if cfgFilter.AdultGroupFilter[i] != f {
-			t.Errorf("Custom AdultGroupFilter[%d] = %q, want %q", i, cfgFilter.AdultGroupFilter[i], f)
-		}
-	}
-
-	os.Unsetenv("ADULT_CONTENT")
-	os.Unsetenv("ADULT_GROUP_FILTER")
-}
-
-func TestPrefetchCountConfiguration(t *testing.T) {
-	// 1. Default with StreamcacheURL set -> 1
-	os.Setenv("STREAMCACHE_URL", "http://streamcache:8080")
-	cfg := LoadConfig()
-	if cfg.FetchAheadCount != 1 {
-		t.Errorf("FetchAheadCount with StreamcacheURL = %d, want 1", cfg.FetchAheadCount)
-	}
-
-	// 2. Explicit PREHYDRATE_COUNT overrides default
-	os.Setenv("PREHYDRATE_COUNT", "4")
-	cfgPre := LoadConfig()
-	if cfgPre.FetchAheadCount != 4 {
-		t.Errorf("FetchAheadCount with PREHYDRATE_COUNT=4 = %d, want 4", cfgPre.FetchAheadCount)
-	}
-	os.Unsetenv("PREHYDRATE_COUNT")
-
-	// 3. Explicit PREFETCH_COUNT overrides default
-	os.Setenv("PREFETCH_COUNT", "3")
+	t.Setenv("OUTPUT_DIR", t.TempDir())
 	cfg2 := LoadConfig()
-	if cfg2.FetchAheadCount != 3 {
-		t.Errorf("FetchAheadCount with PREFETCH_COUNT=3 = %d, want 3", cfg2.FetchAheadCount)
-	}
-
-	// 3. Explicit PREFETCH_COUNT=0 disables fetch ahead
-	os.Setenv("PREFETCH_COUNT", "0")
-	cfg3 := LoadConfig()
-	if cfg3.FetchAheadCount != 0 {
-		t.Errorf("FetchAheadCount with PREFETCH_COUNT=0 = %d, want 0", cfg3.FetchAheadCount)
-	}
-
-	// 4. Fallback to FETCH_AHEAD_COUNT if PREFETCH_COUNT not set
-	os.Unsetenv("PREFETCH_COUNT")
-	os.Setenv("FETCH_AHEAD_COUNT", "2")
-	cfg4 := LoadConfig()
-	if cfg4.FetchAheadCount != 2 {
-		t.Errorf("FetchAheadCount with FETCH_AHEAD_COUNT=2 = %d, want 2", cfg4.FetchAheadCount)
-	}
-
-	os.Unsetenv("STREAMCACHE_URL")
-	os.Unsetenv("FETCH_AHEAD_COUNT")
-}
-
-func TestTieredRemovalConfig(t *testing.T) {
-	cfg := DefaultConfig()
-	if cfg.AtomicDeleteMaxItems != 25 || cfg.AtomicDeleteMaxPct != 1.0 || cfg.AtomicDeleteDailyCap != 50 || cfg.MassDeleteGuardrailPct != 25.0 {
-		t.Fatalf("Unexpected tiered removal defaults: %+v", cfg)
-	}
-
-	t.Setenv("ATOMIC_DELETE_MAX_ITEMS", "10")
-	t.Setenv("ATOMIC_DELETE_MAX_PCT", "2.5")
-	t.Setenv("ATOMIC_DELETE_DAILY_CAP", "30")
-	t.Setenv("MASS_DELETE_GUARDRAIL_PCT", "15.0")
-
-	loaded := LoadConfig()
-	if loaded.AtomicDeleteMaxItems != 10 || loaded.AtomicDeleteMaxPct != 2.5 || loaded.AtomicDeleteDailyCap != 30 || loaded.MassDeleteGuardrailPct != 15.0 {
-		t.Errorf("Unexpected tiered removal loaded config: %+v", loaded)
+	gotDB := cfg2.ResolveDBPath()
+	if filepath.Base(gotDB) != "fencerr.db" {
+		t.Errorf("ResolveDBPath() basename = %q; want fencerr.db", filepath.Base(gotDB))
 	}
 }
 
+func TestAdultContentDefaultsAndParsing(t *testing.T) {
+	cfgDefault := DefaultConfig()
+	if !cfgDefault.IsAdultContentDisabled() {
+		t.Fatalf("Default IsAdultContentDisabled() should be true")
+	}
 
+	t.Setenv("ADULT_CONTENT", "enabled")
+	t.Setenv("ADULT_GROUP_FILTER", "18+, Mature , XXX ")
+	cfg := LoadConfig()
+	if cfg.IsAdultContentDisabled() {
+		t.Errorf("Expected IsAdultContentDisabled() = false when enabled")
+	}
+	if len(cfg.AdultGroupFilter) != 3 || cfg.AdultGroupFilter[1] != "mature" {
+		t.Errorf("Unexpected AdultGroupFilter: %v", cfg.AdultGroupFilter)
+	}
+}
+
+func TestDetectDeprecatedEnvVars(t *testing.T) {
+	t.Setenv("DISPATCHARR_API_KEY", "legacy-key")
+	t.Setenv("STREAMCACHE_URL", "http://streamcache:8080")
+
+	warnings := DetectDeprecatedEnvVars()
+	if len(warnings) != 2 {
+		t.Fatalf("Expected 2 deprecation warnings, got %d: %v", len(warnings), warnings)
+	}
+	joined := strings.Join(warnings, "\n")
+	if !strings.Contains(joined, "DISPATCHARR_API_KEY") || !strings.Contains(joined, "SKIMMARR_URL") {
+		t.Errorf("Warnings missing expected hints: %s", joined)
+	}
+}

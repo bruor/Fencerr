@@ -1,0 +1,225 @@
+package syncer
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/robfig/cron/v3"
+
+	"dp2strm/pkg/models"
+	"dp2strm/pkg/sanitizer"
+	"dp2strm/pkg/strm"
+)
+
+func (s *Syncer) reconcilerLoop(ctx context.Context) {
+	defer s.workerWg.Done()
+
+	// Delay initial startup reconciliation briefly so proxy and queue workers start immediately.
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(5 * time.Second):
+	}
+	_ = s.ReconcileDiskState(ctx)
+
+	if s.cfg.ReconcileCron != "" {
+		loc, err := time.LoadLocation(s.cfg.TZ)
+		if err != nil {
+			loc = time.UTC
+		}
+		cronRunner := cron.New(cron.WithLocation(loc))
+		_, addErr := cronRunner.AddFunc(s.cfg.ReconcileCron, func() {
+			_ = s.ReconcileDiskState(ctx)
+		})
+		if addErr == nil {
+			cronRunner.Start()
+			defer cronRunner.Stop()
+			log.Printf("[Reconciler] Scheduled cron active: %q (Timezone: %s)", s.cfg.ReconcileCron, loc.String())
+			<-ctx.Done()
+			return
+		}
+		log.Printf("[Reconciler] Warning: Invalid RECONCILE_CRON %q (%v); falling back to interval ticker.", s.cfg.ReconcileCron, addErr)
+	}
+
+	interval := s.cfg.ReconcileInterval
+	if interval <= 0 {
+		interval = 24 * time.Hour
+	}
+	log.Printf("[Reconciler] Scheduled disk reconciler active every: %v", interval)
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			_ = s.ReconcileDiskState(ctx)
+		}
+	}
+}
+
+// ReconcileDiskState purges expired soft-deleted media and verifies on-disk folders/STRMs against SQLite.
+func (s *Syncer) ReconcileDiskState(ctx context.Context) error {
+	if s.database == nil {
+		return nil
+	}
+
+	log.Println("[Reconciler] Starting disk reconciliation audit...")
+	start := time.Now()
+	reconcileCount := 0
+
+	// 1. Purge expired soft-deleted items
+	if s.cfg.RetentionGraceDays > 0 {
+		if expiredMovies, err := s.database.GetExpiredDeletedMovies(s.cfg.RetentionGraceDays); err == nil {
+			for _, m := range expiredMovies {
+				if m.FolderName != "" {
+					_ = os.RemoveAll(filepath.Join(s.cfg.OutputDir, "Movies", m.FolderName))
+				}
+				_ = s.database.DeleteMovieWithCleanup(m.MovieID)
+			}
+			if len(expiredMovies) > 0 {
+				log.Printf("[Retention] Purged %d expired movie(s) beyond %d-day grace.", len(expiredMovies), s.cfg.RetentionGraceDays)
+			}
+		}
+
+		if expiredSeries, err := s.database.GetExpiredDeletedSeries(s.cfg.RetentionGraceDays); err == nil {
+			for _, srs := range expiredSeries {
+				if srs.FolderName != "" {
+					_ = os.RemoveAll(filepath.Join(s.cfg.OutputDir, "TV Shows", srs.FolderName))
+				}
+				_ = s.database.DeleteSeriesWithCleanup(srs.SeriesID)
+			}
+			if len(expiredSeries) > 0 {
+				log.Printf("[Retention] Purged %d expired series beyond %d-day grace.", len(expiredSeries), s.cfg.RetentionGraceDays)
+			}
+		}
+	}
+
+	queuedSeriesMap, _ := s.database.GetQueuedItemIDsMap("series")
+	queuedMoviesMap, _ := s.database.GetQueuedItemIDsMap("movie")
+
+	// 2. Audit TV Shows
+	tvRoot := filepath.Join(s.cfg.OutputDir, "TV Shows")
+	if allSeries, err := s.database.GetAllSeriesStates(); err == nil {
+		for _, st := range allSeries {
+			if st.DeletedAt != nil || (queuedSeriesMap != nil && queuedSeriesMap[st.SeriesID]) {
+				continue
+			}
+
+			cleanTitle := sanitizer.CleanTitle(st.Title)
+			canonicalFolder := sanitizer.BuildFolderName(cleanTitle, st.Year, st.TMDBID, st.IMDBID)
+			currentFolder := st.FolderName
+			if currentFolder == "" {
+				currentFolder = canonicalFolder
+			}
+			seriesDir := filepath.Join(tvRoot, currentFolder)
+			canonicalDir := filepath.Join(tvRoot, canonicalFolder)
+
+			needsReconcile := false
+			if _, cErr := os.Stat(canonicalDir); cErr == nil {
+				if st.FolderName != canonicalFolder {
+					_ = s.database.UpdateSeriesFolderName(st.SeriesID, canonicalFolder)
+					st.FolderName = canonicalFolder
+				}
+				seriesDir = canonicalDir
+			} else if st.FolderName != canonicalFolder {
+				needsReconcile = true
+			}
+
+			if !st.IsActivated {
+				safeShow := sanitizer.SanitizeFileName(cleanTitle)
+				season1Dir := filepath.Join(seriesDir, "Season 01")
+				actStrm := filepath.Join(season1Dir, fmt.Sprintf("%s - S01E01.strm", safeShow))
+				actNFO := filepath.Join(season1Dir, fmt.Sprintf("%s - S01E01.nfo", safeShow))
+
+				expectedIdent := strm.FormatSeriesIdentifier(st.TMDBID, st.IMDBID, st.SeriesID)
+				expectedActURL := strm.GenerateSeriesProxyURL(s.cfg, expectedIdent, models.ActivationSeasonNumber, models.ActivationEpisodeNumber, "base")
+
+				if b, rErr := os.ReadFile(actStrm); rErr != nil || strings.TrimSpace(string(b)) != strings.TrimSpace(expectedActURL) {
+					needsReconcile = true
+				}
+				if _, nErr := os.Stat(actNFO); os.IsNotExist(nErr) {
+					needsReconcile = true
+				}
+				if _, spErr := os.Stat(filepath.Join(seriesDir, "Specials")); spErr == nil {
+					needsReconcile = true
+				}
+			} else {
+				hasContent := false
+				if entries, dErr := os.ReadDir(seriesDir); dErr == nil {
+					for _, ent := range entries {
+						if ent.IsDir() && strings.HasPrefix(ent.Name(), "Season ") {
+							if eps, eErr := os.ReadDir(filepath.Join(seriesDir, ent.Name())); eErr == nil && len(eps) > 0 {
+								hasContent = true
+								break
+							}
+						}
+					}
+				}
+				if !hasContent {
+					log.Printf("[Reconciler] Healing empty activated series %q (ID %d): resetting to placeholder.", st.Title, st.SeriesID)
+					_ = s.database.SetSeriesUnactivated(st.SeriesID, nil)
+					needsReconcile = true
+				}
+			}
+
+			if needsReconcile {
+				_ = s.database.EnqueueTask("series", st.SeriesID, "reconcile_series", models.PriorityReconcile)
+				reconcileCount++
+			}
+		}
+	}
+
+	// 3. Audit Movies
+	moviesRoot := filepath.Join(s.cfg.OutputDir, "Movies")
+	if allMovies, err := s.database.GetAllMovieStates(); err == nil {
+		for _, mst := range allMovies {
+			if mst.DeletedAt != nil || (queuedMoviesMap != nil && queuedMoviesMap[mst.MovieID]) {
+				continue
+			}
+
+			cleanTitle := sanitizer.CleanTitle(mst.Title)
+			canonicalFolder := sanitizer.BuildFolderName(cleanTitle, mst.Year, mst.TMDBID, mst.IMDBID)
+			currentFolder := mst.FolderName
+			if currentFolder == "" {
+				currentFolder = canonicalFolder
+			}
+			movieDir := filepath.Join(moviesRoot, currentFolder)
+			canonicalDir := filepath.Join(moviesRoot, canonicalFolder)
+
+			needsReconcile := false
+			if _, cErr := os.Stat(canonicalDir); cErr == nil {
+				if mst.FolderName != canonicalFolder {
+					_ = s.database.UpdateMovieFolderName(mst.MovieID, canonicalFolder)
+					mst.FolderName = canonicalFolder
+				}
+				movieDir = canonicalDir
+			} else {
+				needsReconcile = true
+			}
+
+			expectedIdent := strm.FormatMovieIdentifier(mst.TMDBID, mst.IMDBID, mst.MovieID)
+			expectedURL := strm.GenerateMovieProxyURL(s.cfg, expectedIdent, "base")
+			strmFilename := sanitizer.BuildMovieFilename(cleanTitle, mst.Year)
+			strmPath := filepath.Join(movieDir, strmFilename)
+			if b, rErr := os.ReadFile(strmPath); rErr != nil || strings.TrimSpace(string(b)) != strings.TrimSpace(expectedURL) {
+				needsReconcile = true
+			}
+
+			if needsReconcile {
+				_ = s.database.EnqueueTask("movie", mst.MovieID, "reconcile_movie", models.PriorityReconcile)
+				reconcileCount++
+			}
+		}
+	}
+
+	log.Printf("[Reconciler] Disk audit completed in %v. Enqueued %d reconcile task(s).", time.Since(start).Round(time.Millisecond), reconcileCount)
+	return nil
+}

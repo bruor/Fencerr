@@ -42,3 +42,14 @@ Thumbs.db
 .vscode/
 *.swp
 *.swo
+
+# Python & Plugin Build Artifacts
+__pycache__/
+*.pyc
+build/
+Fencerr-*.zip
+Fencerr-*.zip.sha256
+
+# SQLite WAL Sidecars
+*.db-wal
+*.db-shm

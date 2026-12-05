@@ -4,6 +4,23 @@ import (
 	"testing"
 )
 
+func TestStripLanguageTag(t *testing.T) {
+	tests := []struct {
+		input string
+		want  string
+	}{
+		{"Breaking Bad [EN]", "Breaking Bad"},
+		{"Le Bureau (2015) [FR]", "Le Bureau (2015)"},
+		{"Movie [en]", "Movie [en]"}, // lowercase not Dispatcharr xc_language_suffix
+		{"The Thing (1982)", "The Thing (1982)"},
+	}
+	for _, tt := range tests {
+		if got := StripLanguageTag(tt.input); got != tt.want {
+			t.Errorf("StripLanguageTag(%q) = %q; want %q", tt.input, got, tt.want)
+		}
+	}
+}
+
 func TestCleanTitle(t *testing.T) {
 	tests := []struct {
 		input    string
@@ -31,31 +48,27 @@ func TestCleanTitle(t *testing.T) {
 	}
 }
 
-func TestBuildMovieFolderName(t *testing.T) {
+func TestBuildFolderName(t *testing.T) {
 	tests := []struct {
 		title    string
 		year     int
 		tmdbID   string
+		imdbID   string
 		expected string
 	}{
-		{"The Thing", 1982, "1091", "The Thing (1982) [tmdbid=1091]"},
-		{"The Thing (1982)", 1982, "1091", "The Thing (1982) [tmdbid=1091]"}, // Prevents year duplication!
-		{"Becoming", 2020, "699280", "Becoming (2020) [tmdbid=699280]"},
-		{"Becoming", 2020, "526052", "Becoming (2020) [tmdbid=526052]"},
-		{"The Hunting Wives", 2025, "", "The Hunting Wives (2025) [imdbid=tt31038430]"},
-		{CleanTitle("Yahoo+ (2022) (2022)"), 2022, "1002442", "Yahoo+ (2022) [tmdbid=1002442]"},
-		{CleanTitle("102 Dalmatians (2000) (2000)"), 2000, "10481", "102 Dalmatians (2000) [tmdbid=10481]"},
+		{"The Thing", 1982, "1091", "", "The Thing (1982) [tmdbid=1091]"},
+		{"The Thing (1982)", 1982, "1091", "", "The Thing (1982) [tmdbid=1091]"},
+		{"Becoming", 2020, "699280", "", "Becoming (2020) [tmdbid=699280]"},
+		{"Becoming", 2020, "526052", "", "Becoming (2020) [tmdbid=526052]"},
+		{"The Hunting Wives", 2025, "", "tt31038430", "The Hunting Wives (2025) [imdbid=tt31038430]"},
+		{CleanTitle("Yahoo+ (2022) (2022)"), 2022, "1002442", "", "Yahoo+ (2022) [tmdbid=1002442]"},
+		{CleanTitle("102 Dalmatians (2000) (2000)"), 2000, "10481", "", "102 Dalmatians (2000) [tmdbid=10481]"},
 	}
 
 	for _, tt := range tests {
-		var got string
-		if tt.title == "The Hunting Wives" {
-			got = BuildMovieFolderName(tt.title, tt.year, "", "tt31038430")
-		} else {
-			got = BuildMovieFolderName(tt.title, tt.year, tt.tmdbID)
-		}
+		got := BuildFolderName(tt.title, tt.year, tt.tmdbID, tt.imdbID)
 		if got != tt.expected {
-			t.Errorf("BuildMovieFolderName(%q, %d, %q) = %q; want %q", tt.title, tt.year, tt.tmdbID, got, tt.expected)
+			t.Errorf("BuildFolderName(%q, %d, %q, %q) = %q; want %q", tt.title, tt.year, tt.tmdbID, tt.imdbID, got, tt.expected)
 		}
 	}
 }
@@ -111,7 +124,6 @@ func TestStripYearFromTitle(t *testing.T) {
 }
 
 func TestGetLegacyFolderCandidates(t *testing.T) {
-	// 1. Title that already has (2024)
 	cands1 := GetLegacyFolderCandidates("Girl from the North Country (2024)", 2024)
 	cands1Map := make(map[string]bool)
 	for _, c := range cands1 {
@@ -123,12 +135,10 @@ func TestGetLegacyFolderCandidates(t *testing.T) {
 	if !cands1Map["Girl from the North Country"] {
 		t.Errorf("Expected 'Girl from the North Country' in candidates, got %v", cands1)
 	}
-	// Verify no double year like (2024) (2024)
 	if cands1Map["Girl from the North Country (2024) (2024)"] {
 		t.Errorf("Unexpected double-year candidate in %v", cands1)
 	}
 
-	// 2. Title without year, but year is 2024
 	cands2 := GetLegacyFolderCandidates("Girl from the North Country", 2024)
 	cands2Map := make(map[string]bool)
 	for _, c := range cands2 {
@@ -138,7 +148,6 @@ func TestGetLegacyFolderCandidates(t *testing.T) {
 		t.Errorf("Expected both year and bare candidates, got %v", cands2)
 	}
 
-	// 3. Title with year 0
 	cands3 := GetLegacyFolderCandidates("Dark Beauty", 0)
 	if len(cands3) != 1 || cands3[0] != "Dark Beauty" {
 		t.Errorf("Expected ['Dark Beauty'], got %v", cands3)
@@ -156,4 +165,3 @@ func TestBuildMovieFilename(t *testing.T) {
 		t.Errorf("BuildMovieFilename year 0 got %q, want %q", got, "Dark Beauty.strm")
 	}
 }
-

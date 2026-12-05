@@ -9,62 +9,53 @@ import (
 	"dp2strm/pkg/sanitizer"
 )
 
-// ClassifyMovieStreams processes provider relations for a movie and returns classified StreamVersion entries.
-func ClassifyMovieStreams(relations []models.ProviderRelation, cleanTitle string, year int) []models.StreamVersion {
-	if len(relations) == 0 {
+// ClassifyMovieVersions processes one or more XC movie streams belonging to the same
+// canonical movie (e.g. a 1080p stream and a 4K stream) and returns classified StreamVersion
+// entries with distinct StreamIDs, VariantKeys, and Emby multi-version filenames.
+func ClassifyMovieVersions(movies []models.Movie, cleanTitle string, year int) []models.StreamVersion {
+	if len(movies) == 0 {
 		return nil
 	}
 
 	type tempStream struct {
-		relation models.ProviderRelation
-		quality  models.QualityTier
-		bitrate  int
-		rawName  string
-		category string
+		movie   models.Movie
+		quality models.QualityTier
 	}
 
-	tempStreams := make([]tempStream, 0, len(relations))
-
-	for _, rel := range relations {
-		catName := ""
-		if rel.Category != nil {
-			catName = rel.Category.Name
+	seenIDs := make(map[int]bool, len(movies))
+	tempStreams := make([]tempStream, 0, len(movies))
+	for _, mv := range movies {
+		if mv.StreamID <= 0 || seenIDs[mv.StreamID] {
+			continue
 		}
-
-		rawName := ""
-		var bitrate int
-		if cp := rel.CustomProperties; cp != nil {
-			if bd, ok := cp["basic_data"].(map[string]any); ok {
-				if n, ok := bd["name"].(string); ok {
-					rawName = n
-				}
-			}
-			if di, ok := cp["detailed_info"].(map[string]any); ok {
-				if b, ok := di["bitrate"].(float64); ok {
-					bitrate = int(b)
-				} else if bInt, ok := di["bitrate"].(int); ok {
-					bitrate = bInt
-				}
-			}
-		}
-
-		tier := classifySingleStream(catName, rawName, bitrate, rel)
+		seenIDs[mv.StreamID] = true
+		tier := classifyQuality(mv.CategoryName, mv.Name)
 		tempStreams = append(tempStreams, tempStream{
-			relation: rel,
-			quality:  tier,
-			bitrate:  bitrate,
-			rawName:  rawName,
-			category: catName,
+			movie:   mv,
+			quality: tier,
 		})
 	}
+	if len(tempStreams) == 0 {
+		return nil
+	}
 
-	// Sort streams: Base first, then 4K variants
+	// Deterministic order: Base streams first (lowest StreamID), then 4K streams (lowest StreamID).
 	sort.SliceStable(tempStreams, func(i, j int) bool {
 		if tempStreams[i].quality != tempStreams[j].quality {
-			return tempStreams[i].quality == models.QualityBase // Base comes first
+			return tempStreams[i].quality == models.QualityBase
 		}
-		return tempStreams[i].bitrate > tempStreams[j].bitrate
+		return tempStreams[i].movie.StreamID < tempStreams[j].movie.StreamID
 	})
+
+	bareTitle := sanitizer.StripYearFromTitle(cleanTitle, year)
+	safeBaseName := sanitizer.SanitizeFileName(bareTitle)
+	if safeBaseName == "" {
+		safeBaseName = sanitizer.SanitizeFileName(cleanTitle)
+	}
+	yearStr := ""
+	if year > 0 {
+		yearStr = fmt.Sprintf(" (%d)", year)
+	}
 
 	results := make([]models.StreamVersion, 0, len(tempStreams))
 	baseCount := 0
@@ -75,7 +66,7 @@ func ClassifyMovieStreams(relations []models.ProviderRelation, cleanTitle string
 		var varKey string
 		if ts.quality == models.QualityBase {
 			if baseCount == 0 {
-				suffix = "" // Base default version (clean filename)
+				suffix = ""
 				varKey = "base"
 			} else {
 				suffix = fmt.Sprintf(" - Version %d", baseCount+1)
@@ -84,8 +75,15 @@ func ClassifyMovieStreams(relations []models.ProviderRelation, cleanTitle string
 			baseCount++
 		} else {
 			if fourKCount == 0 {
-				suffix = " - 4K"
-				varKey = "4k"
+				// If a movie ONLY exists in 4K, Emby expects at least one base or - 4K file;
+				// keeping "base" key if no non-4K exists ensures /play/movie/<id> resolves without /4k.
+				if baseCount == 0 && len(tempStreams) == 1 {
+					suffix = ""
+					varKey = "base"
+				} else {
+					suffix = " - 4K"
+					varKey = "4k"
+				}
 			} else {
 				suffix = fmt.Sprintf(" - 4K (%d)", fourKCount+1)
 				varKey = fmt.Sprintf("4k-%d", fourKCount+1)
@@ -93,41 +91,17 @@ func ClassifyMovieStreams(relations []models.ProviderRelation, cleanTitle string
 			fourKCount++
 		}
 
-		safeBaseName := sanitizer.SanitizeFileName(cleanTitle)
-		yearStr := ""
-		if year > 0 {
-			expectedYear := fmt.Sprintf("(%d)", year)
-			if !strings.HasSuffix(safeBaseName, expectedYear) {
-				yearStr = fmt.Sprintf(" (%d)", year)
-			}
-		}
-
-		ext := ts.relation.ContainerExtension
+		ext := strings.TrimPrefix(strings.TrimSpace(ts.movie.ContainerExtension), ".")
 		if ext == "" {
 			ext = "mkv"
 		}
 
-		filename := fmt.Sprintf("%s%s%s.%s", safeBaseName, yearStr, suffix, "strm")
-
-		providerName := ""
-		if ts.relation.M3UAccount != nil {
-			providerName = ts.relation.M3UAccount.Name
-		}
-
-		movieUUID := ""
-		if ts.relation.Movie != nil {
-			movieUUID = ts.relation.Movie.UUID
-		}
-
+		filename := fmt.Sprintf("%s%s%s.strm", safeBaseName, yearStr, suffix)
 		results = append(results, models.StreamVersion{
-			RelationID: ts.relation.ID,
-			StreamID:   ts.relation.StreamID,
-			MovieUUID:  movieUUID,
+			StreamID:   ts.movie.StreamID,
 			Container:  ext,
 			Quality:    ts.quality,
 			VariantKey: varKey,
-			Provider:   providerName,
-			Bitrate:    ts.bitrate,
 			Filename:   filename,
 		})
 	}
@@ -135,25 +109,15 @@ func ClassifyMovieStreams(relations []models.ProviderRelation, cleanTitle string
 	return results
 }
 
-func classifySingleStream(catName, rawName string, bitrate int, rel models.ProviderRelation) models.QualityTier {
+func classifyQuality(catName, rawName string) models.QualityTier {
 	upperCat := strings.ToUpper(catName)
 	upperName := strings.ToUpper(rawName)
 
-	// Tier 1: Category Name Check
 	if strings.Contains(upperCat, "4K") || strings.Contains(upperCat, "2160") || strings.Contains(upperCat, "UHD") {
 		return models.Quality4K
 	}
-
-	// Tier 2: Stream Title Parsing
 	if strings.Contains(upperName, "4K") || strings.Contains(upperName, "2160") || strings.Contains(upperName, "UHD") {
 		return models.Quality4K
 	}
-
-	// Tier 3: Technical Bitrate Check
-	if bitrate >= 25000 {
-		return models.Quality4K
-	}
-
-	// Default fallback: Base 1080p
 	return models.QualityBase
 }

@@ -1,0 +1,79 @@
+{
+  "manifest_version": 2,
+  "name": "Fencerr",
+  "version": "1.0.0",
+  "description": "Improves Dispatcharr's Xtream Codes (XC) series update detection for Fencerr and any standalone XC client by exposing upstream last_modified timestamps on get_series/get_series_info and immediately refreshing episode lists when a series updates upstream.",
+  "author": "bruor",
+  "help_url": "https://github.com/bruor/Fencerr",
+  "capabilities": [
+    "proxy_internals"
+  ],
+  "fields": [
+    {
+      "id": "enabled",
+      "label": "Enable Fencerr XC Enhancer",
+      "type": "boolean",
+      "default": true,
+      "help_text": "Master switch to expose upstream last_modified timestamps on XC get_series and get_series_info responses.",
+      "description": "Master switch to expose upstream last_modified timestamps on XC get_series and get_series_info responses."
+    },
+    {
+      "id": "refresh_on_modified",
+      "label": "Refresh Episodes Immediately When Upstream Updates",
+      "type": "boolean",
+      "default": true,
+      "help_text": "When an XC client calls get_series_info for a series whose upstream last_modified is newer than Dispatcharr's last episode refresh, bypass the 24-hour cache window once so new episodes appear immediately.",
+      "description": "Bypass Dispatcharr's 24-hour episode cache window once whenever upstream last_modified advances past the last refresh watermark."
+    },
+    {
+      "id": "log_level",
+      "label": "Plugin Log Level",
+      "type": "select",
+      "default": "standard",
+      "help_text": "Controls Fencerr plugin logging verbosity inside Dispatcharr logs.",
+      "description": "Minimal: errors, startup/stop, and immediate refreshes. Standard: adds normal hook activity and actions. Verbose: logs detailed pass statistics at INFO level.",
+      "options": [
+        {
+          "label": "Minimal (Errors, Refreshes & Lifecycle)",
+          "value": "minimal"
+        },
+        {
+          "label": "Standard (Default)",
+          "value": "standard"
+        },
+        {
+          "label": "Verbose (Detailed XC Query Metrics)",
+          "value": "verbose"
+        }
+      ]
+    }
+  ],
+  "actions": [
+    {
+      "id": "status_check",
+      "label": "Check Hook Status",
+      "description": "Verify Fencerr XC enhancer hook status and active settings.",
+      "button_label": "Check Status",
+      "button_variant": "filled",
+      "button_color": "blue"
+    },
+    {
+      "id": "inspect_series",
+      "label": "Inspect Series Timestamp State",
+      "description": "Inspect upstream last_modified vs Dispatcharr refresh state for a given Series ID.",
+      "button_label": "Inspect Series",
+      "button_variant": "outline",
+      "button_color": "green",
+      "params": [
+        {
+          "id": "series_id",
+          "label": "Series ID",
+          "type": "string",
+          "default": "",
+          "placeholder": "e.g. 1234",
+          "description": "Internal Dispatcharr Series ID to inspect."
+        }
+      ]
+    }
+  ]
+}

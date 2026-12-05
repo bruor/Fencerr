@@ -1,0 +1,626 @@
+package syncer
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"dp2strm/pkg/db"
+	"dp2strm/pkg/models"
+	"dp2strm/pkg/sanitizer"
+	"dp2strm/pkg/source/xc"
+	"dp2strm/pkg/versioning"
+)
+
+// StageCatalog fetches categories, movies, and series from the XC source, filters adult content,
+// detects changes/multi-version movies/last_modified episode drops, and enqueues work cleanly.
+func (s *Syncer) StageCatalog(ctx context.Context) error {
+	if s.source == nil || !s.source.IsConfigured() {
+		return fmt.Errorf("XC source is not configured (set XC_URL, XC_USER, XC_PASSWORD)")
+	}
+	if s.database == nil {
+		return fmt.Errorf("database required for staging")
+	}
+
+	log.Println("[Stager] Starting XC catalog ingest & delta staging pass...")
+	start := time.Now()
+	s.resetCircuitBreaker()
+	s.resetCompletedTasks()
+
+	vodCats, seriesCats, excludedVodCats, excludedSrsCats := s.fetchCategoriesAndFilters(ctx)
+
+	movies, movieFetchComplete := s.fetchMovies(ctx, vodCats, excludedVodCats)
+	stagedMovies, seenMovieIDs := s.stageMovies(ctx, movies, excludedVodCats)
+
+	seriesList, seriesFetchComplete := s.fetchSeries(ctx, seriesCats, excludedSrsCats)
+	stagedSeries, seenSeriesIDs := s.stageSeries(ctx, seriesList, excludedSrsCats, start)
+
+	// Optional rolling fallback refresh for unmodified Dispatcharr servers
+	if s.cfg.SeriesFallbackRefreshInterval > 0 && !s.isCircuitTripped() {
+		fallbackBatch := s.cfg.SeriesFallbackRefreshBatch
+		if fallbackBatch <= 0 {
+			fallbackBatch = 25
+		}
+		if dueIDs, err := s.database.GetSeriesDueForFallbackRefresh(s.cfg.SeriesFallbackRefreshInterval, fallbackBatch); err == nil && len(dueIDs) > 0 {
+			for _, sid := range dueIDs {
+				_ = s.database.EnqueueTask("series", sid, "update_episodes", models.PriorityAiring)
+			}
+			log.Printf("[Stager] Queued %d activated series for rolling fallback refresh (interval: %v).", len(dueIDs), s.cfg.SeriesFallbackRefreshInterval)
+		}
+	}
+
+	// Disappeared content detection (strictly gated on complete fetch + no 429 trip)
+	if !s.isCircuitTripped() {
+		if movieFetchComplete {
+			s.detectDisappearedMovies(start, seenMovieIDs)
+		} else {
+			log.Println("[Stager] Movie fetch incomplete; skipped stale movie detection to prevent false deletions.")
+		}
+		if seriesFetchComplete {
+			s.detectDisappearedSeries(start, seenSeriesIDs)
+		} else {
+			log.Println("[Stager] Series fetch incomplete; skipped stale series detection to prevent false deletions.")
+		}
+	}
+
+	summary := s.GetQueueProgressSummary()
+	log.Printf("[Stager] Catalog pass staged in %v. Active catalog: %d movie group(s), %d series. Queue -> %s | %s | %s",
+		time.Since(start).Round(time.Millisecond), stagedMovies, stagedSeries,
+		summary.ProgressString(), summary.RemainingString(), summary.EstimateString())
+	return nil
+}
+
+// DryRunCatalog fetches the XC catalog and logs summary counts without writing to SQLite or disk.
+func (s *Syncer) DryRunCatalog(ctx context.Context) error {
+	if s.source == nil || !s.source.IsConfigured() {
+		return fmt.Errorf("XC source is not configured")
+	}
+	vodCats, seriesCats, excludedVodCats, excludedSrsCats := s.fetchCategoriesAndFilters(ctx)
+	movies, _ := s.fetchMovies(ctx, vodCats, excludedVodCats)
+	seriesList, _ := s.fetchSeries(ctx, seriesCats, excludedSrsCats)
+
+	keptMovies := 0
+	for _, m := range movies {
+		if !s.isAdultMovie(m, excludedVodCats) {
+			keptMovies++
+		}
+	}
+	keptSeries := 0
+	for _, srs := range seriesList {
+		if !s.isAdultSeries(srs, excludedSrsCats) {
+			keptSeries++
+		}
+	}
+	log.Printf("[DRY-RUN] XC catalog preview: %d movies (%d included), %d series (%d included).",
+		len(movies), keptMovies, len(seriesList), keptSeries)
+	return nil
+}
+
+func (s *Syncer) fetchCategoriesAndFilters(ctx context.Context) (vodCatNames, srsCatNames map[string]string, excludedVod, excludedSrs map[string]bool) {
+	vodCatNames = make(map[string]string)
+	srsCatNames = make(map[string]string)
+	excludedVod = make(map[string]bool)
+	excludedSrs = make(map[string]bool)
+
+	if cats, err := s.source.GetVodCategories(ctx); err == nil {
+		for _, c := range cats {
+			vodCatNames[c.ID] = c.Name
+			if s.cfg.IsAdultContentDisabled() && s.isExcludedCategoryName(c.Name) {
+				excludedVod[c.ID] = true
+			}
+		}
+	} else {
+		if errors.Is(err, xc.ErrRateLimited) && s.cfg.CircuitBreakerEnabled {
+			s.tripCircuitBreaker()
+		}
+		log.Printf("[Stager] Warning: Could not fetch VOD categories: %v", err)
+	}
+
+	if cats, err := s.source.GetSeriesCategories(ctx); err == nil {
+		for _, c := range cats {
+			srsCatNames[c.ID] = c.Name
+			if s.cfg.IsAdultContentDisabled() && s.isExcludedCategoryName(c.Name) {
+				excludedSrs[c.ID] = true
+			}
+		}
+	} else {
+		if errors.Is(err, xc.ErrRateLimited) && s.cfg.CircuitBreakerEnabled {
+			s.tripCircuitBreaker()
+		}
+		log.Printf("[Stager] Warning: Could not fetch series categories: %v", err)
+	}
+
+	return vodCatNames, srsCatNames, excludedVod, excludedSrs
+}
+
+func (s *Syncer) fetchMovies(ctx context.Context, vodCatNames map[string]string, excludedVod map[string]bool) ([]models.Movie, bool) {
+	if s.isCircuitTripped() {
+		return nil, false
+	}
+
+	if !s.cfg.XCFetchByCategory || len(vodCatNames) == 0 {
+		list, err := s.source.GetVodStreams(ctx, "")
+		if err != nil {
+			if errors.Is(err, xc.ErrRateLimited) && s.cfg.CircuitBreakerEnabled {
+				s.tripCircuitBreaker()
+			}
+			log.Printf("[Stager] Error fetching XC movies: %v", err)
+			return nil, false
+		}
+		for i := range list {
+			if list[i].CategoryName == "" {
+				list[i].CategoryName = vodCatNames[list[i].CategoryID]
+			}
+		}
+		return list, true
+	}
+
+	var all []models.Movie
+	complete := true
+	seen := make(map[int]bool)
+	for catID, catName := range vodCatNames {
+		if excludedVod[catID] {
+			continue
+		}
+		if s.isCircuitTripped() || ctx.Err() != nil {
+			complete = false
+			break
+		}
+		items, err := s.source.GetVodStreams(ctx, catID)
+		if err != nil {
+			if errors.Is(err, xc.ErrRateLimited) && s.cfg.CircuitBreakerEnabled {
+				s.tripCircuitBreaker()
+			}
+			log.Printf("[Stager] Error fetching movies for category %q (%s): %v", catName, catID, err)
+			complete = false
+			continue
+		}
+		for i := range items {
+			if items[i].CategoryName == "" {
+				items[i].CategoryName = catName
+			}
+			if !seen[items[i].StreamID] {
+				seen[items[i].StreamID] = true
+				all = append(all, items[i])
+			}
+		}
+	}
+	return all, complete
+}
+
+func (s *Syncer) fetchSeries(ctx context.Context, srsCatNames map[string]string, excludedSrs map[string]bool) ([]models.Series, bool) {
+	if s.isCircuitTripped() {
+		return nil, false
+	}
+
+	if !s.cfg.XCFetchByCategory || len(srsCatNames) == 0 {
+		list, err := s.source.GetSeries(ctx, "")
+		if err != nil {
+			if errors.Is(err, xc.ErrRateLimited) && s.cfg.CircuitBreakerEnabled {
+				s.tripCircuitBreaker()
+			}
+			log.Printf("[Stager] Error fetching XC series: %v", err)
+			return nil, false
+		}
+		for i := range list {
+			if list[i].CategoryName == "" {
+				list[i].CategoryName = srsCatNames[list[i].CategoryID]
+			}
+		}
+		return list, true
+	}
+
+	var all []models.Series
+	complete := true
+	seen := make(map[int]bool)
+	for catID, catName := range srsCatNames {
+		if excludedSrs[catID] {
+			continue
+		}
+		if s.isCircuitTripped() || ctx.Err() != nil {
+			complete = false
+			break
+		}
+		items, err := s.source.GetSeries(ctx, catID)
+		if err != nil {
+			if errors.Is(err, xc.ErrRateLimited) && s.cfg.CircuitBreakerEnabled {
+				s.tripCircuitBreaker()
+			}
+			log.Printf("[Stager] Error fetching series for category %q (%s): %v", catName, catID, err)
+			complete = false
+			continue
+		}
+		for i := range items {
+			if items[i].CategoryName == "" {
+				items[i].CategoryName = catName
+			}
+			if !seen[items[i].SeriesID] {
+				seen[items[i].SeriesID] = true
+				all = append(all, items[i])
+			}
+		}
+	}
+	return all, complete
+}
+
+func (s *Syncer) stageMovies(ctx context.Context, movies []models.Movie, excludedVod map[string]bool) (int, map[int]bool) {
+	now := time.Now()
+	seenIDs := make(map[int]bool)
+
+	type movieGroup struct {
+		key        string
+		cleanTitle string
+		year       int
+		tmdbID     string
+		imdbID     string
+		catName    string
+		rating     string
+		added      int64
+		items      []models.Movie
+	}
+
+	groupsMap := make(map[string]*movieGroup)
+	var groupOrder []string
+
+	for _, mv := range movies {
+		if s.isAdultMovie(mv, excludedVod) {
+			s.purgeAdultMovie(mv.StreamID)
+			continue
+		}
+		cleanTitle := sanitizer.CleanTitle(mv.Name)
+		key := canonicalMovieGroupKey(mv, cleanTitle)
+
+		grp, exists := groupsMap[key]
+		if !exists {
+			grp = &movieGroup{
+				key:        key,
+				cleanTitle: cleanTitle,
+				year:       mv.Year,
+				tmdbID:     mv.TMDBID,
+				imdbID:     mv.IMDBID,
+				catName:    mv.CategoryName,
+				rating:     mv.Rating,
+				added:      mv.Added,
+			}
+			groupsMap[key] = grp
+			groupOrder = append(groupOrder, key)
+		} else {
+			if grp.tmdbID == "" && mv.TMDBID != "" {
+				grp.tmdbID = mv.TMDBID
+			}
+			if grp.imdbID == "" && mv.IMDBID != "" {
+				grp.imdbID = mv.IMDBID
+			}
+			if grp.year == 0 && mv.Year > 0 {
+				grp.year = mv.Year
+			}
+			if mv.Added > grp.added {
+				grp.added = mv.Added
+			}
+		}
+		grp.items = append(grp.items, mv)
+	}
+
+	playbackBase := s.cfg.GetPlaybackBaseURL()
+
+	for _, gk := range groupOrder {
+		grp := groupsMap[gk]
+		versions := versioning.ClassifyMovieVersions(grp.items, grp.cleanTitle, grp.year)
+		if len(versions) == 0 {
+			continue
+		}
+		canonicalID := versions[0].StreamID
+		seenIDs[canonicalID] = true
+
+		folderName := sanitizer.BuildFolderName(grp.cleanTitle, grp.year, grp.tmdbID, grp.imdbID)
+
+		existingBefore, _ := s.database.GetMovieState(canonicalID)
+		existingVariantsBefore, _ := s.database.GetMovieStreamVariants(canonicalID)
+		isNew := existingBefore == nil
+
+		oldFolder, supersededID, folderChanged, err := s.database.UpsertMovieFromSync(db.MovieState{
+			MovieID:      canonicalID,
+			TMDBID:       grp.tmdbID,
+			IMDBID:       grp.imdbID,
+			Title:        grp.cleanTitle,
+			Year:         grp.year,
+			FolderName:   folderName,
+			CategoryName: grp.catName,
+			Rating:       grp.rating,
+			AddedAt:      grp.added,
+			IsActivated:  true,
+		}, now)
+		if err != nil {
+			log.Printf("[Stager] Error staging movie %q (ID %d): %v", grp.cleanTitle, canonicalID, err)
+			continue
+		}
+
+		if supersededID > 0 && oldFolder != "" && oldFolder != folderName {
+			oldDir := filepath.Join(s.cfg.OutputDir, "Movies", oldFolder)
+			if _, statErr := os.Stat(oldDir); statErr == nil {
+				_ = os.RemoveAll(oldDir)
+				log.Printf("[Stager] Fingerprint Healing: Purged superseded Movie directory %q -> %q (ID %d -> %d)", oldFolder, folderName, supersededID, canonicalID)
+			}
+		}
+
+		keepKeys := make(map[string]bool, len(versions))
+		anyStreamChanged := false
+		for _, v := range versions {
+			keepKeys[v.VariantKey] = true
+			targetURL := xc.BuildMovieURL(playbackBase, s.cfg.XCUser, s.cfg.XCPassword, v.StreamID, v.Container)
+			changed, vErr := s.database.SaveStreamVariant(&db.StreamVariant{
+				ItemID:             canonicalID,
+				ItemType:           "movie",
+				VariantKey:         v.VariantKey,
+				TargetURL:          targetURL,
+				Quality:            string(v.Quality),
+				StreamID:           strconv.Itoa(v.StreamID),
+				ContainerExtension: v.Container,
+			})
+			if vErr == nil && changed {
+				anyStreamChanged = true
+			}
+		}
+		_ = s.database.DeleteMovieVariantsNotIn(canonicalID, keepKeys)
+
+		variantCountChanged := len(existingVariantsBefore) != len(versions)
+
+		if anyStreamChanged && !isNew {
+			movieDir := filepath.Join(s.cfg.OutputDir, "Movies", folderName)
+			strmPath := filepath.Join(movieDir, sanitizer.BuildMovieFilename(grp.cleanTitle, grp.year))
+			if s.healer != nil {
+				_ = s.healer.InvalidateItem(ctx, "movie", grp.tmdbID, grp.imdbID, grp.cleanTitle, folderName, 0, 0, strmPath)
+			}
+		}
+
+		if isNew || folderChanged || variantCountChanged || anyStreamChanged {
+			prio := models.PriorityBatch
+			if folderChanged {
+				prio = models.PriorityReconcile
+			}
+			_ = s.database.EnqueueTask("movie", canonicalID, "write_movie", prio)
+		}
+	}
+
+	return len(groupOrder), seenIDs
+}
+
+func (s *Syncer) stageSeries(ctx context.Context, seriesList []models.Series, excludedSrs map[string]bool, passStart time.Time) (int, map[int]bool) {
+	now := time.Now()
+	seenIDs := make(map[int]bool)
+	stagedCount := 0
+
+	for _, srs := range seriesList {
+		if s.isAdultSeries(srs, excludedSrs) {
+			s.purgeAdultSeries(srs.SeriesID)
+			continue
+		}
+		stagedCount++
+		seenIDs[srs.SeriesID] = true
+
+		cleanTitle := sanitizer.CleanTitle(srs.Name)
+		folderName := sanitizer.BuildFolderName(cleanTitle, srs.Year, srs.TMDBID, srs.IMDBID)
+
+		existing, oldFolder, supersededID, isNew, err := s.database.UpsertSeriesFromSync(db.SeriesState{
+			SeriesID:     srs.SeriesID,
+			TMDBID:       srs.TMDBID,
+			IMDBID:       srs.IMDBID,
+			Title:        cleanTitle,
+			Year:         srs.Year,
+			FolderName:   folderName,
+			CategoryName: srs.CategoryName,
+			Rating:       srs.Rating,
+			LastModified: srs.LastModified,
+		}, now)
+		if err != nil {
+			log.Printf("[Stager] Error staging series %q (ID %d): %v", cleanTitle, srs.SeriesID, err)
+			continue
+		}
+
+		if supersededID > 0 && oldFolder != "" && oldFolder != folderName {
+			oldDir := filepath.Join(s.cfg.OutputDir, "TV Shows", oldFolder)
+			if _, statErr := os.Stat(oldDir); statErr == nil {
+				_ = os.RemoveAll(oldDir)
+				log.Printf("[Stager] Fingerprint Healing: Purged superseded Series directory %q -> %q (ID %d -> %d)", oldFolder, folderName, supersededID, srs.SeriesID)
+			}
+		}
+
+		folderChanged := oldFolder != "" && oldFolder != folderName
+
+		if isNew {
+			_ = s.database.EnqueueTask("series", srs.SeriesID, "write_series_shell", models.PriorityBatch)
+			continue
+		}
+
+		if existing != nil && existing.IsActivated {
+			hasNewerMod := srs.LastModified > existing.LastModified
+			inRecheckCooldown := existing.PendingRecheckAfter != nil && passStart.Before(*existing.PendingRecheckAfter)
+			recheckDue := existing.PendingRecheckAfter != nil && !passStart.Before(*existing.PendingRecheckAfter)
+			if (hasNewerMod && !inRecheckCooldown) || recheckDue {
+				if hasNewerMod {
+					s.setPendingSeriesLastMod(srs.SeriesID, srs.LastModified)
+					log.Printf("[Stager] Active Series %q (ID %d) last_modified bumped (%d -> %d); queueing episode sync.",
+						cleanTitle, srs.SeriesID, existing.LastModified, srs.LastModified)
+				} else {
+					log.Printf("[Stager] Active Series %q (ID %d) 24h TTL recheck due; queueing episode sync.", cleanTitle, srs.SeriesID)
+				}
+				_ = s.database.EnqueueTask("series", srs.SeriesID, "update_episodes", models.PriorityAiring)
+			}
+			if folderChanged {
+				_ = s.database.EnqueueTask("series", srs.SeriesID, "reconcile_series", models.PriorityReconcile)
+			}
+		} else if folderChanged {
+			_ = s.database.EnqueueTask("series", srs.SeriesID, "reconcile_series", models.PriorityReconcile)
+		}
+	}
+
+	return stagedCount, seenIDs
+}
+
+func (s *Syncer) detectDisappearedMovies(passStart time.Time, seenIDs map[int]bool) {
+	stale, err := s.database.GetStaleMovies(passStart)
+	if err != nil || len(stale) == 0 {
+		return
+	}
+	var missing []*db.MovieState
+	for _, m := range stale {
+		if !seenIDs[m.MovieID] {
+			missing = append(missing, m)
+		}
+	}
+	if len(missing) == 0 {
+		return
+	}
+
+	all, _ := s.database.GetAllMovieStates()
+	pendingDel, _ := s.database.GetPendingDeletedCount()
+	if s.massDeleteGuardrailTripped("movies", len(missing), pendingDel, len(all)) {
+		return
+	}
+
+	moviesRoot := filepath.Join(s.cfg.OutputDir, "Movies")
+	now := time.Now()
+	for _, m := range missing {
+		if s.cfg.RetentionGraceDays <= 0 {
+			if m.FolderName != "" {
+				_ = os.RemoveAll(filepath.Join(moviesRoot, m.FolderName))
+			}
+			_ = s.database.DeleteMovieWithCleanup(m.MovieID)
+			log.Printf("[Stager] Pruned disappeared movie %q (ID %d) immediately (grace=0).", m.Title, m.MovieID)
+		} else {
+			_ = s.database.MarkMovieDeleted(m.MovieID, now)
+			log.Printf("[Stager] Disappeared movie %q (ID %d) marked soft-deleted (%d-day grace).", m.Title, m.MovieID, s.cfg.RetentionGraceDays)
+		}
+	}
+}
+
+func (s *Syncer) detectDisappearedSeries(passStart time.Time, seenIDs map[int]bool) {
+	stale, err := s.database.GetStaleSeries(passStart)
+	if err != nil || len(stale) == 0 {
+		return
+	}
+	var missing []*db.SeriesState
+	for _, srs := range stale {
+		if !seenIDs[srs.SeriesID] {
+			missing = append(missing, srs)
+		}
+	}
+	if len(missing) == 0 {
+		return
+	}
+
+	all, _ := s.database.GetAllSeriesStates()
+	pendingDel, _ := s.database.GetPendingDeletedCount()
+	if s.massDeleteGuardrailTripped("series", len(missing), pendingDel, len(all)) {
+		return
+	}
+
+	tvRoot := filepath.Join(s.cfg.OutputDir, "TV Shows")
+	now := time.Now()
+	for _, srs := range missing {
+		if s.cfg.RetentionGraceDays <= 0 {
+			if srs.FolderName != "" {
+				_ = os.RemoveAll(filepath.Join(tvRoot, srs.FolderName))
+			}
+			_ = s.database.DeleteSeriesWithCleanup(srs.SeriesID)
+			log.Printf("[Stager] Pruned disappeared series %q (ID %d) immediately (grace=0).", srs.Title, srs.SeriesID)
+		} else {
+			_ = s.database.MarkSeriesDeleted(srs.SeriesID, now)
+			log.Printf("[Stager] Disappeared series %q (ID %d) marked soft-deleted (%d-day grace).", srs.Title, srs.SeriesID, s.cfg.RetentionGraceDays)
+		}
+	}
+}
+
+func (s *Syncer) massDeleteGuardrailTripped(label string, newlyMissing, alreadyPending, totalTracked int) bool {
+	if totalTracked <= 100 {
+		return false
+	}
+	pct := s.cfg.MassDeleteGuardrailPct
+	if pct <= 0 {
+		pct = 25.0
+	}
+	totalMissing := newlyMissing + alreadyPending
+	if float64(totalMissing) > float64(totalTracked)*(pct/100.0) {
+		log.Printf("[Stager] Safety guardrail tripped: %d of %d %s (%.1f%% > %.1f%%) missing! Aborting soft-deletions.",
+			totalMissing, totalTracked, label, float64(totalMissing)/float64(totalTracked)*100.0, pct)
+		return true
+	}
+	return false
+}
+
+func canonicalMovieGroupKey(mv models.Movie, cleanTitle string) string {
+	if mv.TMDBID != "" && mv.TMDBID != "0" {
+		return "tmdb:" + mv.TMDBID
+	}
+	if mv.IMDBID != "" {
+		return "imdb:" + strings.ToLower(mv.IMDBID)
+	}
+	bare := strings.ToLower(sanitizer.StripYearFromTitle(cleanTitle, mv.Year))
+	if bare != "" && mv.Year > 0 {
+		return fmt.Sprintf("title:%s:%d", bare, mv.Year)
+	}
+	return fmt.Sprintf("stream:%d", mv.StreamID)
+}
+
+func (s *Syncer) isExcludedCategoryName(catName string) bool {
+	if catName == "" || !s.cfg.IsAdultContentDisabled() {
+		return false
+	}
+	lower := strings.ToLower(catName)
+	for _, f := range s.cfg.AdultGroupFilter {
+		if f != "" && strings.Contains(lower, f) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Syncer) isAdultMovie(mv models.Movie, excludedVod map[string]bool) bool {
+	if !s.cfg.IsAdultContentDisabled() {
+		return false
+	}
+	return mv.IsAdult || excludedVod[mv.CategoryID] || s.isExcludedCategoryName(mv.CategoryName)
+}
+
+func (s *Syncer) isAdultSeries(srs models.Series, excludedSrs map[string]bool) bool {
+	if !s.cfg.IsAdultContentDisabled() {
+		return false
+	}
+	return excludedSrs[srs.CategoryID] || s.isExcludedCategoryName(srs.CategoryName)
+}
+
+func (s *Syncer) purgeAdultMovie(movieID int) {
+	if s.database == nil {
+		return
+	}
+	st, _ := s.database.GetMovieState(movieID)
+	if st == nil {
+		return
+	}
+	if st.FolderName != "" {
+		_ = os.RemoveAll(filepath.Join(s.cfg.OutputDir, "Movies", st.FolderName))
+	}
+	_ = s.database.DeleteMovieWithCleanup(movieID)
+	log.Printf("[Stager] Purged adult movie %q (ID %d).", st.Title, movieID)
+}
+
+func (s *Syncer) purgeAdultSeries(seriesID int) {
+	if s.database == nil {
+		return
+	}
+	st, _ := s.database.GetSeriesState(seriesID)
+	if st == nil {
+		return
+	}
+	if st.FolderName != "" {
+		_ = os.RemoveAll(filepath.Join(s.cfg.OutputDir, "TV Shows", st.FolderName))
+	}
+	_ = s.database.DeleteSeriesWithCleanup(seriesID)
+	log.Printf("[Stager] Purged adult series %q (ID %d).", st.Title, seriesID)
+}

@@ -8,138 +8,47 @@ import (
 	"strings"
 
 	"dp2strm/pkg/models"
-	"dp2strm/pkg/sanitizer"
 )
 
-type MovieNFO struct {
-	XMLName   xml.Name   `xml:"movie"`
-	Title     string     `xml:"title"`
-	Year      int        `xml:"year,omitempty"`
-	Plot      string     `xml:"plot,omitempty"`
-	Genre     string     `xml:"genre,omitempty"`
-	Rating    string     `xml:"rating,omitempty"`
-	Watched   bool       `xml:"watched"`
-	PlayCount int        `xml:"playcount"`
-	Runtime   int        `xml:"runtime,omitempty"`
-	UniqueID  []UniqueID `xml:"uniqueid"`
-}
+// ActivationPlaceholderTitle is the user-friendly S01E01 title displayed in Emby
+// before all seasons and episodes for a series have been loaded.
+const ActivationPlaceholderTitle = "▶ Play Episode 1 to Load Full Series"
 
-type TVShowNFO struct {
-	XMLName       xml.Name   `xml:"tvshow"`
-	Title         string     `xml:"title"`
-	OriginalTitle string     `xml:"originaltitle,omitempty"`
-	Year          int        `xml:"year,omitempty"`
-	Plot          string     `xml:"plot,omitempty"`
-	Genre         string     `xml:"genre,omitempty"`
-	Rating        string     `xml:"rating,omitempty"`
-	UniqueID      []UniqueID `xml:"uniqueid"`
-}
-
+// EpisodeNFO represents the minimal Kodi/Emby episode NFO used solely for the
+// temporary unactivated Season 01 Episode 01 placeholder.
 type EpisodeNFO struct {
-	XMLName   xml.Name   `xml:"episodedetails"`
-	Title     string     `xml:"title"`
-	Season    int        `xml:"season"`
-	Episode   int        `xml:"episode"`
-	Plot      string     `xml:"plot,omitempty"`
-	Watched   bool       `xml:"watched"`
-	PlayCount int        `xml:"playcount"`
-	Runtime   int        `xml:"runtime,omitempty"`
-	UniqueID  []UniqueID `xml:"uniqueid"`
+	XMLName   xml.Name `xml:"episodedetails"`
+	Title     string   `xml:"title"`
+	Season    int      `xml:"season"`
+	Episode   int      `xml:"episode"`
+	Plot      string   `xml:"plot,omitempty"`
+	Watched   bool     `xml:"watched"`
+	PlayCount int      `xml:"playcount"`
+	Runtime   int      `xml:"runtime,omitempty"`
 }
 
-type UniqueID struct {
-	Type    string `xml:"type,attr"`
-	Default string `xml:"default,attr,omitempty"`
-	Value   string `xml:",chardata"`
+// IsActivationPlaceholderTitle reports whether an Emby episode title is a Fencerr
+// placeholder title (covering both v2 user-friendly copy and legacy v1 wording).
+func IsActivationPlaceholderTitle(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" {
+		return false
+	}
+	return strings.Contains(lower, "load full series") ||
+		strings.Contains(lower, "load all seasons") ||
+		strings.Contains(lower, "play episode 1 to load") ||
+		strings.Contains(lower, "activate")
 }
 
-// WriteMovieNFO generates a Kodi/Emby compatible .nfo file for a movie.
-func WriteMovieNFO(filePath string, movie models.Movie) (bool, error) {
-	uniqueIDs := []UniqueID{}
-	if movie.TMDBID != "" {
-		uniqueIDs = append(uniqueIDs, UniqueID{Type: "tmdb", Default: "true", Value: movie.TMDBID})
-	}
-	if movie.IMDBID != "" {
-		uniqueIDs = append(uniqueIDs, UniqueID{Type: "imdb", Value: movie.IMDBID})
-	}
-
-	runtimeMins := 1
-	if movie.DurationSecs > 0 {
-		runtimeMins = (movie.DurationSecs + 59) / 60
-	}
-
-	nfoData := MovieNFO{
-		Title:     sanitizer.StripYearFromTitle(movie.Name, movie.Year),
-		Year:      movie.Year,
-		Plot:      movie.Description,
-		Genre:     movie.Genre,
-		Rating:    movie.Rating,
-		Watched:   false,
-		PlayCount: 0,
-		Runtime:   runtimeMins,
-		UniqueID:  uniqueIDs,
-	}
-
-	return writeNFOData(filePath, nfoData)
-}
-
-// WriteTVShowNFO generates a Kodi/Emby compatible tvshow.nfo file for a TV series.
-func WriteTVShowNFO(filePath string, series models.Series) (bool, error) {
-	uniqueIDs := []UniqueID{}
-	if series.TMDBID != "" {
-		uniqueIDs = append(uniqueIDs, UniqueID{Type: "tmdb", Default: "true", Value: series.TMDBID})
-	}
-	if series.IMDBID != "" {
-		uniqueIDs = append(uniqueIDs, UniqueID{Type: "imdb", Value: series.IMDBID})
-	}
-
-	cleanTitle := sanitizer.StripYearFromTitle(series.Name, series.Year)
-	nfoData := TVShowNFO{
-		Title:         cleanTitle,
-		OriginalTitle: cleanTitle,
-		Year:          series.Year,
-		Plot:          series.Description,
-		Genre:         series.Genre,
-		Rating:        series.Rating,
-		UniqueID:      uniqueIDs,
-	}
-
-	return writeNFOData(filePath, nfoData)
-}
-
-// WriteEpisodeNFO generates a Kodi/Emby compatible episode .nfo file.
-func WriteEpisodeNFO(filePath string, title string, season, ep int, plot string, tmdbID string, durationSecs int) (bool, error) {
-	uniqueIDs := []UniqueID{}
-	if tmdbID != "" {
-		uniqueIDs = append(uniqueIDs, UniqueID{Type: "tmdb", Default: "true", Value: tmdbID})
-	}
-
-	runtimeMins := 1
-	if durationSecs > 0 {
-		runtimeMins = (durationSecs + 59) / 60
-	}
-
-	nfoData := EpisodeNFO{
-		Title:     title,
-		Season:    season,
-		Episode:   ep,
-		Plot:      plot,
-		Watched:   false,
-		PlayCount: 0,
-		Runtime:   runtimeMins,
-		UniqueID:  uniqueIDs,
-	}
-
-	return writeNFOData(filePath, nfoData)
-}
-
-// WriteActivationEpisodeNFO generates an explicit activation episode NFO (Season 01 Episode 01).
+// WriteActivationEpisodeNFO generates the temporary Season 01 Episode 01 instruction NFO
+// explaining to users that playing Episode 1 starts playback immediately and unlocks
+// the remaining seasons and episodes in their library.
 func WriteActivationEpisodeNFO(filePath, cleanTitle string) (bool, error) {
 	nfoData := EpisodeNFO{
-		Title:     "⚡ Play to Activate Series",
+		Title:     ActivationPlaceholderTitle,
 		Season:    models.ActivationSeasonNumber,
 		Episode:   models.ActivationEpisodeNumber,
-		Plot:      fmt.Sprintf("Play this activation item to populate all available seasons and episodes for '%s' into your library.", cleanTitle),
+		Plot:      fmt.Sprintf("Press Play to start watching '%s'. Episode 1 will begin right away, and all remaining seasons and episodes will automatically appear in your library within moments.", cleanTitle),
 		Watched:   false,
 		PlayCount: 0,
 		Runtime:   1,
@@ -147,7 +56,7 @@ func WriteActivationEpisodeNFO(filePath, cleanTitle string) (bool, error) {
 	return writeNFOData(filePath, nfoData)
 }
 
-func writeNFOData(filePath string, nfoStruct interface{}) (bool, error) {
+func writeNFOData(filePath string, nfoStruct any) (bool, error) {
 	output, err := xml.MarshalIndent(nfoStruct, "", "  ")
 	if err != nil {
 		return false, fmt.Errorf("failed to marshal NFO XML: %w", err)
@@ -160,13 +69,13 @@ func writeNFOData(filePath string, nfoStruct interface{}) (bool, error) {
 		return false, fmt.Errorf("failed to create NFO directory %s: %w", dir, err)
 	}
 
-	// Check existing file for mtime preservation
+	// Preserve existing mtime if content is identical
 	if existingInfo, err := os.Stat(filePath); err == nil {
 		if existingBytes, readErr := os.ReadFile(filePath); readErr == nil {
 			if strings.TrimSpace(string(existingBytes)) == strings.TrimSpace(string(xmlHeader)) {
 				mtime := existingInfo.ModTime()
 				_ = os.Chtimes(filePath, mtime, mtime)
-				return false, nil // Preserved
+				return false, nil
 			}
 		}
 	}

@@ -1,62 +1,51 @@
 services:
-  dp2strm:
-    build:
-      context: https://github.com/bruor/dp2strm.git#main
-      # Or build locally if repository is cloned:
-      # context: .
-    container_name: dp2strm
+  fencerr:
+    build: .
+    container_name: fencerr
     restart: unless-stopped
-    # ports:
-    #   - "8080:8080"
+    ports:
+      - "8080:8080"
     volumes:
-      # Generated .strm media tree mount
-      - ./strm:/data/strm
-      # Dedicated SQLite database mount
-      - ./data:/data/db
+      - ./data/strm:/data/strm
+      - ./data/db:/data/db
     environment:
-      # --- Required Connection Parameters ---
-      - DISPATCHARR_URL=https://your-dispatcharr-server.com
-      - DISPATCHARR_API_KEY=YOUR_DISPATCHARR_API_KEY
-      # - DISPATCHARR_XC_USER= # Optional: only needed if using legacy XC fallback
-      # - DISPATCHARR_XC_PASSWORD= # Optional: only needed if using legacy XC fallback
+      # XC Source (Dispatcharr or direct Xtream Codes provider)
+      - XC_URL=http://dispatcharr:9191
+      - XC_USER=your_xc_username
+      - XC_PASSWORD=your_xc_password
+      - XC_FETCH_BY_CATEGORY=false
+      - XC_STRIP_LANGUAGE_TAGS=true
 
-      # --- Path & Network Handler Options ---
-      - OUTPUT_DIR=/data/strm
+      # Optional: Direct XC -> Standalone Skimmarr mode (leave empty when using Dispatcharr + Skimmarr plugin)
+      # - SKIMMARR_URL=http://skimmarr:8080
+      # - PREHYDRATE_COUNT=1
+
+      # Server & Security
       - PORT=8080
-      - URL=http://dp2strm:8080
+      - URL=http://fencerr:8080
+      - OUTPUT_DIR=/data/strm
+      # - ADMIN_TOKEN=change-me-for-protected-admin-routes
 
-      # --- Content Filtering Options ---
-      - ADULT_CONTENT=disabled # Control adult content inclusion: disabled (default) or enabled
-      - ADULT_GROUP_FILTER=18+,adult,porn,xxx,nutflix # Comma-separated list of content group (category) keywords to exclude
-
-      # --- Scheduling & Worker Pipeline Options ---
+      # Scheduling & Retention
       - TZ=America/Toronto
-      - SYNC_INTERVAL=4h # Dispatcharr catalog delta ingest interval (Default: 4h)
-      - SYNC_CRON= # Optional: e.g. "0 */4 * * *" for cron schedule
-      - RECONCILE_INTERVAL=24h # Daily deep disk reconciler interval (Default: 24h)
-      - RECONCILE_CRON= # Optional: e.g. "0 3 * * *" for 3:00 AM daily reconciliation
-      - ACTIVE_SERIES_REFRESH_INTERVAL=4h # Probe interval for activated series upstream episode refresh (Default: 4h)
-      - SKIP_STARTUP_SYNC=false # Set to true to skip initial staging pass on boot
-      - BATCH_SIZE=0 # 0 = Unlimited full library sync, >0 = shared budget with dynamic rollover
-      - DISPATCHARR_ORDERING=-created_at # Server-side sorting prioritizing recent updates & additions
-      - PAGE_SIZE=100 # Number of items fetched per API page request (Default: 100)
-      - DISPATCHARR_WORKERS=1 # Number of concurrent workers staging from Dispatcharr (Default: 1)
-      - EMBY_WORKERS=1 # Number of concurrent workers processing queue & Emby updates (Default: 1)
-      - EMBY_PACE_DELAY=100ms # Delay between items processed by Emby worker (Default: 100ms)
-      - MAX_PROBE_CONCURRENCY=5 # Number of parallel worker goroutines for direct movie sync (Default: 5)
-      - ENABLE_NFO=false # Disabled by default. Unactivated S01E01 NFO is still created, then purged on activation
-      - ACTIVATION_REFRESH_DELAY=10s # Max wait for Emby playback session before metadata refresh (Default: 10s)
-
-      # --- Streamcache Integration Options (Optional) ---
-      - STREAMCACHE_URL= # e.g. http://streamcache:8080
-      - STREAMCACHE_DISPATCHARR_URL= # Optional override: Dispatcharr URL streamcache should use (e.g. https://dp.example.com)
-      - FETCH_AHEAD_COUNT=0 # Default: 0 (disabled). Set to 1 or 2 when STREAMCACHE_URL is set
-      - PREFETCH_DELAY=5m # Sequential delay before & between next-episode taps (Default: 5m)
+      - SYNC_INTERVAL=4h
+      - RECONCILE_INTERVAL=24h
+      - ADULT_CONTENT=disabled
       - RETENTION_GRACE_DAYS=7
+      - MASS_DELETE_GUARDRAIL_PCT=25
 
-      # --- Emby Rescan Hooks (Zero-Config Auto-Discovered) ---
-      - EMBY_URL= # e.g. http://emby:8096
-      - EMBY_API_KEY= # Emby API Token
-      - EMBY_MEDIA_PATH= # Optional override: only needed if auto-discovery fails (e.g. /media/strm)
-      - EMBY_TV_LIBRARY= # Optional override: library name if multiple TV libraries exist (e.g. "TV shows")
-      - EMBY_MOVIES_LIBRARY= # Optional override: library name if multiple Movie libraries exist (e.g. "Movies")
+      # Emby Integration & Gradual Drip Series Activation
+      - EMBY_URL=http://emby:8096
+      - EMBY_API_KEY=your_emby_api_key
+      - EMBY_BATCH_SIZE=25
+      - EMBY_EPISODE_BATCH_SIZE=150
+      - AUTO_ACTIVATE_DAILY_LIMIT=0
+      - AUTO_ACTIVATE_BATCH_SIZE=5
+      - AUTO_ACTIVATE_INTERVAL=1h
+      - AUTO_ACTIVATE_ORDER=recent
+      - AUTO_ACTIVATE_PAUSE_ON_PLAYBACK=true
+
+      # Emby Stale-Metadata & Playback Self-Healing
+      - EMBY_PLAYBACK_HEAL=true
+      - EMBY_HEAL_COOLDOWN=10m
+      - EMBY_HARD_PURGE_ON_REPEAT_FAIL=false

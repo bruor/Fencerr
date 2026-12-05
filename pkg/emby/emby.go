@@ -5,24 +5,26 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"dp2strm/pkg/models"
+	"dp2strm/pkg/nfo"
 )
 
-// Client handles zero-config discovery and targeted rescanning with an Emby server.
+// Client handles Emby library discovery, session inspection, targeted refreshes, and log checks.
 type Client struct {
 	cfg        *models.Config
 	httpClient *http.Client
 	mu         sync.RWMutex
 
-	// Discovered library attributes
 	tvLibraryID           string
 	tvLibraryPath         string
 	tvRealtimeMonitor     bool
@@ -44,10 +46,20 @@ func NewClient(cfg *models.Config) *Client {
 
 // IsConfigured returns true if EmbyURL and EmbyAPIKey are set.
 func (c *Client) IsConfigured() bool {
-	return c.cfg.EmbyURL != "" && c.cfg.EmbyAPIKey != ""
+	return c != nil && c.cfg != nil && c.cfg.EmbyURL != "" && c.cfg.EmbyAPIKey != ""
 }
 
-// DiscoverLibraries queries Emby's VirtualFolders API to automatically discover TV and Movies libraries, IDs, mount paths, and RealtimeMonitor status.
+func (c *Client) newRequest(ctx context.Context, method, fullURL string, body io.Reader) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, method, fullURL, body)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("X-Emby-Token", c.cfg.EmbyAPIKey)
+	req.Header.Set("X-MediaBrowser-Token", c.cfg.EmbyAPIKey)
+	return req, nil
+}
+
+// DiscoverLibraries queries Emby's VirtualFolders API to detect TV and Movie libraries.
 func (c *Client) DiscoverLibraries(ctx context.Context) error {
 	if !c.IsConfigured() {
 		return nil
@@ -57,12 +69,10 @@ func (c *Client) DiscoverLibraries(ctx context.Context) error {
 	defer c.mu.Unlock()
 
 	reqURL := fmt.Sprintf("%s/Library/VirtualFolders", strings.TrimRight(c.cfg.EmbyURL, "/"))
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+	req, err := c.newRequest(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
 		return fmt.Errorf("failed to create VirtualFolders request: %w", err)
 	}
-	req.Header.Set("X-Emby-Token", c.cfg.EmbyAPIKey)
-	req.Header.Set("X-MediaBrowser-Token", c.cfg.EmbyAPIKey)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -83,7 +93,6 @@ func (c *Client) DiscoverLibraries(ctx context.Context) error {
 			EnableRealtimeMonitor bool `json:"EnableRealtimeMonitor"`
 		} `json:"LibraryOptions"`
 	}
-
 	if err := json.NewDecoder(resp.Body).Decode(&virtualFolders); err != nil {
 		return fmt.Errorf("failed to decode VirtualFolders response: %w", err)
 	}
@@ -94,7 +103,6 @@ func (c *Client) DiscoverLibraries(ctx context.Context) error {
 			loc = folder.Locations[0]
 		}
 
-		// Match TV Shows library
 		isTV := folder.CollectionType == "tvshows"
 		if c.cfg.EmbyTVLibrary != "" && strings.EqualFold(folder.Name, c.cfg.EmbyTVLibrary) {
 			isTV = true
@@ -106,7 +114,6 @@ func (c *Client) DiscoverLibraries(ctx context.Context) error {
 			log.Printf("[Emby] Auto-discovered TV library %q (ID: %s, Mount: %q, RealtimeMonitor: %v)", folder.Name, folder.ItemID, loc, c.tvRealtimeMonitor)
 		}
 
-		// Match Movies library
 		isMovies := folder.CollectionType == "movies"
 		if c.cfg.EmbyMoviesLibrary != "" && strings.EqualFold(folder.Name, c.cfg.EmbyMoviesLibrary) {
 			isMovies = true
@@ -127,7 +134,7 @@ func (c *Client) DiscoverLibraries(ctx context.Context) error {
 	return nil
 }
 
-// GetTVLibraryPath returns the active TV library path in Emby (overridden by EMBY_MEDIA_PATH if set).
+// GetTVLibraryPath returns the active TV library path in Emby.
 func (c *Client) GetTVLibraryPath() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -137,7 +144,7 @@ func (c *Client) GetTVLibraryPath() string {
 	return c.tvLibraryPath
 }
 
-// GetMoviesLibraryPath returns the active Movies library path in Emby (overridden by EMBY_MEDIA_PATH if set).
+// GetMoviesLibraryPath returns the active Movies library path in Emby.
 func (c *Client) GetMoviesLibraryPath() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -147,8 +154,17 @@ func (c *Client) GetMoviesLibraryPath() string {
 	return c.moviesLibraryPath
 }
 
+// HasRealtimeMonitor returns whether the specified media library has RealtimeMonitor active.
+func (c *Client) HasRealtimeMonitor(itemType string) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if itemType == "series" {
+		return c.tvRealtimeMonitor
+	}
+	return c.moviesRealtimeMonitor
+}
+
 // FindSeriesItemID resolves Emby's internal Item ID for a TV series using TMDB ID, IMDb ID, or Title.
-// An optional expectedFolderName can be supplied to disambiguate if multiple items share the same provider IDs.
 func (c *Client) FindSeriesItemID(ctx context.Context, tmdbID, imdbID, title string, expectedFolderName ...string) (string, error) {
 	folderName := ""
 	if len(expectedFolderName) > 0 {
@@ -157,7 +173,7 @@ func (c *Client) FindSeriesItemID(ctx context.Context, tmdbID, imdbID, title str
 	tvDir := c.GetTVLibraryPath()
 
 	if tmdbID != "" {
-		if id := c.queryItemID(ctx, fmt.Sprintf("AnyProviderIdEquals=tmdb.%s&IncludeItemTypes=Series", tmdbID), folderName, tvDir); id != "" {
+		if id := c.queryItemID(ctx, fmt.Sprintf("AnyProviderIdEquals=tmdb.%s&IncludeItemTypes=Series", url.QueryEscape(tmdbID)), folderName, tvDir); id != "" {
 			return id, nil
 		}
 	}
@@ -166,13 +182,12 @@ func (c *Client) FindSeriesItemID(ctx context.Context, tmdbID, imdbID, title str
 		if !strings.HasPrefix(strings.ToLower(cleanIMDB), "tt") {
 			cleanIMDB = "tt" + cleanIMDB
 		}
-		if id := c.queryItemID(ctx, fmt.Sprintf("AnyProviderIdEquals=imdb.%s&IncludeItemTypes=Series", cleanIMDB), folderName, tvDir); id != "" {
+		if id := c.queryItemID(ctx, fmt.Sprintf("AnyProviderIdEquals=imdb.%s&IncludeItemTypes=Series", url.QueryEscape(cleanIMDB)), folderName, tvDir); id != "" {
 			return id, nil
 		}
 	}
 	if title != "" {
-		escaped := url.QueryEscape(title)
-		if id := c.queryItemID(ctx, fmt.Sprintf("searchTerm=%s&IncludeItemTypes=Series", escaped), folderName, tvDir); id != "" {
+		if id := c.queryItemID(ctx, fmt.Sprintf("searchTerm=%s&IncludeItemTypes=Series", url.QueryEscape(title)), folderName, tvDir); id != "" {
 			return id, nil
 		}
 	}
@@ -180,7 +195,6 @@ func (c *Client) FindSeriesItemID(ctx context.Context, tmdbID, imdbID, title str
 }
 
 // FindMovieItemID resolves Emby's internal Item ID for a Movie using TMDB ID, IMDb ID, or Title.
-// An optional expectedFolderName can be supplied to disambiguate if multiple items share the same provider IDs.
 func (c *Client) FindMovieItemID(ctx context.Context, tmdbID, imdbID, title string, expectedFolderName ...string) (string, error) {
 	folderName := ""
 	if len(expectedFolderName) > 0 {
@@ -189,7 +203,7 @@ func (c *Client) FindMovieItemID(ctx context.Context, tmdbID, imdbID, title stri
 	movieDir := c.GetMoviesLibraryPath()
 
 	if tmdbID != "" {
-		if id := c.queryItemID(ctx, fmt.Sprintf("AnyProviderIdEquals=tmdb.%s&IncludeItemTypes=Movie", tmdbID), folderName, movieDir); id != "" {
+		if id := c.queryItemID(ctx, fmt.Sprintf("AnyProviderIdEquals=tmdb.%s&IncludeItemTypes=Movie", url.QueryEscape(tmdbID)), folderName, movieDir); id != "" {
 			return id, nil
 		}
 	}
@@ -198,13 +212,12 @@ func (c *Client) FindMovieItemID(ctx context.Context, tmdbID, imdbID, title stri
 		if !strings.HasPrefix(strings.ToLower(cleanIMDB), "tt") {
 			cleanIMDB = "tt" + cleanIMDB
 		}
-		if id := c.queryItemID(ctx, fmt.Sprintf("AnyProviderIdEquals=imdb.%s&IncludeItemTypes=Movie", cleanIMDB), folderName, movieDir); id != "" {
+		if id := c.queryItemID(ctx, fmt.Sprintf("AnyProviderIdEquals=imdb.%s&IncludeItemTypes=Movie", url.QueryEscape(cleanIMDB)), folderName, movieDir); id != "" {
 			return id, nil
 		}
 	}
 	if title != "" {
-		escaped := url.QueryEscape(title)
-		if id := c.queryItemID(ctx, fmt.Sprintf("searchTerm=%s&IncludeItemTypes=Movie", escaped), folderName, movieDir); id != "" {
+		if id := c.queryItemID(ctx, fmt.Sprintf("searchTerm=%s&IncludeItemTypes=Movie", url.QueryEscape(title)), folderName, movieDir); id != "" {
 			return id, nil
 		}
 	}
@@ -216,12 +229,10 @@ func (c *Client) queryItemID(ctx context.Context, queryParam, expectedFolderName
 		return ""
 	}
 	searchURL := fmt.Sprintf("%s/Items?%s&Recursive=true&Fields=Path", strings.TrimRight(c.cfg.EmbyURL, "/"), queryParam)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, searchURL, nil)
+	req, err := c.newRequest(ctx, http.MethodGet, searchURL, nil)
 	if err != nil {
 		return ""
 	}
-	req.Header.Set("X-Emby-Token", c.cfg.EmbyAPIKey)
-	req.Header.Set("X-MediaBrowser-Token", c.cfg.EmbyAPIKey)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil || resp == nil {
@@ -243,12 +254,10 @@ func (c *Client) queryItemID(ctx context.Context, queryParam, expectedFolderName
 		return ""
 	}
 
-	// 1. If only 1 item and no filter specified, return immediately
 	if len(res.Items) == 1 && expectedFolderName == "" && expectedBaseDir == "" {
 		return res.Items[0].ID
 	}
 
-	// 2. Exact match on both expectedBaseDir prefix and expectedFolderName tail
 	if expectedFolderName != "" && expectedBaseDir != "" {
 		for _, it := range res.Items {
 			if it.Path != "" && (strings.HasPrefix(it.Path, expectedBaseDir) || strings.Contains(it.Path, expectedBaseDir)) &&
@@ -258,7 +267,6 @@ func (c *Client) queryItemID(ctx context.Context, queryParam, expectedFolderName
 		}
 	}
 
-	// 3. Match on expectedFolderName tail
 	if expectedFolderName != "" {
 		for _, it := range res.Items {
 			if it.Path != "" && (filepath.Base(it.Path) == expectedFolderName || strings.HasSuffix(filepath.Clean(it.Path), expectedFolderName)) {
@@ -267,7 +275,6 @@ func (c *Client) queryItemID(ctx context.Context, queryParam, expectedFolderName
 		}
 	}
 
-	// 4. Match on expectedBaseDir prefix
 	if expectedBaseDir != "" {
 		for _, it := range res.Items {
 			if it.Path != "" && (strings.HasPrefix(it.Path, expectedBaseDir) || strings.Contains(it.Path, expectedBaseDir)) {
@@ -276,23 +283,103 @@ func (c *Client) queryItemID(ctx context.Context, queryParam, expectedFolderName
 		}
 	}
 
-	// Fallback to first item
 	return res.Items[0].ID
 }
 
-// RefreshItemByID sends a targeted metadata refresh directly to a specific series, season, or movie item in Emby.
+// EpisodeSummary captures basic episode metadata and MediaSources returned by Emby.
+type EpisodeSummary struct {
+	ID                string            `json:"Id"`
+	Name              string            `json:"Name"`
+	IndexNumber       int               `json:"IndexNumber"`
+	ParentIndexNumber int               `json:"ParentIndexNumber"`
+	RunTimeTicks      int64             `json:"RunTimeTicks"`
+	Path              string            `json:"Path"`
+	MediaSources      []MediaSourceInfo `json:"MediaSources"`
+}
+
+// GetSeriesEpisodes queries Emby for child episodes under a series.
+func (c *Client) GetSeriesEpisodes(ctx context.Context, seriesID string, fields ...string) ([]EpisodeSummary, error) {
+	if !c.IsConfigured() || seriesID == "" {
+		return nil, nil
+	}
+	epURL := fmt.Sprintf("%s/Shows/%s/Episodes", strings.TrimRight(c.cfg.EmbyURL, "/"), url.PathEscape(seriesID))
+	if len(fields) > 0 {
+		epURL += "?Fields=" + url.QueryEscape(strings.Join(fields, ","))
+	}
+	req, err := c.newRequest(ctx, http.MethodGet, epURL, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("Emby /Shows/%s/Episodes returned status %d", seriesID, resp.StatusCode)
+	}
+
+	var epRes struct {
+		Items []EpisodeSummary `json:"Items"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&epRes); err != nil {
+		return nil, err
+	}
+	return epRes.Items, nil
+}
+
+// FindEpisodeItemID resolves Emby's Item ID for a specific season/episode under an Emby series ID.
+func (c *Client) FindEpisodeItemID(ctx context.Context, embySeriesID string, season, episode int) (string, error) {
+	if !c.IsConfigured() || embySeriesID == "" {
+		return "", nil
+	}
+	epURL := fmt.Sprintf("%s/Shows/%s/Episodes?Season=%d&Fields=Path", strings.TrimRight(c.cfg.EmbyURL, "/"), url.PathEscape(embySeriesID), season)
+	req, err := c.newRequest(ctx, http.MethodGet, epURL, nil)
+	if err != nil {
+		return "", err
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return "", nil
+	}
+
+	var epRes struct {
+		Items []EpisodeSummary `json:"Items"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&epRes); err != nil {
+		return "", err
+	}
+	for _, ep := range epRes.Items {
+		if ep.ParentIndexNumber == season && ep.IndexNumber == episode {
+			return ep.ID, nil
+		}
+	}
+	return "", nil
+}
+
+// RefreshItemByID triggers a FullRefresh metadata refresh on a specific Emby item ID.
 func (c *Client) RefreshItemByID(ctx context.Context, itemID string) error {
 	if !c.IsConfigured() || itemID == "" {
 		return nil
 	}
 
-	refreshURL := fmt.Sprintf("%s/Items/%s/Refresh?Recursive=true&MetadataRefreshMode=FullRefresh&ImageRefreshMode=Default&ReplaceAllMetadata=true&ReplaceAllImages=false", strings.TrimRight(c.cfg.EmbyURL, "/"), itemID)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, refreshURL, nil)
+	refreshURL := fmt.Sprintf(
+		"%s/Items/%s/Refresh?Recursive=true&MetadataRefreshMode=FullRefresh&ImageRefreshMode=Default&ReplaceAllMetadata=true&ReplaceAllImages=false",
+		strings.TrimRight(c.cfg.EmbyURL, "/"),
+		url.PathEscape(itemID),
+	)
+	req, err := c.newRequest(ctx, http.MethodPost, refreshURL, nil)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("X-Emby-Token", c.cfg.EmbyAPIKey)
-	req.Header.Set("X-MediaBrowser-Token", c.cfg.EmbyAPIKey)
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := c.httpClient.Do(req)
@@ -307,45 +394,78 @@ func (c *Client) RefreshItemByID(ctx context.Context, itemID string) error {
 	return nil
 }
 
-// RefreshSeriesEpisodes queries Emby for child episodes under a series and explicitly triggers ReplaceAllMetadata on S01E01 (and any activation placeholder episodes).
+// RefreshSeriesEpisodes triggers ReplaceAllMetadata on S01E01 and any placeholder episodes under a series.
 func (c *Client) RefreshSeriesEpisodes(ctx context.Context, seriesID string) error {
-	if !c.IsConfigured() || seriesID == "" {
-		return nil
-	}
-
-	epURL := fmt.Sprintf("%s/Shows/%s/Episodes", strings.TrimRight(c.cfg.EmbyURL, "/"), seriesID)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, epURL, nil)
-	if err != nil {
+	items, err := c.GetSeriesEpisodes(ctx, seriesID)
+	if err != nil || len(items) == 0 {
 		return err
 	}
-	req.Header.Set("X-Emby-Token", c.cfg.EmbyAPIKey)
-	req.Header.Set("X-MediaBrowser-Token", c.cfg.EmbyAPIKey)
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil || resp == nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	var epRes struct {
-		Items []struct {
-			ID                string `json:"Id"`
-			Name              string `json:"Name"`
-			IndexNumber       int    `json:"IndexNumber"`
-			ParentIndexNumber int    `json:"ParentIndexNumber"`
-		} `json:"Items"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&epRes); err != nil {
-		return err
-	}
-
-	for _, ep := range epRes.Items {
-		// Refresh S01E01 and any episode that carries an activation placeholder name
-		if (ep.ParentIndexNumber == 1 && ep.IndexNumber == 1) || strings.Contains(ep.Name, "Activate") {
+	for _, ep := range items {
+		if (ep.ParentIndexNumber == 1 && ep.IndexNumber == 1) || nfo.IsActivationPlaceholderTitle(ep.Name) {
 			_ = c.RefreshItemByID(ctx, ep.ID)
 		}
 	}
 	return nil
+}
+
+// MediaStreamInfo describes a single video/audio/subtitle stream cached by Emby.
+type MediaStreamInfo struct {
+	Type  string `json:"Type"`
+	Codec string `json:"Codec"`
+}
+
+// MediaSourceInfo describes an Emby MediaSource entry for an item.
+type MediaSourceInfo struct {
+	ID           string            `json:"Id"`
+	Container    string            `json:"Container"`
+	Path         string            `json:"Path"`
+	RunTimeTicks int64             `json:"RunTimeTicks"`
+	MediaStreams []MediaStreamInfo `json:"MediaStreams"`
+}
+
+// ItemMediaInfo captures Emby item path, runtime, and probed MediaSources.
+type ItemMediaInfo struct {
+	ID           string            `json:"Id"`
+	Name         string            `json:"Name"`
+	Path         string            `json:"Path"`
+	RunTimeTicks int64             `json:"RunTimeTicks"`
+	MediaSources []MediaSourceInfo `json:"MediaSources"`
+}
+
+// GetItemMediaInfo queries Emby for cached MediaSources, MediaStreams, and RunTimeTicks.
+func (c *Client) GetItemMediaInfo(ctx context.Context, itemID string) (*ItemMediaInfo, error) {
+	if !c.IsConfigured() || itemID == "" {
+		return nil, nil
+	}
+	itemURL := fmt.Sprintf(
+		"%s/Items?Ids=%s&Fields=MediaSources,MediaStreams,Path,RunTimeTicks",
+		strings.TrimRight(c.cfg.EmbyURL, "/"),
+		url.QueryEscape(itemID),
+	)
+	req, err := c.newRequest(ctx, http.MethodGet, itemURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("Emby /Items?Ids=%s returned status %d", itemID, resp.StatusCode)
+	}
+
+	var res struct {
+		Items []ItemMediaInfo `json:"Items"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+		return nil, err
+	}
+	if len(res.Items) == 0 {
+		return nil, nil
+	}
+	return &res.Items[0], nil
 }
 
 // Session represents an Emby client playback session from GET /Sessions.
@@ -353,47 +473,69 @@ type Session struct {
 	ID             string `json:"Id"`
 	Client         string `json:"Client"`
 	DeviceName     string `json:"DeviceName"`
+	PlayState      *struct {
+		PositionTicks int64 `json:"PositionTicks"`
+		IsPaused      bool  `json:"IsPaused"`
+	} `json:"PlayState"`
 	NowPlayingItem *struct {
 		ID                string            `json:"Id"`
 		Name              string            `json:"Name"`
 		SeriesID          string            `json:"SeriesId"`
 		SeriesName        string            `json:"SeriesName"`
 		Type              string            `json:"Type"`
+		Path              string            `json:"Path"`
 		IndexNumber       int               `json:"IndexNumber"`
 		ParentIndexNumber int               `json:"ParentIndexNumber"`
 		ProviderIDs       map[string]string `json:"ProviderIds"`
 	} `json:"NowPlayingItem"`
 }
 
-// IsSeriesPlaying checks if a specific series is currently in an active playback session in Emby.
-func (c *Client) IsSeriesPlaying(ctx context.Context, tmdbID, imdbID, title string) bool {
+// GetSessions fetches current Emby client sessions from GET /Sessions.
+func (c *Client) GetSessions(ctx context.Context) ([]Session, error) {
 	if !c.IsConfigured() {
-		return false
+		return nil, nil
 	}
-
 	sessionsURL := fmt.Sprintf("%s/Sessions", strings.TrimRight(c.cfg.EmbyURL, "/"))
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, sessionsURL, nil)
+	req, err := c.newRequest(ctx, http.MethodGet, sessionsURL, nil)
 	if err != nil {
-		return false
+		return nil, err
 	}
-	req.Header.Set("X-Emby-Token", c.cfg.EmbyAPIKey)
-	req.Header.Set("X-MediaBrowser-Token", c.cfg.EmbyAPIKey)
-
 	resp, err := c.httpClient.Do(req)
-	if err != nil || resp == nil {
-		return false
+	if err != nil {
+		return nil, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return false
+		return nil, fmt.Errorf("Emby /Sessions returned status %d", resp.StatusCode)
 	}
-
 	var sessions []Session
 	if err := json.NewDecoder(resp.Body).Decode(&sessions); err != nil {
+		return nil, err
+	}
+	return sessions, nil
+}
+
+// HasActivePlayback returns true if any Emby client currently has an active NowPlayingItem.
+func (c *Client) HasActivePlayback(ctx context.Context) bool {
+	sessions, err := c.GetSessions(ctx)
+	if err != nil {
 		return false
 	}
+	for _, s := range sessions {
+		if s.NowPlayingItem != nil {
+			return true
+		}
+	}
+	return false
+}
 
+// IsSeriesPlaying checks if a specific series is currently playing in Emby.
+func (c *Client) IsSeriesPlaying(ctx context.Context, tmdbID, imdbID, title string) bool {
+	sessions, err := c.GetSessions(ctx)
+	if err != nil {
+		return false
+	}
 	cleanIMDb := imdbID
 	if cleanIMDb != "" && !strings.HasPrefix(strings.ToLower(cleanIMDb), "tt") {
 		cleanIMDb = "tt" + cleanIMDb
@@ -405,21 +547,8 @@ func (c *Client) IsSeriesPlaying(ctx context.Context, tmdbID, imdbID, title stri
 			continue
 		}
 		item := s.NowPlayingItem
-		if tmdbID != "" && item.ProviderIDs != nil {
-			if tmdbVal, ok := item.ProviderIDs["Tmdb"]; ok && tmdbVal == tmdbID {
-				return true
-			}
-			if tmdbVal, ok := item.ProviderIDs["tmdb"]; ok && tmdbVal == tmdbID {
-				return true
-			}
-		}
-		if cleanIMDb != "" && item.ProviderIDs != nil {
-			if imdbVal, ok := item.ProviderIDs["Imdb"]; ok && strings.EqualFold(imdbVal, cleanIMDb) {
-				return true
-			}
-			if imdbVal, ok := item.ProviderIDs["imdb"]; ok && strings.EqualFold(imdbVal, cleanIMDb) {
-				return true
-			}
+		if matchesProviderIDs(item.ProviderIDs, tmdbID, cleanIMDb) {
+			return true
 		}
 		if cleanTitle != "" && strings.EqualFold(strings.TrimSpace(item.SeriesName), cleanTitle) {
 			return true
@@ -428,7 +557,30 @@ func (c *Client) IsSeriesPlaying(ctx context.Context, tmdbID, imdbID, title stri
 	return false
 }
 
-// WaitForPlaybackSession polls Emby's GET /Sessions until the specified series is verified to be actively playing, or until maxWait elapses.
+func matchesProviderIDs(ids map[string]string, tmdbID, cleanIMDb string) bool {
+	if ids == nil {
+		return false
+	}
+	if tmdbID != "" {
+		if v, ok := ids["Tmdb"]; ok && v == tmdbID {
+			return true
+		}
+		if v, ok := ids["tmdb"]; ok && v == tmdbID {
+			return true
+		}
+	}
+	if cleanIMDb != "" {
+		if v, ok := ids["Imdb"]; ok && strings.EqualFold(v, cleanIMDb) {
+			return true
+		}
+		if v, ok := ids["imdb"]; ok && strings.EqualFold(v, cleanIMDb) {
+			return true
+		}
+	}
+	return false
+}
+
+// WaitForPlaybackSession polls GET /Sessions until the specified series is actively playing or maxWait elapses.
 func (c *Client) WaitForPlaybackSession(ctx context.Context, tmdbID, imdbID, title string, maxWait time.Duration) bool {
 	if !c.IsConfigured() || maxWait <= 0 {
 		return false
@@ -436,7 +588,6 @@ func (c *Client) WaitForPlaybackSession(ctx context.Context, tmdbID, imdbID, tit
 
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
-
 	timeout := time.After(maxWait)
 
 	for {
@@ -453,123 +604,14 @@ func (c *Client) WaitForPlaybackSession(ctx context.Context, tmdbID, imdbID, tit
 	}
 }
 
-// RefreshTVLibrary refreshes only the TV library folder in Emby.
-func (c *Client) RefreshTVLibrary(ctx context.Context) error {
-	c.mu.RLock()
-	tvID := c.tvLibraryID
-	c.mu.RUnlock()
-
-	if tvID != "" {
-		return c.RefreshItemByID(ctx, tvID)
-	}
-	return c.TriggerGlobalRefresh(ctx)
-}
-
-// RefreshMoviesLibrary refreshes only the Movies library folder in Emby.
-func (c *Client) RefreshMoviesLibrary(ctx context.Context) error {
-	c.mu.RLock()
-	movieID := c.moviesLibraryID
-	c.mu.RUnlock()
-
-	if movieID != "" {
-		return c.RefreshItemByID(ctx, movieID)
-	}
-	return c.TriggerGlobalRefresh(ctx)
-}
-
-// TriggerGlobalRefresh sends a global library refresh request as fallback.
-func (c *Client) TriggerGlobalRefresh(ctx context.Context) error {
-	if !c.IsConfigured() {
-		return nil
-	}
-
-	refreshURL := fmt.Sprintf("%s/Library/Refresh", strings.TrimRight(c.cfg.EmbyURL, "/"))
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, refreshURL, nil)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("X-Emby-Token", c.cfg.EmbyAPIKey)
-	req.Header.Set("X-MediaBrowser-Token", c.cfg.EmbyAPIKey)
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("global refresh request failed: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("global refresh returned status %d", resp.StatusCode)
-	}
-	return nil
-}
-
-// HasRealtimeMonitor returns whether the specified media library has RealtimeMonitor active.
-func (c *Client) HasRealtimeMonitor(itemType string) bool {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	if itemType == "series" {
-		return c.tvRealtimeMonitor
-	}
-	return c.moviesRealtimeMonitor
-}
-
-// VerifyItemIndexed polls Emby dynamically up to maxWait for an item (or newly written special/episode) to appear in Emby's index.
-func (c *Client) VerifyItemIndexed(ctx context.Context, itemType, tmdbID, imdbID, title string, maxWait time.Duration) bool {
-	if !c.IsConfigured() {
-		return true
-	}
-	deadline := time.Now().Add(maxWait)
-	for time.Now().Before(deadline) {
-		select {
-		case <-ctx.Done():
-			return false
-		default:
-		}
-
-		if itemType == "series" {
-			seriesID, err := c.FindSeriesItemID(ctx, tmdbID, imdbID, title)
-			if err == nil && seriesID != "" {
-				// Query Emby to confirm if Season 0 (Specials) or any episode has been indexed under this series
-				epURL := fmt.Sprintf("%s/Shows/%s/Episodes?Season=0", strings.TrimRight(c.cfg.EmbyURL, "/"), seriesID)
-				req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, epURL, nil)
-				if reqErr == nil {
-					req.Header.Set("X-Emby-Token", c.cfg.EmbyAPIKey)
-					req.Header.Set("X-MediaBrowser-Token", c.cfg.EmbyAPIKey)
-					if resp, rErr := c.httpClient.Do(req); rErr == nil {
-						var epRes struct {
-							Items []struct {
-								IndexNumber int `json:"IndexNumber"`
-							} `json:"Items"`
-						}
-						_ = json.NewDecoder(resp.Body).Decode(&epRes)
-						resp.Body.Close()
-						if len(epRes.Items) > 0 {
-							return true // Confirmed on Emby! Special episode is indexed!
-						}
-					}
-				}
-			}
-		} else {
-			movieID, err := c.FindMovieItemID(ctx, tmdbID, imdbID, title)
-			if err == nil && movieID != "" {
-				return true // Confirmed on Emby! Movie is indexed!
-			}
-		}
-		time.Sleep(1 * time.Second)
-	}
-	return false
-}
-
-// WaitForSeriesEpisodesIndexed polls Emby's GET /Shows/{seriesID}/Episodes until the series is reported
-// to have at least minEpisodes indexed, or until the S01E01 placeholder name changes, or until maxWait elapses.
-// While waiting, it aggressively cancels any active background global media library scans to prioritize the targeted series.
+// WaitForSeriesEpisodesIndexed polls GET /Shows/{seriesID}/Episodes until Emby has indexed
+// at least minEpisodes or updated the S01E01 placeholder title.
 func (c *Client) WaitForSeriesEpisodesIndexed(ctx context.Context, embySeriesID string, minEpisodes int, maxWait time.Duration) (int, bool) {
 	if !c.IsConfigured() || embySeriesID == "" {
 		return 0, true
 	}
 	if minEpisodes <= 0 {
-		minEpisodes = 2 // Default: more than just the initial placeholder episode
+		minEpisodes = 2
 	}
 	if maxWait <= 0 {
 		maxWait = 25 * time.Second
@@ -577,28 +619,18 @@ func (c *Client) WaitForSeriesEpisodesIndexed(ctx context.Context, embySeriesID 
 
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
-
 	timeout := time.After(maxWait)
 	lastCount := 0
 
 	for {
-		// 1. Proactively cancel any running global scan that might lock Emby's library
 		_, _ = c.CancelRunningLibraryScan(ctx)
 
-		// 2. Query Emby for episode count and names under this specific series
-		epURL := fmt.Sprintf("%s/Shows/%s/Episodes", strings.TrimRight(c.cfg.EmbyURL, "/"), embySeriesID)
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, epURL, nil)
-		if err == nil {
-			req.Header.Set("X-Emby-Token", c.cfg.EmbyAPIKey)
-			req.Header.Set("X-MediaBrowser-Token", c.cfg.EmbyAPIKey)
+		epURL := fmt.Sprintf("%s/Shows/%s/Episodes", strings.TrimRight(c.cfg.EmbyURL, "/"), url.PathEscape(embySeriesID))
+		if req, err := c.newRequest(ctx, http.MethodGet, epURL, nil); err == nil {
 			if resp, rErr := c.httpClient.Do(req); rErr == nil {
 				var epRes struct {
-					TotalRecordCount int `json:"TotalRecordCount"`
-					Items            []struct {
-						Name              string `json:"Name"`
-						IndexNumber       int    `json:"IndexNumber"`
-						ParentIndexNumber int    `json:"ParentIndexNumber"`
-					} `json:"Items"`
+					TotalRecordCount int              `json:"TotalRecordCount"`
+					Items            []EpisodeSummary `json:"Items"`
 				}
 				if decErr := json.NewDecoder(resp.Body).Decode(&epRes); decErr == nil {
 					count := epRes.TotalRecordCount
@@ -606,14 +638,12 @@ func (c *Client) WaitForSeriesEpisodesIndexed(ctx context.Context, embySeriesID 
 						count = len(epRes.Items)
 					}
 					lastCount = count
-					// Condition A: Emby has indexed multiple episodes
 					if count >= minEpisodes {
 						resp.Body.Close()
 						return count, true
 					}
-					// Condition B: S01E01 metadata was updated (no longer has the activation placeholder name)
 					for _, ep := range epRes.Items {
-						if ep.ParentIndexNumber == 1 && ep.IndexNumber == 1 && ep.Name != "" && !strings.Contains(ep.Name, "Activate") {
+						if ep.ParentIndexNumber == 1 && ep.IndexNumber == 1 && ep.Name != "" && !nfo.IsActivationPlaceholderTitle(ep.Name) {
 							resp.Body.Close()
 							return count, true
 						}
@@ -633,10 +663,16 @@ func (c *Client) WaitForSeriesEpisodesIndexed(ctx context.Context, embySeriesID 
 	}
 }
 
-// NotifyMediaUpdated sends a POST /Library/Media/Updated notification to Emby for a specific item folder path.
-func (c *Client) NotifyMediaUpdated(ctx context.Context, itemType, folderName string) error {
+// NotifyMediaUpdated sends POST /Library/Media/Updated to Emby for a specific item folder.
+// updateType defaults to "Created" when omitted ("Created", "Modified", or "Deleted").
+func (c *Client) NotifyMediaUpdated(ctx context.Context, itemType, folderName string, updateTypes ...string) error {
 	if !c.IsConfigured() || folderName == "" {
 		return nil
+	}
+
+	updateType := "Created"
+	if len(updateTypes) > 0 && strings.TrimSpace(updateTypes[0]) != "" {
+		updateType = strings.TrimSpace(updateTypes[0])
 	}
 
 	c.mu.RLock()
@@ -663,7 +699,7 @@ func (c *Client) NotifyMediaUpdated(ctx context.Context, itemType, folderName st
 		"Updates": []map[string]string{
 			{
 				"Path":       embyItemPath,
-				"UpdateType": "Created",
+				"UpdateType": updateType,
 			},
 		},
 	}
@@ -672,12 +708,10 @@ func (c *Client) NotifyMediaUpdated(ctx context.Context, itemType, folderName st
 		return err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, updateURL, bytes.NewReader(jsonBytes))
+	req, err := c.newRequest(ctx, http.MethodPost, updateURL, bytes.NewReader(jsonBytes))
 	if err != nil {
 		return err
 	}
-	req.Header.Set("X-Emby-Token", c.cfg.EmbyAPIKey)
-	req.Header.Set("X-MediaBrowser-Token", c.cfg.EmbyAPIKey)
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := c.httpClient.Do(req)
@@ -692,7 +726,31 @@ func (c *Client) NotifyMediaUpdated(ctx context.Context, itemType, folderName st
 	return nil
 }
 
-// WaitForScanCompletion polls Emby scheduled tasks until the media library scan reaches Idle.
+// TriggerGlobalRefresh sends POST /Library/Refresh to Emby.
+func (c *Client) TriggerGlobalRefresh(ctx context.Context) error {
+	if !c.IsConfigured() {
+		return nil
+	}
+	refreshURL := fmt.Sprintf("%s/Library/Refresh", strings.TrimRight(c.cfg.EmbyURL, "/"))
+	req, err := c.newRequest(ctx, http.MethodPost, refreshURL, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("global refresh request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("global refresh returned status %d", resp.StatusCode)
+	}
+	return nil
+}
+
+// WaitForScanCompletion polls Emby scheduled tasks until RefreshLibrary reaches Idle.
 func (c *Client) WaitForScanCompletion(ctx context.Context, maxWait time.Duration) bool {
 	if !c.IsConfigured() {
 		return true
@@ -706,12 +764,10 @@ func (c *Client) WaitForScanCompletion(ctx context.Context, maxWait time.Duratio
 		default:
 		}
 
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/ScheduledTasks", strings.TrimRight(c.cfg.EmbyURL, "/")), nil)
+		req, err := c.newRequest(ctx, http.MethodGet, fmt.Sprintf("%s/ScheduledTasks", strings.TrimRight(c.cfg.EmbyURL, "/")), nil)
 		if err != nil {
 			return false
 		}
-		req.Header.Set("X-Emby-Token", c.cfg.EmbyAPIKey)
-		req.Header.Set("X-MediaBrowser-Token", c.cfg.EmbyAPIKey)
 
 		resp, err := c.httpClient.Do(req)
 		if err != nil || resp == nil {
@@ -750,25 +806,20 @@ func (c *Client) WaitForScanCompletion(ctx context.Context, maxWait time.Duratio
 	return false
 }
 
-// IsLibraryScanRunning checks if Emby's media library scan is actively running.
+// IsLibraryScanRunning reports whether RefreshLibrary is currently running in Emby.
 func (c *Client) IsLibraryScanRunning(ctx context.Context) bool {
 	if !c.IsConfigured() {
 		return false
 	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/ScheduledTasks", strings.TrimRight(c.cfg.EmbyURL, "/")), nil)
+	req, err := c.newRequest(ctx, http.MethodGet, fmt.Sprintf("%s/ScheduledTasks", strings.TrimRight(c.cfg.EmbyURL, "/")), nil)
 	if err != nil {
 		return false
 	}
-	req.Header.Set("X-Emby-Token", c.cfg.EmbyAPIKey)
-	req.Header.Set("X-MediaBrowser-Token", c.cfg.EmbyAPIKey)
-
 	resp, err := c.httpClient.Do(req)
 	if err != nil || resp == nil {
 		return false
 	}
 	defer resp.Body.Close()
-
 	if resp.StatusCode != http.StatusOK {
 		return false
 	}
@@ -787,9 +838,7 @@ func (c *Client) IsLibraryScanRunning(ctx context.Context) bool {
 	return false
 }
 
-// CancelRunningLibraryScan checks if a global media library scan (RefreshLibrary) is currently running or cancelling in Emby,
-// sends cancellation, and ensures it reaches Idle state so high-priority activations are not delayed or blocked by queued scans.
-// Returns whether an active scan was actually running and cancelled.
+// CancelRunningLibraryScan stops any active RefreshLibrary task so VIP activations proceed immediately.
 func (c *Client) CancelRunningLibraryScan(ctx context.Context) (bool, error) {
 	if !c.IsConfigured() {
 		return false, nil
@@ -805,12 +854,10 @@ func (c *Client) CancelRunningLibraryScan(ctx context.Context) (bool, error) {
 		default:
 		}
 
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/ScheduledTasks", strings.TrimRight(c.cfg.EmbyURL, "/")), nil)
+		req, err := c.newRequest(ctx, http.MethodGet, fmt.Sprintf("%s/ScheduledTasks", strings.TrimRight(c.cfg.EmbyURL, "/")), nil)
 		if err != nil {
 			return cancelledAny, err
 		}
-		req.Header.Set("X-Emby-Token", c.cfg.EmbyAPIKey)
-		req.Header.Set("X-MediaBrowser-Token", c.cfg.EmbyAPIKey)
 
 		resp, err := c.httpClient.Do(req)
 		if err != nil || resp == nil {
@@ -836,12 +883,9 @@ func (c *Client) CancelRunningLibraryScan(ctx context.Context) (bool, error) {
 			if t.Key == "RefreshLibrary" {
 				if t.State == "Running" {
 					stillBusy = true
-					log.Printf("[Emby] ⚡ VIP Activation Priority: Stopping active global media library scan (Task ID: %s)...", t.ID)
-					stopURL := fmt.Sprintf("%s/ScheduledTasks/Running/%s", strings.TrimRight(c.cfg.EmbyURL, "/"), t.ID)
-					stopReq, sErr := http.NewRequestWithContext(ctx, http.MethodDelete, stopURL, nil)
-					if sErr == nil {
-						stopReq.Header.Set("X-Emby-Token", c.cfg.EmbyAPIKey)
-						stopReq.Header.Set("X-MediaBrowser-Token", c.cfg.EmbyAPIKey)
+					log.Printf("[Emby] VIP Priority: Stopping active global media library scan (Task ID: %s)...", t.ID)
+					stopURL := fmt.Sprintf("%s/ScheduledTasks/Running/%s", strings.TrimRight(c.cfg.EmbyURL, "/"), url.PathEscape(t.ID))
+					if stopReq, sErr := c.newRequest(ctx, http.MethodDelete, stopURL, nil); sErr == nil {
 						if stopResp, dErr := c.httpClient.Do(stopReq); dErr == nil && stopResp != nil {
 							stopResp.Body.Close()
 							cancelledAny = true
@@ -866,4 +910,98 @@ func (c *Client) CancelRunningLibraryScan(ctx context.Context) (bool, error) {
 	}
 
 	return cancelledAny, nil
+}
+
+// HasRecentFFmpegFailure inspects recent Emby ffmpeg logs via GET /System/Logs as optional
+// corroboration for a failed playback event. Fails closed (false) on any permission/API error.
+func (c *Client) HasRecentFFmpegFailure(ctx context.Context, itemFilename string, since time.Time) bool {
+	if !c.IsConfigured() {
+		return false
+	}
+
+	logsURL := fmt.Sprintf("%s/System/Logs", strings.TrimRight(c.cfg.EmbyURL, "/"))
+	req, err := c.newRequest(ctx, http.MethodGet, logsURL, nil)
+	if err != nil {
+		return false
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil || resp == nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+
+	var entries []struct {
+		Name         string    `json:"Name"`
+		DateModified time.Time `json:"DateModified"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&entries); err != nil {
+		return false
+	}
+
+	var candidates []struct {
+		Name string
+		Mod  time.Time
+	}
+	for _, e := range entries {
+		lower := strings.ToLower(e.Name)
+		if !strings.HasPrefix(lower, "ffmpeg-") {
+			continue
+		}
+		if !e.DateModified.IsZero() && e.DateModified.Before(since) {
+			continue
+		}
+		candidates = append(candidates, struct {
+			Name string
+			Mod  time.Time
+		}{Name: e.Name, Mod: e.DateModified})
+	}
+
+	sort.Slice(candidates, func(i, j int) bool {
+		return candidates[i].Mod.After(candidates[j].Mod)
+	})
+	if len(candidates) > 3 {
+		candidates = candidates[:3]
+	}
+
+	stem := strings.TrimSuffix(itemFilename, filepath.Ext(itemFilename))
+	for _, cand := range candidates {
+		logURL := fmt.Sprintf("%s/System/Logs/Log?name=%s", strings.TrimRight(c.cfg.EmbyURL, "/"), url.QueryEscape(cand.Name))
+		lReq, lErr := c.newRequest(ctx, http.MethodGet, logURL, nil)
+		if lErr != nil {
+			continue
+		}
+		lResp, rErr := c.httpClient.Do(lReq)
+		if rErr != nil || lResp == nil {
+			continue
+		}
+		bodyBytes, _ := io.ReadAll(io.LimitReader(lResp.Body, 128*1024))
+		lResp.Body.Close()
+
+		content := string(bodyBytes)
+		if itemFilename != "" && !strings.Contains(content, itemFilename) && (stem == "" || !strings.Contains(content, stem)) {
+			continue
+		}
+		lowerContent := strings.ToLower(content)
+		for _, sig := range []string{
+			"invalid data found",
+			"error opening input",
+			"404 not found",
+			"403 forbidden",
+			"502 bad gateway",
+			"503 service unavailable",
+			"connection refused",
+			"operation timed out",
+			"conversion failed",
+			"no compatible stream",
+		} {
+			if strings.Contains(lowerContent, sig) {
+				return true
+			}
+		}
+	}
+
+	return false
 }

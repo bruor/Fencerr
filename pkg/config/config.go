@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"log"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -12,160 +13,127 @@ import (
 	"dp2strm/pkg/models"
 )
 
-// DefaultConfig returns safe default configuration parameters.
+// DefaultConfig returns safe default v2 configuration parameters.
 func DefaultConfig() *models.Config {
 	return &models.Config{
-		DispatcharrURL:        "http://localhost:8000",
-		APIKey:                "",
-		XCUser:                "username",
-		XCPassword:            "password",
-		OutputDir:             "/data/strm",
-		StreamcacheURL:            "",
-		StreamcacheDispatcharrURL: "",
-		FetchAheadCount:           0,
-		PrefetchDelay:             5 * time.Minute,
-		RetentionGraceDays:        7,
-		AtomicDeleteMaxItems:      25,
-		AtomicDeleteMaxPct:        1.0,
-		AtomicDeleteDailyCap:      50,
-		MassDeleteGuardrailPct:    25.0,
-		Port:                  8080,
-		URL:                   "http://localhost:8080",
-		SyncInterval:          4 * time.Hour,
-		SyncCron:              "",
-		ReconcileInterval:     24 * time.Hour,
-		ReconcileCron:         "",
-		TZ:                    "UTC",
-		BatchSize:             0, // 0 = unlimited
-		CircuitBreakerEnabled: true,
-		MaxProbeConcurrency:   5,
-		PageSize:              100,
-		PageWorkers:           1,
-		DispatcharrWorkers:    1,
-		EmbyWorkers:           1,
-		EmbyPaceDelay:         0,
-		EmbyBatchSize:         25,
-		EmbyBatchIdleDelay:    10 * time.Second,
-		EmbyURL:               "",
-		EmbyAPIKey:            "",
-		EmbyMediaPath:         "",
-		EmbyTVLibrary:         "",
-		EmbyMoviesLibrary:     "",
-		Ordering:               "-created_at",
-		EnableNFO:              false,
-		ActivationRefreshDelay: 10 * time.Second,
-		ActiveSeriesRefreshInterval: 4 * time.Hour,
-		AdultContent:           "disabled",
-		AdultGroupFilter:       []string{"18+", "adult", "porn", "xxx", "nutflix"},
+		XCURL:                         "",
+		XCUser:                        "",
+		XCPassword:                    "",
+		XCPlaybackURL:                 "",
+		XCFetchByCategory:             false,
+		XCStripLanguageTags:           true,
+		SkimmarrURL:                   "",
+		PrehydrateCount:               0,
+		OutputDir:                     "/data/strm",
+		DBPath:                        "",
+		Port:                          8080,
+		URL:                           "http://localhost:8080",
+		AdminToken:                    "",
+		AdultContent:                  "disabled",
+		AdultGroupFilter:              []string{"18+", "adult", "porn", "xxx", "nutflix"},
+		TZ:                            "UTC",
+		SyncInterval:                  4 * time.Hour,
+		SyncCron:                      "",
+		SkipStartupSync:               false,
+		ReconcileInterval:             24 * time.Hour,
+		ReconcileCron:                 "",
+		EmbyURL:                       "",
+		EmbyAPIKey:                    "",
+		EmbyMediaPath:                 "",
+		EmbyTVLibrary:                 "",
+		EmbyMoviesLibrary:             "",
+		EmbyBatchSize:                 25,
+		EmbyEpisodeBatchSize:          150,
+		ActivationRefreshDelay:        10 * time.Second,
+		RetentionGraceDays:            7,
+		MassDeleteGuardrailPct:        25.0,
+		CircuitBreakerEnabled:         true,
+		AutoActivateDailyLimit:        0,
+		AutoActivateBatchSize:         5,
+		AutoActivateInterval:          1 * time.Hour,
+		AutoActivateOrder:             "recent",
+		AutoActivatePaceDelay:         5 * time.Second,
+		AutoActivateCooldown:          30 * time.Second,
+		AutoActivatePauseOnPlayback:   true,
+		SeriesFallbackRefreshInterval: 0,
+		SeriesFallbackRefreshBatch:    25,
+		EmbyPlaybackHeal:              true,
+		EmbyHealCooldown:              10 * time.Minute,
+		EmbyHardPurgeOnRepeatFail:     false,
 	}
 }
 
-// LoadConfig loads configuration strictly from environment variables.
+// LoadConfig loads configuration strictly from v2 environment variables.
 func LoadConfig() *models.Config {
 	cfg := DefaultConfig()
 
-	// Environment Variable Parsing (Strict Configless Mode)
-	if v := os.Getenv("DISPATCHARR_URL"); v != "" {
-		cfg.DispatcharrURL = v
+	// XC Source
+	if v := strings.TrimSpace(os.Getenv("XC_URL")); v != "" {
+		cfg.XCURL = v
 	}
-	if v := os.Getenv("DISPATCHARR_API_KEY"); v != "" {
-		cfg.APIKey = v
-	}
-	if v := os.Getenv("DISPATCHARR_XC_USER"); v != "" {
+	if v := strings.TrimSpace(os.Getenv("XC_USER")); v != "" {
 		cfg.XCUser = v
 	}
-	if v := os.Getenv("DISPATCHARR_XC_PASSWORD"); v != "" {
+	if v := strings.TrimSpace(os.Getenv("XC_PASSWORD")); v != "" {
 		cfg.XCPassword = v
 	}
-	if v := os.Getenv("OUTPUT_DIR"); v != "" {
+	if v := strings.TrimSpace(os.Getenv("XC_PLAYBACK_URL")); v != "" {
+		cfg.XCPlaybackURL = v
+	}
+	if v, ok := parseBoolEnv("XC_FETCH_BY_CATEGORY"); ok {
+		cfg.XCFetchByCategory = v
+	}
+	if v, ok := parseBoolEnv("XC_STRIP_LANGUAGE_TAGS"); ok {
+		cfg.XCStripLanguageTags = v
+	}
+
+	// Skimmarr Direct-XC Proxy
+	if v := strings.TrimSpace(os.Getenv("SKIMMARR_URL")); v != "" {
+		cfg.SkimmarrURL = v
+	}
+	prehydrateExplicit := false
+	if v := strings.TrimSpace(os.Getenv("PREHYDRATE_COUNT")); v != "" {
+		if cnt, err := strconv.Atoi(v); err == nil && cnt >= 0 {
+			cfg.PrehydrateCount = cnt
+			prehydrateExplicit = true
+		}
+	}
+	if !prehydrateExplicit && cfg.SkimmarrURL != "" {
+		cfg.PrehydrateCount = 1
+	}
+
+	// Server & Paths
+	if v := strings.TrimSpace(os.Getenv("OUTPUT_DIR")); v != "" {
 		cfg.OutputDir = v
 	}
-	if v := os.Getenv("STREAMCACHE_URL"); v != "" {
-		cfg.StreamcacheURL = v
-	}
-	if v := os.Getenv("STREAMCACHE_DISPATCHARR_URL"); v != "" {
-		cfg.StreamcacheDispatcharrURL = v
-	} else if v := os.Getenv("DISPATCHARR_STREAM_URL"); v != "" {
-		cfg.StreamcacheDispatcharrURL = v
-	}
-	prefetchCountExplicit := false
-	if v := os.Getenv("PREHYDRATE_COUNT"); v != "" {
-		if cnt, err := strconv.Atoi(v); err == nil && cnt >= 0 {
-			cfg.FetchAheadCount = cnt
-			prefetchCountExplicit = true
-		}
-	} else if v := os.Getenv("PREFETCH_COUNT"); v != "" {
-		if cnt, err := strconv.Atoi(v); err == nil && cnt >= 0 {
-			cfg.FetchAheadCount = cnt
-			prefetchCountExplicit = true
-		}
-	} else if v := os.Getenv("FETCH_AHEAD_COUNT"); v != "" {
-		if cnt, err := strconv.Atoi(v); err == nil && cnt >= 0 {
-			cfg.FetchAheadCount = cnt
-			prefetchCountExplicit = true
-		}
-	}
-	if !prefetchCountExplicit && cfg.StreamcacheURL != "" {
-		cfg.FetchAheadCount = 1
-	}
-	if v := os.Getenv("PREFETCH_DELAY"); v != "" {
-		if d, err := time.ParseDuration(v); err == nil && d >= 0 {
-			cfg.PrefetchDelay = d
-		} else if sec, err := strconv.Atoi(v); err == nil && sec >= 0 {
-			cfg.PrefetchDelay = time.Duration(sec) * time.Second
-		}
-	}
-	if v := os.Getenv("ACTIVE_SERIES_REFRESH_INTERVAL"); v != "" {
-		if d, err := time.ParseDuration(v); err == nil && d >= 0 {
-			cfg.ActiveSeriesRefreshInterval = d
-		} else if sec, err := strconv.Atoi(v); err == nil && sec >= 0 {
-			cfg.ActiveSeriesRefreshInterval = time.Duration(sec) * time.Second
-		}
+	if v := strings.TrimSpace(os.Getenv("DB_PATH")); v != "" {
+		cfg.DBPath = v
 	}
 	urlEnvSet := false
-	if v := os.Getenv("URL"); v != "" {
+	if v := strings.TrimSpace(os.Getenv("URL")); v != "" {
 		cfg.URL = v
 		urlEnvSet = true
 	}
-	if v := os.Getenv("EMBY_URL"); v != "" {
-		cfg.EmbyURL = v
+	if v := strings.TrimSpace(os.Getenv("PORT")); v != "" {
+		if p, err := strconv.Atoi(v); err == nil && p > 0 {
+			cfg.Port = p
+			if !urlEnvSet {
+				cfg.URL = fmt.Sprintf("http://localhost:%d", p)
+			}
+		}
 	}
-	if v := os.Getenv("EMBY_API_KEY"); v != "" {
-		cfg.EmbyAPIKey = v
+	if v := strings.TrimSpace(os.Getenv("ADMIN_TOKEN")); v != "" {
+		cfg.AdminToken = v
 	}
-	if v := os.Getenv("EMBY_MEDIA_PATH"); v != "" {
-		cfg.EmbyMediaPath = v
-	}
-	if v := os.Getenv("EMBY_TV_LIBRARY"); v != "" {
-		cfg.EmbyTVLibrary = v
-	}
-	if v := os.Getenv("EMBY_MOVIES_LIBRARY"); v != "" {
-		cfg.EmbyMoviesLibrary = v
-	}
-	if v := os.Getenv("SYNC_CRON"); v != "" {
-		cfg.SyncCron = v
-	}
-	if v := os.Getenv("RECONCILE_CRON"); v != "" {
-		cfg.ReconcileCron = v
-	}
-	if v := os.Getenv("TZ"); v != "" {
-		cfg.TZ = v
-	}
-	if v := os.Getenv("DISPATCHARR_ORDERING"); v != "" {
-		cfg.Ordering = v
-	}
-	if v := os.Getenv("SKIP_STARTUP_SYNC"); v != "" {
-		cfg.SkipStartupSync = (v == "true" || v == "1")
-	}
-	if v := os.Getenv("ADULT_CONTENT"); v != "" {
-		cfg.AdultContent = strings.ToLower(strings.TrimSpace(v))
+
+	// Content Filtering
+	if v := strings.TrimSpace(os.Getenv("ADULT_CONTENT")); v != "" {
+		cfg.AdultContent = strings.ToLower(v)
 	}
 	if v := os.Getenv("ADULT_GROUP_FILTER"); v != "" {
-		parts := strings.Split(v, ",")
 		var cleaned []string
-		for _, p := range parts {
-			trimmed := strings.ToLower(strings.TrimSpace(p))
-			if trimmed != "" {
+		for _, p := range strings.Split(v, ",") {
+			if trimmed := strings.ToLower(strings.TrimSpace(p)); trimmed != "" {
 				cleaned = append(cleaned, trimmed)
 			}
 		}
@@ -174,126 +142,114 @@ func LoadConfig() *models.Config {
 		}
 	}
 
-	if v := os.Getenv("PORT"); v != "" {
-		if p, err := strconv.Atoi(v); err == nil && p > 0 {
-			cfg.Port = p
-			if !urlEnvSet {
-				cfg.URL = fmt.Sprintf("http://localhost:%d", p)
-			}
-		}
+	// Scheduling & Emby Rate Control
+	if v := strings.TrimSpace(os.Getenv("TZ")); v != "" {
+		cfg.TZ = v
 	}
-	if v := os.Getenv("RETENTION_GRACE_DAYS"); v != "" {
-		if d, err := strconv.Atoi(v); err == nil {
-			cfg.RetentionGraceDays = d
-		}
+	if d, ok := parseDurationEnv("SYNC_INTERVAL", false); ok {
+		cfg.SyncInterval = d
 	}
-	if v := os.Getenv("ATOMIC_DELETE_MAX_ITEMS"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
-			cfg.AtomicDeleteMaxItems = n
-		}
+	if v := strings.TrimSpace(os.Getenv("SYNC_CRON")); v != "" {
+		cfg.SyncCron = v
 	}
-	if v := os.Getenv("ATOMIC_DELETE_MAX_PCT"); v != "" {
-		if p, err := strconv.ParseFloat(v, 64); err == nil && p >= 0 {
-			cfg.AtomicDeleteMaxPct = p
-		}
+	if v, ok := parseBoolEnv("SKIP_STARTUP_SYNC"); ok {
+		cfg.SkipStartupSync = v
 	}
-	if v := os.Getenv("ATOMIC_DELETE_DAILY_CAP"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
-			cfg.AtomicDeleteDailyCap = n
-		}
+	if d, ok := parseDurationEnv("RECONCILE_INTERVAL", false); ok {
+		cfg.ReconcileInterval = d
 	}
-	if v := os.Getenv("MASS_DELETE_GUARDRAIL_PCT"); v != "" {
+	if v := strings.TrimSpace(os.Getenv("RECONCILE_CRON")); v != "" {
+		cfg.ReconcileCron = v
+	}
+	if v := strings.TrimSpace(os.Getenv("EMBY_URL")); v != "" {
+		cfg.EmbyURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("EMBY_API_KEY")); v != "" {
+		cfg.EmbyAPIKey = v
+	}
+	if v := strings.TrimSpace(os.Getenv("EMBY_MEDIA_PATH")); v != "" {
+		cfg.EmbyMediaPath = v
+	}
+	if v := strings.TrimSpace(os.Getenv("EMBY_TV_LIBRARY")); v != "" {
+		cfg.EmbyTVLibrary = v
+	}
+	if v := strings.TrimSpace(os.Getenv("EMBY_MOVIES_LIBRARY")); v != "" {
+		cfg.EmbyMoviesLibrary = v
+	}
+	if n, ok := parseIntEnv("EMBY_BATCH_SIZE", 1); ok {
+		cfg.EmbyBatchSize = n
+	}
+	if n, ok := parseIntEnv("EMBY_EPISODE_BATCH_SIZE", 1); ok {
+		cfg.EmbyEpisodeBatchSize = n
+	}
+	if d, ok := parseDurationEnv("ACTIVATION_REFRESH_DELAY", true); ok {
+		cfg.ActivationRefreshDelay = d
+	}
+	if n, ok := parseIntEnv("RETENTION_GRACE_DAYS", 0); ok {
+		cfg.RetentionGraceDays = n
+	}
+	if v := strings.TrimSpace(os.Getenv("MASS_DELETE_GUARDRAIL_PCT")); v != "" {
 		if p, err := strconv.ParseFloat(v, 64); err == nil && p > 0 && p <= 100 {
 			cfg.MassDeleteGuardrailPct = p
 		}
 	}
-	if v := os.Getenv("BATCH_SIZE"); v != "" {
-		if b, err := strconv.Atoi(v); err == nil {
-			cfg.BatchSize = b
-		}
-	}
-	if v := os.Getenv("MAX_PROBE_CONCURRENCY"); v != "" {
-		if c, err := strconv.Atoi(v); err == nil && c > 0 {
-			cfg.MaxProbeConcurrency = c
-		}
-	}
-	if v := os.Getenv("PAGE_SIZE"); v != "" {
-		if ps, err := strconv.Atoi(v); err == nil && ps > 0 {
-			cfg.PageSize = ps
-		}
-	}
-	if v := os.Getenv("DISPATCHARR_WORKERS"); v != "" {
-		if dw, err := strconv.Atoi(v); err == nil && dw > 0 {
-			cfg.DispatcharrWorkers = dw
-			cfg.PageWorkers = dw
-		}
-	} else if v := os.Getenv("PAGE_WORKERS"); v != "" {
-		if pw, err := strconv.Atoi(v); err == nil && pw > 0 {
-			cfg.PageWorkers = pw
-			cfg.DispatcharrWorkers = pw
-		}
-	}
-	if v := os.Getenv("EMBY_WORKERS"); v != "" {
-		if ew, err := strconv.Atoi(v); err == nil && ew > 0 {
-			cfg.EmbyWorkers = ew
-		}
-	} else if v := os.Getenv("EMBY_CONCURRENCY"); v != "" {
-		if ew, err := strconv.Atoi(v); err == nil && ew > 0 {
-			cfg.EmbyWorkers = ew
-		}
-	}
-	if v := os.Getenv("EMBY_PACE_DELAY"); v != "" {
-		if d, err := time.ParseDuration(v); err == nil {
-			cfg.EmbyPaceDelay = d
-		}
-	}
-	if v := os.Getenv("EMBY_BATCH_SIZE"); v != "" {
-		if bs, err := strconv.Atoi(v); err == nil && bs > 0 {
-			cfg.EmbyBatchSize = bs
-		}
-	}
-	if v := os.Getenv("EMBY_BATCH_IDLE_DELAY"); v != "" {
-		if d, err := time.ParseDuration(v); err == nil {
-			cfg.EmbyBatchIdleDelay = d
-		}
-	}
-	if v := os.Getenv("SYNC_INTERVAL"); v != "" {
-		if d, err := time.ParseDuration(v); err == nil {
-			cfg.SyncInterval = d
-		}
-	}
-	if v := os.Getenv("RECONCILE_INTERVAL"); v != "" {
-		if d, err := time.ParseDuration(v); err == nil {
-			cfg.ReconcileInterval = d
-		}
-	} else if v := os.Getenv("RECONCILER_INTERVAL"); v != "" {
-		if d, err := time.ParseDuration(v); err == nil {
-			cfg.ReconcileInterval = d
-		}
-	}
-	if v := os.Getenv("CIRCUIT_BREAKER_ENABLED"); v != "" {
-		cfg.CircuitBreakerEnabled = (v == "true" || v == "1")
-	}
-	if v := os.Getenv("ENABLE_NFO"); v != "" {
-		cfg.EnableNFO = (v == "true" || v == "1")
-	} else if v := os.Getenv("GENERATE_NFO"); v != "" {
-		cfg.EnableNFO = (v == "true" || v == "1")
-	}
-	if v := os.Getenv("ACTIVATION_REFRESH_DELAY"); v != "" {
-		if d, err := time.ParseDuration(v); err == nil {
-			cfg.ActivationRefreshDelay = d
-		} else if sec, err := strconv.Atoi(v); err == nil && sec >= 0 {
-			cfg.ActivationRefreshDelay = time.Duration(sec) * time.Second
-		}
+	if v, ok := parseBoolEnv("CIRCUIT_BREAKER_ENABLED"); ok {
+		cfg.CircuitBreakerEnabled = v
 	}
 
-	// Clean output directory path
+	// Series Drip Auto-Activation & Episode Updates
+	if n, ok := parseIntEnv("AUTO_ACTIVATE_DAILY_LIMIT", 0); ok {
+		cfg.AutoActivateDailyLimit = n
+	}
+	if n, ok := parseIntEnv("AUTO_ACTIVATE_BATCH_SIZE", 1); ok {
+		cfg.AutoActivateBatchSize = n
+	}
+	if d, ok := parseDurationEnv("AUTO_ACTIVATE_INTERVAL", false); ok {
+		cfg.AutoActivateInterval = d
+	}
+	if v := strings.ToLower(strings.TrimSpace(os.Getenv("AUTO_ACTIVATE_ORDER"))); v != "" {
+		switch v {
+		case "recent", "rating", "alphabetical":
+			cfg.AutoActivateOrder = v
+		}
+	}
+	if d, ok := parseDurationEnv("AUTO_ACTIVATE_PACE_DELAY", true); ok {
+		cfg.AutoActivatePaceDelay = d
+	}
+	if d, ok := parseDurationEnv("AUTO_ACTIVATE_COOLDOWN", true); ok {
+		cfg.AutoActivateCooldown = d
+	}
+	if v, ok := parseBoolEnv("AUTO_ACTIVATE_PAUSE_ON_PLAYBACK"); ok {
+		cfg.AutoActivatePauseOnPlayback = v
+	}
+	if d, ok := parseDurationEnv("SERIES_FALLBACK_REFRESH_INTERVAL", true); ok {
+		cfg.SeriesFallbackRefreshInterval = d
+	}
+	if n, ok := parseIntEnv("SERIES_FALLBACK_REFRESH_BATCH", 1); ok {
+		cfg.SeriesFallbackRefreshBatch = n
+	}
+
+	// Emby Stale-Metadata & Failed-Playback Healing
+	if v, ok := parseBoolEnv("EMBY_PLAYBACK_HEAL"); ok {
+		cfg.EmbyPlaybackHeal = v
+	}
+	if d, ok := parseDurationEnv("EMBY_HEAL_COOLDOWN", true); ok {
+		cfg.EmbyHealCooldown = d
+	}
+	if v, ok := parseBoolEnv("EMBY_HARD_PURGE_ON_REPEAT_FAIL"); ok {
+		cfg.EmbyHardPurgeOnRepeatFail = v
+	}
+
+	// Normalize paths & URLs
 	if absDir, err := filepath.Abs(cfg.OutputDir); err == nil {
 		cfg.OutputDir = absDir
 	}
+	cfg.XCURL = strings.TrimRight(cfg.XCURL, "/")
+	cfg.XCPlaybackURL = strings.TrimRight(cfg.XCPlaybackURL, "/")
+	cfg.SkimmarrURL = strings.TrimRight(cfg.SkimmarrURL, "/")
+	cfg.EmbyURL = strings.TrimRight(cfg.EmbyURL, "/")
 
-	// Normalize URL: Ensure port is appended if missing and non-standard (e.g. "http://dp2strm" -> "http://dp2strm:8080")
-	cfg.URL = strings.TrimRight(strings.TrimSpace(cfg.URL), "/")
+	cfg.URL = strings.TrimRight(cfg.URL, "/")
 	if parsed, err := url.Parse(cfg.URL); err == nil && parsed.Host != "" {
 		if parsed.Port() == "" && cfg.Port != 80 && cfg.Port != 443 {
 			if !strings.Contains(parsed.Host, ":") {
@@ -304,4 +260,91 @@ func LoadConfig() *models.Config {
 	}
 
 	return cfg
+}
+
+var deprecatedEnvReplacements = []struct {
+	name string
+	hint string
+}{
+	{"DISPATCHARR_URL", "use XC_URL instead"},
+	{"DISPATCHARR_API_KEY", "no longer required in XC-only mode (remove)"},
+	{"DISPATCHARR_XC_USER", "use XC_USER instead"},
+	{"DISPATCHARR_XC_PASSWORD", "use XC_PASSWORD instead"},
+	{"STREAMCACHE_URL", "use SKIMMARR_URL instead (leave empty when using Dispatcharr + Skimmarr plugin)"},
+	{"STREAMCACHE_DISPATCHARR_URL", "use XC_PLAYBACK_URL instead"},
+	{"FETCH_AHEAD_COUNT", "use PREHYDRATE_COUNT instead"},
+	{"PREFETCH_COUNT", "use PREHYDRATE_COUNT instead"},
+	{"PREFETCH_DELAY", "removed (Skimmarr handles completion-gated prehydration via next_url)"},
+	{"ENABLE_NFO", "removed (Emby scrapes TMDB/TVDB directly; only the activation S01E01 NFO is kept)"},
+	{"GENERATE_NFO", "removed (Emby scrapes TMDB/TVDB directly)"},
+	{"ACTIVE_SERIES_REFRESH_INTERVAL", "replaced by XC last_modified diffing (optional SERIES_FALLBACK_REFRESH_INTERVAL)"},
+	{"DISPATCHARR_WORKERS", "removed in XC-only mode"},
+	{"PAGE_WORKERS", "removed in XC-only mode"},
+	{"PAGE_SIZE", "removed in XC-only mode"},
+	{"DISPATCHARR_ORDERING", "removed in XC-only mode"},
+	{"BATCH_SIZE", "removed (use --batch-size CLI flag for single-pass limits or AUTO_ACTIVATE_DAILY_LIMIT for gradual series growth)"},
+	{"EMBY_PACE_DELAY", "removed (Emby pacing is governed by EMBY_BATCH_SIZE / EMBY_EPISODE_BATCH_SIZE and scan completion)"},
+	{"EMBY_BATCH_IDLE_DELAY", "removed"},
+}
+
+// DetectDeprecatedEnvVars returns warning messages for any legacy v1 environment variables currently set.
+func DetectDeprecatedEnvVars() []string {
+	var warnings []string
+	for _, item := range deprecatedEnvReplacements {
+		if strings.TrimSpace(os.Getenv(item.name)) != "" {
+			warnings = append(warnings, fmt.Sprintf("[Config] WARNING: Deprecated v1 env var %s is ignored in v2; %s.", item.name, item.hint))
+		}
+	}
+	return warnings
+}
+
+// WarnDeprecatedEnvVars logs clear warnings for any legacy v1 environment variables present in the process environment.
+func WarnDeprecatedEnvVars() {
+	for _, w := range DetectDeprecatedEnvVars() {
+		log.Println(w)
+	}
+}
+
+func parseBoolEnv(name string) (bool, bool) {
+	raw, ok := os.LookupEnv(name)
+	if !ok {
+		return false, false
+	}
+	v := strings.ToLower(strings.TrimSpace(raw))
+	if v == "" {
+		return false, false
+	}
+	return v == "true" || v == "1" || v == "yes" || v == "enabled", true
+}
+
+func parseIntEnv(name string, minVal int) (int, bool) {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return 0, false
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < minVal {
+		return 0, false
+	}
+	return n, true
+}
+
+func parseDurationEnv(name string, allowZero bool) (time.Duration, bool) {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return 0, false
+	}
+	if d, err := time.ParseDuration(raw); err == nil {
+		if d > 0 || (allowZero && d == 0) {
+			return d, true
+		}
+		return 0, false
+	}
+	if sec, err := strconv.Atoi(raw); err == nil {
+		d := time.Duration(sec) * time.Second
+		if d > 0 || (allowZero && d == 0) {
+			return d, true
+		}
+	}
+	return 0, false
 }

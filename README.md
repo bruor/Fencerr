@@ -1,250 +1,113 @@
-# dp2strm - Dispatcharr to STRM Bridge, Emby Ingestion Controller & Streamcache Proxy Router
+# Fencerr (`dp2strm` v2)
 
-[![Go Version](https://img.shields.io/badge/Go-1.22+-00ADD8?style=flat&logo=go)](https://golang.org)
-[![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Docker](https://img.shields.io/badge/Docker-Ready-2496ED?style=flat&logo=docker)](Dockerfile)
-
-`dp2strm` is a high-performance, cloud-native Go application designed to bridge [Dispatcharr](https://github.com/dispatcharr) with [Emby](https://emby.media) and [streamcache](https://github.com/bruor/streamcache).
-
-Rather than simply dumping tens of thousands of `.strm` files onto disk and overwhelming your media server, `dp2strm` acts as a complete **ingestion rate controller, playback router, and cache orchestrator**:
-
-1. **Active Emby Ingestion Rate Control**: Paces large library ingestions into controlled micro-batches, actively monitors Emby's scheduled task status until idle, logs real-time dynamic completion ETAs, and implements reference-counted **VIP On-Demand Playback** that immediately aborts background library scans when a user starts watching.
-2. **Deep [streamcache](https://github.com/bruor/streamcache) Integration**: Routes stream playback through `streamcache`, hides upstream IPTV credentials from `.strm` files on disk, and employs a boundary-aware **predictive fetch-ahead engine ("Tap & Bail")** to pre-warm upcoming episodes in the cache while watching.
-3. **Lazy On-Demand Catalog Activation**: Uses a two-pass architecture (Pass 1 lightweight placeholder shells ➔ Pass 2 on-demand background hydration upon playback) to slash initial API and disk overhead by 95%+.
-
-`dp2strm` operates strictly as a metadata coordinator and high-speed HTTP `302 Found` redirect handler—it **does not buffer, transcode, or proxy media bytes**.
+Fencerr is a lightweight, high-performance **XC-first** VOD and TV series `.strm` bridge written in Go (`CGO_ENABLED=0`) with embedded SQLite state (`fencerr.db`). It exposes huge Xtream Codes (XC) or Dispatcharr VOD libraries to **Emby** immediately without hammering your provider or crashing Emby's metadata indexer.
 
 ---
 
-## ✨ Key Capabilities & Architecture
+## Core Architecture (v2 XC-First)
 
-### 🚦 Emby Library Ingestion Rate Control & Scan Orchestration
-- **Universal TaskManager Batch Synchronization & Dynamic ETA**:
-  - Ingesting 20,000–50,000+ titles at once causes Emby to peg CPU at 100% and lock its SQLite database.
-  - `dp2strm` stages updates into micro-batches (`EMBY_BATCH_SIZE=25`), triggers Emby's `Scan media library` scheduled task, and halts the worker queue until Emby reports **100% Idle** before releasing the next batch.
-  - Logs real-time overall progress (`Processed/Total [%]`, remaining batches) and calculates dynamic completion ETAs based on rolling average scan durations.
-- **⭐ VIP On-Demand User Playback (Priority 100)**:
-  - When a user presses Play on an unactivated title, `dp2strm` acquires a reference-counted VIP lock.
-  - Any active global background library scan is aborted instantly via `DELETE /ScheduledTasks/Running/{Id}`, pausing background worker queues so Emby can index and stream the user's item with zero lag.
-  - Concurrent user activations stack safely using reference counting.
-- **Zero-Config Emby Library Auto-Discovery**:
-  - Automatically queries Emby's VirtualFolders API on startup to detect TV and Movies library IDs, mount locations, and `RealtimeMonitor` status. Supports multi-library environments with optional name overrides (`EMBY_TV_LIBRARY`, `EMBY_MOVIES_LIBRARY`).
-- **Targeted Online Provider ID Refresh (`POST /Items/{Id}/Refresh`)**:
-  - Refreshes series and movies directly via TMDB/IMDb IDs (`AnyProviderIdEquals=tmdb.XXXXX`), rescanning only that specific item's directory in `<1s` without running global library scans.
-
-### 🛡️ Native `streamcache` Integration & Predictive Cache Warming
-- **Transparent Streamcache URL Rewriting**:
-  - Natively rewrites Dispatcharr content URLs to [streamcache](https://github.com/bruor/streamcache) endpoints (`<STREAMCACHE_URL>/stream?url=<escaped_target>`).
-  - Completely obfuscates upstream subscriber credentials from `.strm` files on disk and player access logs.
-  - Supports external address overrides (`STREAMCACHE_DISPATCHARR_URL`) when internal Docker network hostnames differ from external reverse proxies.
-- **Predictive Fetch-Ahead Engine ("Tap & Bail")**:
-  - Configured via `FETCH_AHEAD_COUNT` (e.g. 1–2 episodes) and `PREFETCH_DELAY` (default: `5m`).
-  - When a user plays an episode, `dp2strm` waits until playback has been stable for `PREFETCH_DELAY` before sequentially firing lightweight background requests directly to `streamcache` to warm the upcoming episodes.
-  - **Boundary & Variant Aware**: Discovers valid sequential episodes in SQLite, rolls across season boundaries seamlessly (`S01E10` ➔ `S02E01`), matches the user's active playback quality variant (e.g. 4K vs 1080p Base) with fallback, and halts cleanly at season/series finales.
-
-### 🎬 Lazy On-Demand Catalog Activation (TV & Movies)
-- **On-Demand TV Series Activation Lifecycle (`Season 01/S01E01`)**:
-  - **Pass 1 (Lightweight Initial Sync)**: Generates artwork and `Season 01/Show Name - S01E01.strm` accompanied by an instructional NFO (`⚡ Play to Activate Series` with `<watched>false</watched>`, `<playcount>0</playcount>`, `<runtime>1</runtime>`). Series cleanly displays as **Unplayed** in Emby and renders in the **Next Up** rail on the home screen!
-  - **Pass 2 (Instant Playback Handshake)**: Clicking Play on Episode 1 writes all series episodes to disk and issues an instant **HTTP 302 Found** redirect in `<1 second` directly to the real video stream. For shows starting at Season 2+, an embedded video bumper (`activated.mp4`) is streamed to prevent watch history mismatches.
-  - **Asynchronous Session-Aware Metadata Sync**: A background worker holds the VIP lock, prunes temporary instruction NFOs, verifies active playback sessions in Emby (`GET /Sessions`, configurable timeout `ACTIVATION_REFRESH_DELAY=10s`), and triggers a targeted metadata refresh (`POST /Items/{Id}/Refresh?ReplaceAllMetadata=true`) that cleanly updates episode titles without interrupting playback.
-- **On-Demand Movie Quality Activation**:
-  - **Pass 1**: Generates initial `Movie.strm` base file pointing to `/play/movie/{identifier}` with artwork.
-  - **On Play**: `handleMoviePlay` cancels any running background library scans, resolves backing provider streams via `/api/vod/movies/{id}/providers/`, classifies Base 1080p vs 4K tiers, saves variants to SQLite, writes secondary `Movie - 4K.strm` files to disk for Emby's version dropdown, and marks movie active in `movie_state`.
-  - **Subsequent Passes**: Scheduled sync passes re-verify and update all quality variant `.strm` files (`Movie.strm`, `Movie - 4K.strm`) on disk.
-
-### 🧠 Resilient Fingerprinting, Self-Healing & State Engine
-- **Resilient External ID Routing (`tmdb:` / `imdb:`)**:
-  - `.strm` files output resilient, permanent external ID URLs (`/play/movie/tmdb:1739639`, `/play/series/tmdb:218510/1/1`, or `/play/movie/imdb:tt36615831`), falling back to numeric Dispatcharr IDs only for unindexed media.
-- **Content Fingerprint Healing & Upstream ID Supersede**:
-  - Automatically matches streams across upstream provider drop/re-add cycles using content fingerprints (`TMDB ID` or `Title + Year`).
-  - When Dispatcharr issues a new internal ID for previously indexed content, `dp2strm` transfers user activation/watch state, updates SQLite, immediately purges the old obsolete directory on disk (`os.RemoveAll`), and bypasses the 7-day retention grace period.
-- **Immediate Obsolete Folder Pruning on Metadata Upgrade**:
-  - Distinguishes between true content deletions (safely buffered by `RETENTION_GRACE_DAYS=7`) vs in-place metadata/folder upgrades (e.g. `Movie (Year)` ➔ `Movie (Year) [tmdbid=12345]`). Old un-tagged legacy folders are pruned from disk immediately, eliminating duplicate entries in Emby.
-- **In-Place STRM URL Reconciliation Fast-Path**:
-  - When `.strm` files on disk require internal URL updates (e.g. upgrading from numeric ID to `tmdb:`), `dp2strm` rewrites the file in-place and preserves its original modification timestamp (`os.Chtimes`), bypassing Emby library scans.
-- **Pure-Go SQLite State Engine (`modernc.org/sqlite`)**:
-  - 100% CGO-free, single static Alpine binary compatible. Stores state in `/data/db/dp2strm.db` using WAL mode (`series_state`, `movie_state`, `sync_queue`, `stream_variants`).
-- **Dynamic Shared-Pool Batching with Budget Rollover (`BATCH_SIZE`)**:
-  - Limits total newly created media files per sync run, automatically splitting 50/50 between Movies and Series with unused quota rollover.
-- **Duplicate Year & Clean NFO Title Sanitization**:
-  - Strips trailing release year from NFO `<title>` and `<originaltitle>` XML tags, preventing Emby from duplicating the release year in its UI.
-  - Automatically collapses duplicate consecutive year tags (e.g., `Yahoo+ (2022) (2022)` ➔ `Yahoo+ (2022)`) across all folders and filenames.
-- **Timezone-Aware Cron Scheduler**:
-  - Native 5-field cron scheduling (`SYNC_CRON="0 3 * * *"`) and IANA timezone awareness (`TZ="America/New_York"`).
+1. **Pure Xtream Codes Catalog & Playback (Zero Admin API Key Required):**
+   - Fetches movies and series directly from any XC-compatible endpoint (`player_api.php`) using `XC_URL`, `XC_USER`, and `XC_PASSWORD` (no Dispatcharr Admin API key or pagination scraping needed).
+   - Emits extensionless Emby `.strm` links pointing to Fencerr's local HTTP `302 Found` redirect router (`/play/movie/...`, `/play/series/...`).
+   - Supports **two deployment topologies** natively:
+     - **Topology A (Dispatcharr + Skimmarr Plugin):** Point `XC_URL` at Dispatcharr and leave `SKIMMARR_URL` empty. Fencerr issues `302` redirects to Dispatcharr's XC endpoints (`/movie/...`, `/series/...`), and the Skimmarr plugin inside Dispatcharr tracks users/sessions and handles provider failover.
+     - **Topology B (Direct XC + Standalone Skimmarr):** Point `XC_URL` at your XC provider and set `SKIMMARR_URL=http://skimmarr:8080`. Fencerr wraps redirects to `<SKIMMARR_URL>/stream?url=<escaped_xc_url>&user=<XC_USER>&next_url=...` with sequential episode prehydration (`PREHYDRATE_COUNT`).
+2. **Zero-Bloat Disk Output & Friendly Series Activation:**
+   - **No content NFOs or downloaded artwork:** Emby scrapes posters, fanart, and metadata directly via `[tmdbid=...]` folder IDs.
+   - **Two-Pass Series Activation:** Newly discovered TV series initially get a lightweight `Season 01 / <Show> - S01E01.strm` placeholder and a temporary S01E01 instruction `.nfo` titled **`▶ Play Episode 1 to Load Full Series`**. Playing Episode 1 (or any auto-activated show) immediately resolves all episodes, removes the placeholder NFO, and writes real season `.strm` files.
+3. **Gradual Drip Series Auto-Activation:**
+   - Optionally configure `AUTO_ACTIVATE_DAILY_LIMIT` and `AUTO_ACTIVATE_BATCH_SIZE` so Fencerr steadily activates queued unactivated shows over time (`recent`, `rating`, or `alphabetical`) while pausing automatically during active Emby playback (`AUTO_ACTIVATE_PAUSE_ON_PLAYBACK=true`) and backing off for 7 days on upstream 0-episode shows.
+4. **Upstream `last_modified` Episode Diffing (+ Companion Dispatcharr Plugin):**
+   - Tracks upstream `last_modified` per series to only call `get_series_info` when a series updates, with a built-in **24-hour TTL recheck guard** for Dispatcharr's episode cache and an optional `SERIES_FALLBACK_REFRESH_INTERVAL`.
+   - Includes a standalone **Dispatcharr Companion Plugin** in [`integrations/dispatcharr/`](integrations/dispatcharr/README.md) (`Fencerr-<version>.zip`) that exposes real upstream `last_modified` timestamps on Dispatcharr's XC endpoints and triggers immediate episode refreshes inside Dispatcharr when upstream series update.
+5. **Two-Layer Emby Stale-Metadata & Playback Self-Healing:**
+   - **Layer 1 (Proactive):** Touches `.strm` mtimes and notifies Emby (`Modified` + targeted `FullRefresh`) when an existing movie/episode stream URL or container extension shifts upstream, and verifies after activation that Emby cleared placeholder metadata / bumper durations.
+   - **Layer 2 (Reactive):** Watches Emby sessions for ~18 seconds after a non-`HEAD` `/play/` redirect. On quick stalls/failures, refreshes upstream XC URLs, triggers a targeted Emby **Soft Heal** (with per-item cooldown), and optionally performs an opt-in **Hard Purge** on repeat failures (`EMBY_HARD_PURGE_ON_REPEAT_FAIL=true`).
 
 ---
 
-## 🚀 Quick Start with Docker Compose
+## Automatic Upgrade Migration (`dp2strm.db` -> `fencerr.db`)
 
-```yaml
-services:
-  dp2strm:
-    build:
-      context: https://github.com/bruor/dp2strm.git#main
-    container_name: dp2strm
-    restart: unless-stopped
-    # ports:
-    #   - "8080:8080"
-    volumes:
-      - ./strm:/data/strm
-      - ./data:/data/db
-    environment:
-      # Required Dispatcharr Connection
-      - DISPATCHARR_URL=https://your-dispatcharr-server.com
-      - DISPATCHARR_API_KEY=your_dispatcharr_api_key_here
-
-      # Path & Handler Options
-      - OUTPUT_DIR=/data/strm
-      - PORT=8080
-      - URL=http://dp2strm:8080
-
-      # Content Filtering Options
-      - ADULT_CONTENT=disabled # Control adult content: disabled (default) or enabled
-      - ADULT_GROUP_FILTER=18+,adult,porn,xxx,nutflix # Comma-separated content group (category) filters
-
-      # Timezone & Scheduling
-      - TZ=America/Toronto
-      - SYNC_INTERVAL=4h
-      - ACTIVE_SERIES_REFRESH_INTERVAL=4h # Probe interval for activated series upstream episode refresh (Default: 4h)
-      - BATCH_SIZE=100 # Shared budget per run (50% movies / 50% series with rollover)
-      - DISPATCHARR_ORDERING=-created_at # Server-side sorting prioritizing recent updates & additions
-      - PAGE_SIZE=100 # Number of items fetched per API page request (Dispatcharr max: 100)
-      - PAGE_WORKERS=5 # Number of concurrent page fetch workers
-      - MAX_PROBE_CONCURRENCY=5 # Max concurrent movie processing workers
-
-      # Streamcache Integration (Optional)
-      - STREAMCACHE_URL= # e.g. http://streamcache:8080
-      - STREAMCACHE_DISPATCHARR_URL= # Optional override: Dispatcharr URL streamcache should use (e.g. https://dp.example.com)
-      - FETCH_AHEAD_COUNT=0 # Default: 0 (disabled). Set to 1 or 2 when STREAMCACHE_URL is set
-      - PREFETCH_DELAY=5m # Sequential delay before & between next-episode taps (Default: 5m)
-
-      # Retention & Emby Hooks
-      - RETENTION_GRACE_DAYS=7
-      - EMBY_URL=
-      - EMBY_API_KEY=
-```
+Existing v1 deployments upgrade automatically on first v2 startup:
+- If `DB_PATH` is unset and `dp2strm.db` exists beside `fencerr.db` (default `/data/db/fencerr.db` when `/data/db` exists, else `<OUTPUT_DIR>/fencerr.db`), Fencerr checkpoints the WAL cleanly and renames `dp2strm.db` -> `fencerr.db`.
+- v1 tables are migrated in place to the v2 schema (`series_activation` -> `series_state`, preserving `is_activated`; `soft_deleted_items` -> `deleted_at`; `series_episode_targets` -> unified `stream_variants`; dropping legacy artwork/NFO sync columns).
+- **Important:** Legacy v1 `DISPATCHARR_*`, `STREAMCACHE_*`, `ENABLE_NFO`, `GENERATE_NFO`, `PREFETCH_*`, and `BATCH_SIZE` environment variables are ignored in v2 (startup logs explicit replacement hints). Update your `.env` / `docker-compose.yml` to the v2 variables below.
 
 ---
 
-## 🔒 Host Folder Permissions & POSIX ACL Setup Guide
+## Configuration Reference
 
-When mounting a shared host directory into Docker containers, permissions can become tricky if different containers run under different User IDs (e.g. `root`, `appuser`, or `emby` `uid=1000`).
-
-To ensure **any container or host user can read and write files** into the shared folder, follow this guide:
-
-### 1. Pre-Create Media Folders & Configure Host POSIX Default ACLs
-
-Before starting `dp2strm` or configuring Emby, manually pre-create the base output folder along with the `Movies` and `TV Shows` subdirectories on the host (e.g. `./strm` relative to your `docker-compose.yml`, or `/mnt/media/strm_output`), and configure POSIX Default ACLs so that newly created files automatically inherit full read/write permissions for all containers.
-
-```bash
-# Step 1: Create the base folder and required media subdirectories
-# (Run this in the directory where your docker-compose.yml is located)
-mkdir -p ./strm/Movies "./strm/TV Shows"
-
-# Step 2: Ensure permissive permissions on existing directories
-chmod -R 777 ./strm
-
-# Step 3: Set POSIX Default Access Control Lists (ACLs)
-# This forces ALL newly created files and subdirectories to inherit full rwx permissions automatically!
-sudo setfacl -R -d -m g::rwx ./strm
-sudo setfacl -R -d -m m::rwx ./strm
-
-# Step 4: Apply ACLs to existing directories
-sudo setfacl -R -m g::rwx ./strm
-sudo setfacl -R -m m::rwx ./strm
-```
-
-#### **How This Works**:
-- **Automatic Inheritance**: Every new `.strm`, `.nfo`, or `poster.jpg` created by `dp2strm` inherits group `rwx` permissions automatically.
-- **`0666` / `0777` Creation Modes**: `dp2strm` creates files with `0666` mode and directories with `0777` mode so Linux kernel POSIX ACL inheritance works without permission masking.
-
-#### **Adding Folders to Emby**:
-Pre-creating these folders allows you to immediately browse and link them in Emby's library settings before or right after booting `dp2strm`:
-- **New Libraries**: Create a "Movies" library pointing to your mounted `Movies` folder and a "TV Shows" library pointing to your mounted `TV Shows` folder.
-- **Existing Multi-Path Libraries**: If you already have existing Movies or TV libraries with other paths (e.g. local NAS storage), simply open the library settings in Emby, click **Add Folder**, and add the new `Movies` / `TV Shows` path alongside your existing paths.
-- **Mount Path Alignment**: If Emby mounts the folder to a different container path than `dp2strm` (e.g. `dp2strm` uses `/data/strm` while Emby uses `/media/strm`), set `EMBY_MEDIA_PATH=/media/strm` in `dp2strm`'s environment so rescan notifications target the correct Emby container path.
-
----
-
-### 2. Read-Only Protection for Emby (`:ro` Mount)
-
-Even though POSIX ACLs grant `rwx` permissions on disk, you can mount the directory as **Read-Only (`:ro`)** in Emby's container definition:
-
-```yaml
-services:
-  emby:
-    image: emby/embyserver:latest
-    container_name: emby
-    volumes:
-      # Mount as Read-Only (:ro)
-      - /mnt/media/strm_output:/media/strm:ro
-```
-
-#### **Why This is 100% Safe**:
-- **Kernel-Level Read-Only Enforcement**: Docker and the Linux kernel strictly enforce the `:ro` flag at the container boundary.
-- **Protection**: Emby can index, scan, and play `.strm` files freely, but is **100% blocked** from creating, modifying, or deleting any files inside the folder!
-
----
-
-## ⚙️ Environment Variables Reference
-
+### XC Source & Skimmarr Routing
 | Variable | Default | Description |
-| :--- | :--- | :--- |
-| `DISPATCHARR_URL` | `http://localhost:8000` | Base URL of your Dispatcharr server (**Required**) |
-| `DISPATCHARR_API_KEY` | `""` | Dispatcharr API Key (**Required**) |
-| `DISPATCHARR_XC_USER` | `""` | Optional: legacy XC username (not required when using API Key) |
-| `DISPATCHARR_XC_PASSWORD` | `""` | Optional: legacy XC password (not required when using API Key) |
-| `OUTPUT_DIR` | `/data/strm` | Target container path for generated `.strm` tree |
-| `PORT` | `8080` | Port for the embedded HTTP 302 redirect handler |
-| `URL` | `http://localhost:8080` | Public URL accessible by Emby players |
-| `SYNC_INTERVAL` | `4h` | Background catalog staging interval (`4h`, `1h`, `0` for single run) |
-| `SYNC_CRON` | `""` | Optional 5-field cron schedule expression (e.g., `0 */4 * * *`) |
-| `RECONCILE_INTERVAL` | `24h` | Daily deep disk reconciliation janitor interval (Default: `24h`) |
-| `RECONCILE_CRON` | `""` | Optional 5-field cron expression for reconciler (e.g., `0 3 * * *`) |
-| `ACTIVE_SERIES_REFRESH_INTERVAL` | `4h` | Upstream probe interval for activated series episode updates (`4h`, `2h`, `0` to disable) |
-| `DISPATCHARR_WORKERS` | `1` | Number of concurrent workers staging from Dispatcharr |
-| `EMBY_WORKERS` | `1` | Number of concurrent workers processing queue tasks & Emby updates |
-| `EMBY_BATCH_SIZE` | `25` | Micro-batch size of newly written media files before triggering Emby scan |
-| `EMBY_PACE_DELAY` | `100ms` | Delay between items processed by Emby workers to keep CPU cool |
-| `PAGE_SIZE` | `100` | Number of items fetched per API page request |
-| `MAX_PROBE_CONCURRENCY` | `5` | Maximum parallel worker goroutines per page |
-| `ENABLE_NFO` | `false` | Enable local NFO metadata generation for actual content (`false` = disabled by default so Emby scrapes TMDB/TVDB directly; synthetic `S01E01` instructions NFO is always generated for unactivated shows) |
-| `ACTIVATION_REFRESH_DELAY` | `10s` | Maximum wait duration for active Emby playback session verification before triggering targeted metadata refresh (Default: `10s`) |
-| `STREAMCACHE_URL` | `""` | Optional `streamcache` service URL (e.g. `http://streamcache:8080`) |
-| `STREAMCACHE_DISPATCHARR_URL` | `""` | Optional override for Dispatcharr URL passed to `streamcache` (e.g. `https://dp.example.com` when internal Docker URL differs) |
-| `FETCH_AHEAD_COUNT` | `0` | Number of upcoming TV episodes to pre-fetch for cache warming (default `0` = disabled) |
-| `PREFETCH_DELAY` | `5m` | Sequential delay before and between upcoming episode pre-fetch taps (e.g. `5m`, `300s`) |
-| `RETENTION_GRACE_DAYS` | `7` | Days to buffer deleted content before purging from disk |
-| `TZ` | `UTC` | IANA timezone for cron evaluation (e.g., `America/New_York`) |
-| `SKIP_STARTUP_SYNC` | `false` | Set to `true` to skip initial staging pass on container startup |
-| `BATCH_SIZE` | `0` | Shared batch creation limit per run (`0` = Unlimited) |
-| `DISPATCHARR_ORDERING` | `-created_at` | Server-side ordering parameter for Dispatcharr VOD endpoints |
-| `ADULT_CONTENT` | `disabled` | Control adult content filtering: `disabled` (default, skips and purges adult items) or `enabled` |
-| `ADULT_GROUP_FILTER` | `18+,adult,porn,xxx,nutflix` | Comma-separated list of substring filters matched against content categories / groups |
-| `EMBY_URL` | `""` | Optional Emby server URL for library refresh hooks |
-| `EMBY_API_KEY` | `""` | Optional Emby API key |
-| `EMBY_MEDIA_PATH` | `""` | Optional override: internal Emby mount path for `.strm` media folder |
-| `EMBY_TV_LIBRARY` | `""` | Optional override: library name if multiple TV libraries exist (e.g. `"TV shows"`) |
-| `EMBY_MOVIES_LIBRARY` | `""` | Optional override: library name if multiple Movie libraries exist (e.g. `"Movies"`) |
+| :--- | :---: | :--- |
+| `XC_URL` | `""` | Base URL of your Dispatcharr or XC provider (e.g. `http://dispatcharr:9191`). |
+| `XC_USER` | `""` | XC username (automatically redacted in logs). |
+| `XC_PASSWORD` | `""` | XC password (automatically redacted in logs). |
+| `XC_PLAYBACK_URL` | `""` | Optional override base URL for emitted media playback URLs (defaults to `XC_URL`). |
+| `XC_FETCH_BY_CATEGORY` | `false` | Fetch catalog category-by-category instead of monolithic unfiltered XC calls. |
+| `XC_STRIP_LANGUAGE_TAGS` | `true` | Strip language prefixes/tags (e.g. `[EN]`, `EN -`) while cleaning titles. |
+| `SKIMMARR_URL` | `""` | Optional standalone Skimmarr URL (e.g. `http://skimmarr:8080`). Leave empty for Topology A. |
+| `PREHYDRATE_COUNT` | `1` (if `SKIMMARR_URL` set, else `0`) | Number of upcoming episodes attached as `&next_url=` for Skimmarr prehydration. |
+
+### Paths, Proxy & Security
+| Variable | Default | Description |
+| :--- | :---: | :--- |
+| `OUTPUT_DIR` | `/data/strm` | Root folder containing `Movies/` and `TV Shows/`. |
+| `DB_PATH` | `/data/db/fencerr.db` (if `/data/db` exists, else `<OUTPUT_DIR>/fencerr.db`) | SQLite database path. Automatically migrates sibling `dp2strm.db`. |
+| `PORT` | `8080` | HTTP playback proxy listen port. |
+| `URL` | `http://localhost:<PORT>` | Base URL written into `.strm` files pointing back to Fencerr. |
+| `ADMIN_TOKEN` | `""` | Optional bearer / `X-Admin-Token` secret protecting `/sync`, `/stage`, `/status`, `/debug/*`. |
+
+### Scheduling, Content Filtering & Retention
+| Variable | Default | Description |
+| :--- | :---: | :--- |
+| `TZ` | `UTC` | IANA timezone (e.g. `America/Toronto`). |
+| `SYNC_INTERVAL` | `4h` | Interval between catalog staging passes (ignored if `SYNC_CRON` is valid). |
+| `SYNC_CRON` | `""` | Optional 5-field cron expression (e.g. `0 */4 * * *`). |
+| `SKIP_STARTUP_SYNC` | `false` | Skip the initial staging pass on startup. |
+| `RECONCILE_INTERVAL` | `24h` | Disk state & grace-period purge interval (ignored if `RECONCILE_CRON` is valid). |
+| `RECONCILE_CRON` | `""` | Optional cron expression for disk reconciliation. |
+| `ADULT_CONTENT` | `disabled` | Set to `enabled` to allow adult items and adult categories. |
+| `ADULT_GROUP_FILTER` | `18+,adult,porn,xxx,nutflix` | Comma-separated case-insensitive substrings filtered when adult content is disabled. |
+| `RETENTION_GRACE_DAYS` | `7` | Grace period in days before disappeared upstream titles are purged from disk (`0` prunes immediately). |
+| `MASS_DELETE_GUARDRAIL_PCT` | `25` | Aborts mass deletion if removed items exceed this percentage of the catalog. |
+| `CIRCUIT_BREAKER_ENABLED` | `true` | Halts current XC pass cleanly on HTTP `429`. |
+
+### Emby Integration, Drip Activation & Self-Healing
+| Variable | Default | Description |
+| :--- | :---: | :--- |
+| `EMBY_URL` | `""` | Emby server base URL (e.g. `http://emby:8096`). |
+| `EMBY_API_KEY` | `""` | Emby API key for targeted scans, active-playback checks, and healing. |
+| `EMBY_MEDIA_PATH` | `""` | Path prefix as seen by Emby if different from `OUTPUT_DIR` (for `Modified` notifications). |
+| `EMBY_TV_LIBRARY` | `""` | Optional TV library name override. |
+| `EMBY_MOVIES_LIBRARY` | `""` | Optional Movies library name override. |
+| `EMBY_BATCH_SIZE` | `25` | New Pass-1 items flushed per coordinated Emby library scan. |
+| `EMBY_EPISODE_BATCH_SIZE` | `150` | New episode `.strm` files flushed per Emby scan (for drip / bulk episode updates). |
+| `ACTIVATION_REFRESH_DELAY` | `10s` | Delay after episode activation before targeted Emby series refresh runs. |
+| `AUTO_ACTIVATE_DAILY_LIMIT` | `0` | Max series auto-activated per 24h (`0` = disabled; play-to-activate only). |
+| `AUTO_ACTIVATE_BATCH_SIZE` | `5` | Max series queued per drip tick. |
+| `AUTO_ACTIVATE_INTERVAL` | `1h` | Interval between drip candidate evaluations. |
+| `AUTO_ACTIVATE_ORDER` | `recent` | Drip ordering: `recent`, `rating`, or `alphabetical`. |
+| `AUTO_ACTIVATE_PACE_DELAY` | `5s` | Delay between consecutive auto-activation `get_series_info` fetches. |
+| `AUTO_ACTIVATE_COOLDOWN` | `30s` | Delay after a drip scan finishes before triggering the next one. |
+| `AUTO_ACTIVATE_PAUSE_ON_PLAYBACK` | `true` | Defer drip auto-activation batches when Emby reports an active playback session. |
+| `SERIES_FALLBACK_REFRESH_INTERVAL` | `0` | Optional rolling fallback refresh interval for activated series (`0` = rely on `last_modified`). |
+| `SERIES_FALLBACK_REFRESH_BATCH` | `25` | Max activated series checked per rolling fallback tick. |
+| `EMBY_PLAYBACK_HEAL` | `true` | Enable Layer 2 playback failure monitoring & automated Soft Heal. |
+| `EMBY_HEAL_COOLDOWN` | `10m` | Minimum cooldown between heals for the same movie/episode. |
+| `EMBY_HARD_PURGE_ON_REPEAT_FAIL` | `false` | Opt-in: unlink & re-add `.strm` if consecutive failures persist despite valid upstream probing. |
 
 ---
 
-## 🏗️ Building from Source
+## Development & Verification
 
 ```bash
-# 1. Clone repository
-git clone https://github.com/bruor/dp2strm.git
-cd dp2strm
+# Run full Go test suite with race detector
+go test -v -race ./...
 
-# 2. Build static Go binary
-go build -o bin/dp2strm ./cmd/dp2strm
+# Build static CGO-free binary
+CGO_ENABLED=0 go build -o fencerr ./cmd/dp2strm
 
-# 3. Run single sync pass
-./bin/dp2strm --sync-once
+# Run Dispatcharr companion plugin tests
+cd integrations/dispatcharr && python3 -m unittest discover -s tests -v
 ```
-
----
-
-## 📄 License
-
-This project is licensed under the MIT License.

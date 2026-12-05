@@ -1,0 +1,282 @@
+package emby
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"dp2strm/pkg/models"
+)
+
+func TestHealerProactiveInvalidationAndActivationVerify(t *testing.T) {
+	tempDir := t.TempDir()
+	strmPath := filepath.Join(tempDir, "Movies", "The Thing (1982) [tmdbid=1091]", "The Thing (1982).strm")
+	if err := os.MkdirAll(filepath.Dir(strmPath), 0777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(strmPath, []byte("http://localhost:8080/play/movie/tmdb:1091"), 0666); err != nil {
+		t.Fatal(err)
+	}
+	past := time.Now().Add(-2 * time.Hour).Truncate(time.Second)
+	_ = os.Chtimes(strmPath, past, past)
+
+	var mu sync.Mutex
+	var refreshedIDs []string
+	var mediaUpdateTypes []string
+
+	mockEmby := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/Items" && r.URL.Query().Get("AnyProviderIdEquals") == "tmdb.1091":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Items": []map[string]any{{"Id": "mv-1091", "Path": filepath.Dir(strmPath)}},
+			})
+		case r.URL.Path == "/Library/Media/Updated":
+			body, _ := io.ReadAll(r.Body)
+			var payload struct {
+				Updates []struct {
+					UpdateType string `json:"UpdateType"`
+				} `json:"Updates"`
+			}
+			_ = json.Unmarshal(body, &payload)
+			mu.Lock()
+			for _, u := range payload.Updates {
+				mediaUpdateTypes = append(mediaUpdateTypes, u.UpdateType)
+			}
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		case r.URL.Path == "/Shows/ser-1/Episodes":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Items": []map[string]any{
+					{
+						"Id":                "ep-1",
+						"Name":              "▶ Play Episode 1 to Load Full Series",
+						"ParentIndexNumber": 1,
+						"IndexNumber":       1,
+						"RunTimeTicks":      int64(50_000_000), // 5s bumper residue
+					},
+					{
+						"Id":                "ep-2",
+						"Name":              "Episode 2",
+						"ParentIndexNumber": 1,
+						"IndexNumber":       2,
+						"RunTimeTicks":      int64(2700 * 10_000_000),
+					},
+				},
+			})
+		case r.Method == http.MethodPost && len(r.URL.Path) > 8 && r.URL.Path[len(r.URL.Path)-8:] == "/Refresh":
+			parts := filepath.SplitList(r.URL.Path)
+			_ = parts
+			mu.Lock()
+			refreshedIDs = append(refreshedIDs, r.URL.Path)
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockEmby.Close()
+
+	cfg := &models.Config{
+		EmbyURL:          mockEmby.URL,
+		EmbyAPIKey:       "key",
+		EmbyMediaPath:    tempDir,
+		EmbyPlaybackHeal: true,
+		EmbyHealCooldown: 10 * time.Minute,
+	}
+	client := NewClient(cfg)
+	healer := NewHealer(client, cfg, nil, nil)
+
+	if err := healer.InvalidateItem(context.Background(), "movie", "1091", "", "The Thing", "The Thing (1982) [tmdbid=1091]", 0, 0, strmPath); err != nil {
+		t.Fatalf("InvalidateItem failed: %v", err)
+	}
+
+	info, _ := os.Stat(strmPath)
+	if info.ModTime().Unix() <= past.Unix() {
+		t.Errorf("expected mtime to be bumped on InvalidateItem, still %v", info.ModTime())
+	}
+
+	healer.VerifyActivationMetadata(context.Background(), "ser-1")
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(mediaUpdateTypes) != 1 || mediaUpdateTypes[0] != "Modified" {
+		t.Errorf("expected Modified update, got %v", mediaUpdateTypes)
+	}
+	if len(refreshedIDs) != 2 || refreshedIDs[0] != "/Items/mv-1091/Refresh" || refreshedIDs[1] != "/Items/ep-1/Refresh" {
+		t.Errorf("unexpected refreshed paths: %v", refreshedIDs)
+	}
+}
+
+func TestHealerHealthyPlaybackVsSoftHealVsCooldownVsHardPurge(t *testing.T) {
+	tempDir := t.TempDir()
+	strmPath := filepath.Join(tempDir, "Movies", "Matrix (1999) [tmdbid=603]", "Matrix (1999).strm")
+	if err := os.MkdirAll(filepath.Dir(strmPath), 0777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(strmPath, []byte("http://localhost:8080/play/movie/tmdb:603"), 0666); err != nil {
+		t.Fatal(err)
+	}
+
+	var sessionTicks atomic.Int64
+	var sessionActive atomic.Bool
+	var staleMedia atomic.Bool
+	var refreshCount atomic.Int32
+	var deletedNotify atomic.Int32
+	var createdNotify atomic.Int32
+
+	mockEmby := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/Sessions":
+			if !sessionActive.Load() {
+				_ = json.NewEncoder(w).Encode([]map[string]any{})
+				return
+			}
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"Id":        "s1",
+					"PlayState": map[string]any{"PositionTicks": sessionTicks.Load()},
+					"NowPlayingItem": map[string]any{
+						"Id":          "emby-603",
+						"Name":        "The Matrix",
+						"Type":        "Movie",
+						"Path":        strmPath,
+						"ProviderIds": map[string]string{"Tmdb": "603"},
+					},
+				},
+			})
+		case r.URL.Path == "/Items" && r.URL.Query().Get("AnyProviderIdEquals") == "tmdb.603":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Items": []map[string]any{{"Id": "emby-603", "Path": filepath.Dir(strmPath)}},
+			})
+		case r.URL.Path == "/Items" && r.URL.Query().Get("Ids") == "emby-603":
+			if staleMedia.Load() {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"Items": []map[string]any{
+						{
+							"Id":           "emby-603",
+							"Name":         "The Matrix",
+							"MediaSources": []map[string]any{{"Container": "mp4", "MediaStreams": []map[string]any{{"Type": "Video"}}}},
+						},
+					},
+				})
+			} else {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"Items": []map[string]any{
+						{
+							"Id":           "emby-603",
+							"Name":         "The Matrix",
+							"MediaSources": []map[string]any{{"Container": "matroska,webm", "MediaStreams": []map[string]any{{"Type": "Video"}}}},
+						},
+					},
+				})
+			}
+		case r.URL.Path == "/Items/emby-603/Refresh":
+			refreshCount.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		case r.URL.Path == "/Library/Media/Updated":
+			body, _ := io.ReadAll(r.Body)
+			var payload struct {
+				Updates []struct {
+					UpdateType string `json:"UpdateType"`
+				} `json:"Updates"`
+			}
+			_ = json.Unmarshal(body, &payload)
+			for _, u := range payload.Updates {
+				if u.UpdateType == "Deleted" {
+					deletedNotify.Add(1)
+				} else if u.UpdateType == "Created" {
+					createdNotify.Add(1)
+				}
+			}
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			_ = json.NewEncoder(w).Encode([]any{})
+		}
+	}))
+	defer mockEmby.Close()
+
+	cfg := &models.Config{
+		EmbyURL:                   mockEmby.URL,
+		EmbyAPIKey:                "key",
+		EmbyMediaPath:             tempDir,
+		EmbyPlaybackHeal:          true,
+		EmbyHealCooldown:          500 * time.Millisecond,
+		EmbyHardPurgeOnRepeatFail: true,
+	}
+
+	var upstreamRefreshCalls atomic.Int32
+	healer := NewHealer(
+		NewClient(cfg),
+		cfg,
+		func(ctx context.Context, targetURL string) (int, error) { return http.StatusPartialContent, nil },
+		func(ctx context.Context, ev PlaybackEvent) (bool, error) {
+			upstreamRefreshCalls.Add(1)
+			return true, nil
+		},
+	)
+	healer.watchWindow = 80 * time.Millisecond
+	healer.pollInterval = 15 * time.Millisecond
+	healer.hardPurgeWait = 10 * time.Millisecond
+
+	ev := PlaybackEvent{
+		ItemType:     "movie",
+		ItemID:       603,
+		TMDBID:       "603",
+		Title:        "The Matrix",
+		FolderName:   "Matrix (1999) [tmdbid=603]",
+		VariantKey:   "base",
+		TargetURL:    "http://xc.local/movie/u/p/603.mkv",
+		ContainerExt: "mkv",
+		STRMPath:     strmPath,
+	}
+
+	// 1. Healthy playback >= 3s (with matroska,webm matching mkv) -> NO heal triggered
+	sessionActive.Store(true)
+	sessionTicks.Store(40_000_000)
+	staleMedia.Store(false)
+	healer.ObservePlayback(ev)
+	time.Sleep(120 * time.Millisecond)
+	if refreshCount.Load() != 0 {
+		t.Fatalf("expected 0 refreshes on healthy playback, got %d", refreshCount.Load())
+	}
+
+	// 2. Immediate failure (0 ticks -> disappears) with container mismatch -> triggers Soft Heal
+	sessionTicks.Store(0)
+	sessionActive.Store(true)
+	staleMedia.Store(true)
+	healer.ObservePlayback(ev)
+	time.Sleep(30 * time.Millisecond)
+	sessionActive.Store(false)
+	time.Sleep(140 * time.Millisecond)
+	if refreshCount.Load() != 1 || upstreamRefreshCalls.Load() != 1 {
+		t.Fatalf("expected 1 Soft Heal refresh & upstream check, got refreshes=%d upstream=%d", refreshCount.Load(), upstreamRefreshCalls.Load())
+	}
+
+	// 3. Immediate repeat within 500ms cooldown -> suppressed!
+	healer.ObservePlayback(ev)
+	time.Sleep(120 * time.Millisecond)
+	if refreshCount.Load() != 1 {
+		t.Fatalf("expected cooldown to suppress repeat heal, got refreshes=%d", refreshCount.Load())
+	}
+
+	// 4. Repeat failure AFTER cooldown with EmbyHardPurgeOnRepeatFail=true -> triggers Hard Purge!
+	time.Sleep(450 * time.Millisecond)
+	healer.ObservePlayback(ev)
+	time.Sleep(160 * time.Millisecond)
+	if deletedNotify.Load() != 1 || createdNotify.Load() != 1 {
+		t.Fatalf("expected Hard Purge Deleted+Created notifications, got deleted=%d created=%d", deletedNotify.Load(), createdNotify.Load())
+	}
+	if _, err := os.Stat(strmPath); err != nil {
+		t.Errorf("expected STRM file restored after hard purge: %v", err)
+	}
+}

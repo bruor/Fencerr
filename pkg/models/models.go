@@ -1,57 +1,71 @@
 package models
 
 import (
-	"encoding/json"
-	"strconv"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
 
-// Config represents the application configuration.
+// Config represents the v2 XC-first application configuration.
 type Config struct {
-	DispatcharrURL        string        `json:"dispatcharr_url"`
-	APIKey                string        `json:"api_key"`
-	XCUser                string        `json:"xc_user"`
-	XCPassword            string        `json:"xc_password"`
-	OutputDir             string        `json:"output_dir"`
-	StreamcacheURL        string        `json:"streamcache_url"`
-	StreamcacheDispatcharrURL string        `json:"streamcache_dispatcharr_url"`
-	FetchAheadCount       int           `json:"fetch_ahead_count"`
-	PrefetchDelay         time.Duration `json:"prefetch_delay"`
-	RetentionGraceDays    int           `json:"retention_grace_days"`
-	AtomicDeleteMaxItems  int           `json:"atomic_delete_max_items"`
-	AtomicDeleteMaxPct    float64       `json:"atomic_delete_max_pct"`
-	AtomicDeleteDailyCap  int           `json:"atomic_delete_daily_cap"`
-	MassDeleteGuardrailPct float64      `json:"mass_delete_guardrail_pct"`
-	Port                  int           `json:"port"`
-	URL                   string        `json:"url"`
-	SyncInterval          time.Duration `json:"sync_interval"`
-	SyncCron              string        `json:"sync_cron"`
-	ReconcileInterval     time.Duration `json:"reconcile_interval"`
-	ReconcileCron         string        `json:"reconcile_cron"`
-	TZ                    string        `json:"tz"`
-	BatchSize             int           `json:"batch_size"`
-	SkipStartupSync       bool          `json:"skip_startup_sync"`
-	CircuitBreakerEnabled bool          `json:"circuit_breaker_enabled"`
-	MaxProbeConcurrency   int           `json:"max_probe_concurrency"`
-	PageSize              int           `json:"page_size"`
-	PageWorkers           int           `json:"page_workers"`
-	DispatcharrWorkers    int           `json:"dispatcharr_workers"`
-	EmbyWorkers           int           `json:"emby_workers"`
-	EmbyPaceDelay         time.Duration `json:"emby_pace_delay"`
-	EmbyBatchSize         int           `json:"emby_batch_size"`
-	EmbyBatchIdleDelay    time.Duration `json:"emby_batch_idle_delay"`
-	EmbyURL               string        `json:"emby_url"`
-	EmbyAPIKey            string        `json:"emby_api_key"`
-	EmbyMediaPath         string        `json:"emby_media_path"`
-	EmbyTVLibrary         string        `json:"emby_tv_library"`
-	EmbyMoviesLibrary     string        `json:"emby_movies_library"`
-	Ordering               string        `json:"ordering"`
-	EnableNFO              bool          `json:"enable_nfo"`
+	// XC Source
+	XCURL               string `json:"xc_url"`
+	XCUser              string `json:"xc_user"`
+	XCPassword          string `json:"xc_password"`
+	XCPlaybackURL       string `json:"xc_playback_url"`
+	XCFetchByCategory   bool   `json:"xc_fetch_by_category"`
+	XCStripLanguageTags bool   `json:"xc_strip_language_tags"`
+
+	// Skimmarr Direct-XC Proxy (Optional; leave empty when Dispatcharr + Skimmarr plugin handles XC)
+	SkimmarrURL     string `json:"skimmarr_url"`
+	PrehydrateCount int    `json:"prehydrate_count"`
+
+	// Server & Paths
+	OutputDir  string `json:"output_dir"`
+	DBPath     string `json:"db_path"`
+	Port       int    `json:"port"`
+	URL        string `json:"url"`
+	AdminToken string `json:"admin_token"`
+
+	// Content Filtering
+	AdultContent     string   `json:"adult_content"`
+	AdultGroupFilter []string `json:"adult_group_filter"`
+
+	// Scheduling & Emby Rate Control
+	TZ                     string        `json:"tz"`
+	SyncInterval           time.Duration `json:"sync_interval"`
+	SyncCron               string        `json:"sync_cron"`
+	SkipStartupSync        bool          `json:"skip_startup_sync"`
+	ReconcileInterval      time.Duration `json:"reconcile_interval"`
+	ReconcileCron          string        `json:"reconcile_cron"`
+	EmbyURL                string        `json:"emby_url"`
+	EmbyAPIKey             string        `json:"emby_api_key"`
+	EmbyMediaPath          string        `json:"emby_media_path"`
+	EmbyTVLibrary          string        `json:"emby_tv_library"`
+	EmbyMoviesLibrary      string        `json:"emby_movies_library"`
+	EmbyBatchSize          int           `json:"emby_batch_size"`
+	EmbyEpisodeBatchSize   int           `json:"emby_episode_batch_size"`
 	ActivationRefreshDelay time.Duration `json:"activation_refresh_delay"`
-	ActiveSeriesRefreshInterval time.Duration `json:"active_series_refresh_interval"`
-	AdultContent           string        `json:"adult_content"`
-	AdultGroupFilter       []string      `json:"adult_group_filter"`
+	RetentionGraceDays     int           `json:"retention_grace_days"`
+	MassDeleteGuardrailPct float64       `json:"mass_delete_guardrail_pct"`
+	CircuitBreakerEnabled  bool          `json:"circuit_breaker_enabled"`
+
+	// Series Drip Auto-Activation & Episode Updates
+	AutoActivateDailyLimit        int           `json:"auto_activate_daily_limit"`
+	AutoActivateBatchSize         int           `json:"auto_activate_batch_size"`
+	AutoActivateInterval          time.Duration `json:"auto_activate_interval"`
+	AutoActivateOrder             string        `json:"auto_activate_order"`
+	AutoActivatePaceDelay         time.Duration `json:"auto_activate_pace_delay"`
+	AutoActivateCooldown          time.Duration `json:"auto_activate_cooldown"`
+	AutoActivatePauseOnPlayback   bool          `json:"auto_activate_pause_on_playback"`
+	SeriesFallbackRefreshInterval time.Duration `json:"series_fallback_refresh_interval"`
+	SeriesFallbackRefreshBatch    int           `json:"series_fallback_refresh_batch"`
+
+	// Emby Stale-Metadata & Failed-Playback Healing
+	EmbyPlaybackHeal          bool          `json:"emby_playback_heal"`
+	EmbyHealCooldown          time.Duration `json:"emby_heal_cooldown"`
+	EmbyHardPurgeOnRepeatFail bool          `json:"emby_hard_purge_on_repeat_fail"`
 }
 
 // IsAdultContentDisabled returns true if adult content is disabled (the default).
@@ -60,27 +74,43 @@ func (c *Config) IsAdultContentDisabled() bool {
 	return v != "enabled" && v != "true" && v != "1"
 }
 
-// GetDispatcharrStreamURL returns StreamcacheDispatcharrURL if set, otherwise falls back to DispatcharrURL.
-func (c *Config) GetDispatcharrStreamURL() string {
-	if c.StreamcacheDispatcharrURL != "" {
-		return strings.TrimRight(c.StreamcacheDispatcharrURL, "/")
+// GetPlaybackBaseURL returns XCPlaybackURL if set, otherwise falls back to XCURL.
+func (c *Config) GetPlaybackBaseURL() string {
+	if strings.TrimSpace(c.XCPlaybackURL) != "" {
+		return strings.TrimRight(strings.TrimSpace(c.XCPlaybackURL), "/")
 	}
-	return strings.TrimRight(c.DispatcharrURL, "/")
+	return strings.TrimRight(strings.TrimSpace(c.XCURL), "/")
 }
 
-// Special activation placeholder identifiers (Season 01 Episode 01)
+// ResolveDBPath returns DBPath if configured, else /data/db/fencerr.db when /data/db exists,
+// falling back to <OutputDir>/fencerr.db.
+func (c *Config) ResolveDBPath() string {
+	if p := strings.TrimSpace(c.DBPath); p != "" {
+		return p
+	}
+	if _, err := os.Stat("/data/db"); err == nil {
+		return "/data/db/fencerr.db"
+	}
+	out := strings.TrimSpace(c.OutputDir)
+	if out == "" {
+		out = "/data/strm"
+	}
+	return filepath.Join(out, "fencerr.db")
+}
+
+// Activation placeholder coordinates (Season 01 Episode 01).
 const (
 	ActivationSeasonNumber  = 1
 	ActivationEpisodeNumber = 1
 )
 
-// Queue priorities (Strict Priority Ordering: VIP > Reconcile > Airing > Batch > Migration)
+// Queue priorities (Strict Priority Ordering: VIP > Reconcile > Airing > AutoActivate > Batch).
 const (
-	PriorityVIP       = 100 // On-demand user playback / manual activation
-	PriorityReconcile = 50  // Daily reconciliation & maintenance
-	PriorityAiring    = 30  // Airing show episode updates
-	PriorityBatch     = 10  // Batch catalog intake
-	PriorityMigration = 5   // Background legacy placeholder migrations (Specials -> Season 01)
+	PriorityVIP          = 100 // On-demand user playback activation
+	PriorityReconcile    = 50  // Daily reconciliation & maintenance
+	PriorityAiring       = 30  // Activated series episode updates
+	PriorityAutoActivate = 15  // Background drip series activation
+	PriorityBatch        = 10  // Pass 1 catalog staging
 )
 
 // QueueItem represents a task in the SQLite persistent sync_queue.
@@ -88,7 +118,7 @@ type QueueItem struct {
 	ID        int       `json:"id"`
 	ItemType  string    `json:"item_type"` // "series" or "movie"
 	ItemID    int       `json:"item_id"`
-	Action    string    `json:"action"` // "pass1", "activate", "update_episodes", "delete"
+	Action    string    `json:"action"` // "write_movie", "write_series_shell", "activate", "update_episodes", "reconcile_movie", "reconcile_series"
 	Priority  int       `json:"priority"`
 	Status    string    `json:"status"` // "pending", "in_progress", "completed", "failed"
 	Attempts  int       `json:"attempts"`
@@ -97,145 +127,58 @@ type QueueItem struct {
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
-// Category represents a VOD category.
+// Category represents an XC VOD or Series category.
 type Category struct {
-	ID           int    `json:"id"`
+	ID           string `json:"id"`
 	Name         string `json:"name"`
-	CategoryType string `json:"category_type"`
+	CategoryType string `json:"category_type"` // "movie" or "series"
 }
 
-// Movie represents a Dispatcharr movie entity.
+// Movie represents a normalized XC VOD movie stream entry.
 type Movie struct {
-	ID               int                `json:"id"`
-	UUID             string             `json:"uuid"`
-	Name             string             `json:"name"`
-	Description      string             `json:"description"`
-	Year             int                `json:"year"`
-	Rating           string             `json:"rating"`
-	Genre            string             `json:"genre"`
-	DurationSecs     int                `json:"duration_secs"`
-	TMDBID           string             `json:"tmdb_id"`
-	IMDBID           string             `json:"imdb_id"`
-	IsAdult          bool               `json:"is_adult"`
-	CustomProperties map[string]any     `json:"custom_properties"`
-	CreatedAt        time.Time          `json:"created_at"`
-	UpdatedAt        time.Time          `json:"updated_at"`
-	Providers        []ProviderRelation `json:"providers,omitempty"`
-}
-
-// Series represents a Dispatcharr TV series entity.
-type Series struct {
-	ID               int                `json:"id"`
-	UUID             string             `json:"uuid"`
-	Name             string             `json:"name"`
-	Description      string             `json:"description"`
-	Year             int                `json:"year"`
-	Rating           string             `json:"rating"`
-	Genre            string             `json:"genre"`
-	TMDBID           string             `json:"tmdb_id"`
-	IMDBID           string             `json:"imdb_id"`
-	CustomProperties map[string]any     `json:"custom_properties"`
-	EpisodeCount     int                `json:"episode_count"`
-	CreatedAt        time.Time          `json:"created_at"`
-	UpdatedAt        time.Time          `json:"updated_at"`
-	Providers        []ProviderRelation `json:"providers,omitempty"`
-}
-
-// UnmarshalJSON handles both numeric and string representations of episode_count in Dispatcharr.
-func (s *Series) UnmarshalJSON(data []byte) error {
-	type Alias Series
-	aux := struct {
-		*Alias
-		RawEpisodeCount any `json:"episode_count"`
-	}{
-		Alias: (*Alias)(s),
-	}
-	if err := json.Unmarshal(data, &aux); err != nil {
-		return err
-	}
-	switch v := aux.RawEpisodeCount.(type) {
-	case float64:
-		s.EpisodeCount = int(v)
-	case int:
-		s.EpisodeCount = v
-	case string:
-		if num, err := strconv.Atoi(v); err == nil {
-			s.EpisodeCount = num
-		}
-	}
-	return nil
-}
-
-// Episode represents an episode of a TV series.
-type Episode struct {
-	ID                 int    `json:"id"`
-	UUID               string `json:"uuid"`
+	StreamID           int    `json:"stream_id"`
 	Name               string `json:"name"`
-	Description        string `json:"description"`
-	SeasonNumber       int    `json:"season_number"`
-	EpisodeNumber      int    `json:"episode_number"`
-	DurationSecs       int    `json:"duration_secs"`
+	Year               int    `json:"year"`
+	Rating             string `json:"rating"`
 	TMDBID             string `json:"tmdb_id"`
 	IMDBID             string `json:"imdb_id"`
+	CategoryID         string `json:"category_id"`
+	CategoryName       string `json:"category_name"`
+	ContainerExtension string `json:"container_extension"`
+	Added              int64  `json:"added"`
+	IsAdult            bool   `json:"is_adult"`
+}
+
+// Series represents a normalized XC TV series entry.
+type Series struct {
+	SeriesID     int    `json:"series_id"`
+	Name         string `json:"name"`
+	Year         int    `json:"year"`
+	Rating       string `json:"rating"`
+	TMDBID       string `json:"tmdb_id"`
+	IMDBID       string `json:"imdb_id"`
+	CategoryID   string `json:"category_id"`
+	CategoryName string `json:"category_name"`
+	LastModified int64  `json:"last_modified"`
+}
+
+// Episode represents a normalized XC TV episode entry.
+type Episode struct {
+	ID                 int    `json:"id"`
 	SeriesID           int    `json:"series_id"`
+	Name               string `json:"name"`
+	SeasonNumber       int    `json:"season_number"`
+	EpisodeNumber      int    `json:"episode_number"`
 	ContainerExtension string `json:"container_extension"`
 }
 
-// UnmarshalJSON handles both standard Django REST and XC API schema variations for episode objects.
-func (e *Episode) UnmarshalJSON(data []byte) error {
-	type Alias Episode
-	aux := struct {
-		*Alias
-		AltSeason     int    `json:"season"`
-		AltEpisodeNum int    `json:"episode_num"`
-		AltTitle      string `json:"title"`
-		AltOverview   string `json:"overview"`
-		AltPlot       string `json:"plot"`
-	}{
-		Alias: (*Alias)(e),
-	}
-	if err := json.Unmarshal(data, &aux); err != nil {
-		return err
-	}
-	if e.SeasonNumber == 0 && aux.AltSeason != 0 {
-		e.SeasonNumber = aux.AltSeason
-	}
-	if e.EpisodeNumber == 0 && aux.AltEpisodeNum != 0 {
-		e.EpisodeNumber = aux.AltEpisodeNum
-	}
-	if e.Name == "" && aux.AltTitle != "" {
-		e.Name = aux.AltTitle
-	}
-	if e.Description == "" {
-		if aux.AltOverview != "" {
-			e.Description = aux.AltOverview
-		} else if aux.AltPlot != "" {
-			e.Description = aux.AltPlot
-		}
-	}
-	return nil
+// SeriesInfo represents the parsed result of XC get_series_info.
+type SeriesInfo struct {
+	Series   Series    `json:"series"`
+	Episodes []Episode `json:"episodes"`
 }
 
-// ProviderRelation represents an M3UMovieRelation or M3UEpisodeRelation.
-type ProviderRelation struct {
-	ID                 int               `json:"id"`
-	Movie              *Movie            `json:"movie,omitempty"`
-	Category           *Category         `json:"category,omitempty"`
-	M3UAccount         *M3UAccountInfo   `json:"m3u_account,omitempty"`
-	StreamID           string            `json:"stream_id"`
-	ContainerExtension string            `json:"container_extension"`
-	QualityInfo        map[string]string `json:"quality_info,omitempty"`
-	CustomProperties   map[string]any    `json:"custom_properties,omitempty"`
-}
-
-// M3UAccountInfo represents basic provider account details.
-type M3UAccountInfo struct {
-	ID          int    `json:"id"`
-	Name        string `json:"name"`
-	AccountType string `json:"account_type"`
-}
-
-// QualityTier represents classified stream quality for version naming.
+// QualityTier represents classified stream quality for Emby multi-version naming.
 type QualityTier string
 
 const (
@@ -245,21 +188,9 @@ const (
 
 // StreamVersion holds classified stream information for STRM generation.
 type StreamVersion struct {
-	RelationID int
-	StreamID   string
-	MovieUUID  string
+	StreamID   int
 	Container  string
 	Quality    QualityTier
 	VariantKey string // e.g. "base", "4k", "4k-2", "version2"
-	Provider   string
-	Bitrate    int
 	Filename   string // e.g. "The Thing (1982).strm" or "The Thing (1982) - 4K.strm"
-}
-
-// PaginatedResponse represents Dispatcharr REST API paginated list response.
-type PaginatedResponse[T any] struct {
-	Count    int     `json:"count"`
-	Next     *string `json:"next"`
-	Previous *string `json:"previous"`
-	Results  []T     `json:"results"`
 }

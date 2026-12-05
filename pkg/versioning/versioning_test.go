@@ -6,62 +6,72 @@ import (
 	"dp2strm/pkg/models"
 )
 
-func TestClassifyMovieStreams(t *testing.T) {
-	// Proof case: The Thing (1982) with 2 relations (1080p Horror + 4K Movies)
-	relations := []models.ProviderRelation{
+func TestClassifyMovieVersions(t *testing.T) {
+	movies := []models.Movie{
 		{
-			ID:                 267361,
-			StreamID:           "1608573",
-			ContainerExtension: "mkv",
-			Category:           &models.Category{Name: "Horror"},
-			M3UAccount:         &models.M3UAccountInfo{Name: "Infinity"},
-			CustomProperties: map[string]any{
-				"basic_data": map[string]any{
-					"name": "The Thing (1982)",
-				},
-				"detailed_info": map[string]any{
-					"bitrate": 19260,
-				},
-			},
+			StreamID:           1826821,
+			Name:               "4K: The Thing (1982)",
+			Year:               1982,
+			CategoryName:       "4K Movies",
+			ContainerExtension: "mp4",
 		},
 		{
-			ID:                 278597,
-			StreamID:           "1826821",
+			StreamID:           1608573,
+			Name:               "The Thing (1982)",
+			Year:               1982,
+			CategoryName:       "Horror",
 			ContainerExtension: "mkv",
-			Category:           &models.Category{Name: "4K Movies"},
-			M3UAccount:         &models.M3UAccountInfo{Name: "Infinity"},
-			CustomProperties: map[string]any{
-				"basic_data": map[string]any{
-					"name": "4K: The Thing (1982)",
-				},
-				"detailed_info": map[string]any{
-					"bitrate": 99339,
-				},
-			},
+		},
+		{
+			// Duplicate StreamID should be ignored
+			StreamID:           1608573,
+			Name:               "The Thing (1982)",
+			Year:               1982,
+			CategoryName:       "Horror",
+			ContainerExtension: "mkv",
 		},
 	}
 
-	versions := ClassifyMovieStreams(relations, "The Thing (1982)", 1982)
-
+	versions := ClassifyMovieVersions(movies, "The Thing (1982)", 1982)
 	if len(versions) != 2 {
 		t.Fatalf("expected 2 versions, got %d", len(versions))
 	}
 
-	// First version MUST be Base default version: The Thing (1982).strm
-	baseVersion := versions[0]
-	if baseVersion.Quality != models.QualityBase {
-		t.Errorf("version 0 quality = %s; want %s", baseVersion.Quality, models.QualityBase)
+	// Base must sort first with its own StreamID and container
+	base := versions[0]
+	if base.Quality != models.QualityBase || base.VariantKey != "base" || base.StreamID != 1608573 || base.Container != "mkv" {
+		t.Errorf("unexpected base version: %+v", base)
 	}
-	if baseVersion.Filename != "The Thing (1982).strm" {
-		t.Errorf("version 0 filename = %q; want %q", baseVersion.Filename, "The Thing (1982).strm")
+	if base.Filename != "The Thing (1982).strm" {
+		t.Errorf("base filename = %q; want %q", base.Filename, "The Thing (1982).strm")
 	}
 
-	// Second version MUST be 4K secondary version: The Thing (1982) - 4K.strm
-	fourKVersion := versions[1]
-	if fourKVersion.Quality != models.Quality4K {
-		t.Errorf("version 1 quality = %s; want %s", fourKVersion.Quality, models.Quality4K)
+	// 4K must come second with its distinct StreamID and container
+	fourK := versions[1]
+	if fourK.Quality != models.Quality4K || fourK.VariantKey != "4k" || fourK.StreamID != 1826821 || fourK.Container != "mp4" {
+		t.Errorf("unexpected 4k version: %+v", fourK)
 	}
-	if fourKVersion.Filename != "The Thing (1982) - 4K.strm" {
-		t.Errorf("version 1 filename = %q; want %q", fourKVersion.Filename, "The Thing (1982) - 4K.strm")
+	if fourK.Filename != "The Thing (1982) - 4K.strm" {
+		t.Errorf("4k filename = %q; want %q", fourK.Filename, "The Thing (1982) - 4K.strm")
+	}
+}
+
+func TestClassifyMovieVersionsSingle4KFallback(t *testing.T) {
+	movies := []models.Movie{
+		{
+			StreamID:           555,
+			Name:               "Dune 2160p",
+			Year:               2021,
+			CategoryName:       "4K",
+			ContainerExtension: "mkv",
+		},
+	}
+
+	versions := ClassifyMovieVersions(movies, "Dune", 2021)
+	if len(versions) != 1 {
+		t.Fatalf("expected 1 version, got %d", len(versions))
+	}
+	if versions[0].VariantKey != "base" || versions[0].Filename != "Dune (2021).strm" {
+		t.Errorf("expected single 4K-only movie to map to base variant key and standard filename, got %+v", versions[0])
 	}
 }
