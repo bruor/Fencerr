@@ -112,7 +112,8 @@ class Plugin:
     description = (
         "Improves Dispatcharr's Xtream Codes (XC) series update detection for Fencerr and any "
         "standalone XC client by exposing upstream last_modified timestamps on get_series/get_series_info "
-        "and immediately refreshing episode lists when a series updates upstream."
+        "and optionally allowing client get_series_info requests to bypass the 24-hour cache once when a "
+        "series has updated upstream (zero background polling)."
     )
     author = "bruor"
     help_url = "https://github.com/bruor/Fencerr"
