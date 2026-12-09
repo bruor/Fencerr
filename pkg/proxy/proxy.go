@@ -275,6 +275,72 @@ func (s *Server) handleDebugLogs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) format302TargetWithNext(targetURL string, nextURLs []string) string {
+	return s.format302Target(targetURL, nextURLs, nil)
+}
+
+type skimmarrMetadata struct {
+	MediaType    string
+	Title        string
+	Year         int
+	Season       int
+	Episode      int
+	SeriesID     string
+	Quality      string
+	NextEpisodes []string
+}
+
+func truncateRunes(val string, maxRunes int) string {
+	if maxRunes <= 0 || val == "" {
+		return ""
+	}
+	runes := []rune(val)
+	if len(runes) <= maxRunes {
+		return val
+	}
+	return strings.TrimSpace(string(runes[:maxRunes]))
+}
+
+func normalizeSkimmarrTitle(raw string, year int) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	clean := sanitizer.StripYearFromTitle(sanitizer.CleanTitle(trimmed), year)
+	if clean == "" {
+		clean = sanitizer.CleanTitle(trimmed)
+	}
+	return truncateRunes(strings.TrimSpace(clean), 160)
+}
+
+func formatSkimmarrSeriesID(seriesID int, tmdbID, imdbID string) string {
+	if tid := strings.TrimSpace(tmdbID); tid != "" && tid != "0" {
+		return "tmdb:" + tid
+	}
+	if iid := strings.TrimSpace(imdbID); iid != "" {
+		return "imdb:" + iid
+	}
+	if seriesID > 0 {
+		return "xc:" + strconv.Itoa(seriesID)
+	}
+	return ""
+}
+
+func normalizeSkimmarrQuality(quality, variantKey string) string {
+	q := strings.ToLower(strings.TrimSpace(quality))
+	vk := strings.ToLower(strings.TrimSpace(variantKey))
+	if q == "4k" || vk == "4k" || strings.HasPrefix(vk, "4k-") {
+		return "4k"
+	}
+	if q != "" {
+		return q
+	}
+	if vk == "base" || strings.HasPrefix(vk, "version") {
+		return "base"
+	}
+	return ""
+}
+
+func (s *Server) format302Target(targetURL string, nextURLs []string, meta *skimmarrMetadata) string {
 	skimmarrBase := ""
 	xcUser := ""
 	if s.cfg != nil {
@@ -297,6 +363,40 @@ func (s *Server) format302TargetWithNext(targetURL string, nextURLs []string) st
 		if strings.TrimSpace(nextURL) != "" {
 			b.WriteString("&next_url=")
 			b.WriteString(url.QueryEscape(nextURL))
+		}
+	}
+	if meta != nil {
+		if meta.MediaType != "" {
+			b.WriteString("&media_type=")
+			b.WriteString(url.QueryEscape(meta.MediaType))
+		}
+		if title := strings.TrimSpace(meta.Title); title != "" {
+			b.WriteString("&title=")
+			b.WriteString(url.QueryEscape(truncateRunes(title, 160)))
+		}
+		if meta.Year > 0 {
+			b.WriteString("&year=")
+			b.WriteString(strconv.Itoa(meta.Year))
+		}
+		if meta.MediaType == "series" && (meta.Season > 0 || meta.Episode > 0) {
+			b.WriteString("&season=")
+			b.WriteString(strconv.Itoa(meta.Season))
+			b.WriteString("&episode=")
+			b.WriteString(strconv.Itoa(meta.Episode))
+		}
+		if sid := strings.TrimSpace(meta.SeriesID); sid != "" {
+			b.WriteString("&series_id=")
+			b.WriteString(url.QueryEscape(sid))
+		}
+		if q := strings.TrimSpace(meta.Quality); q != "" {
+			b.WriteString("&quality=")
+			b.WriteString(url.QueryEscape(q))
+		}
+		for _, nextEp := range meta.NextEpisodes {
+			if strings.TrimSpace(nextEp) != "" {
+				b.WriteString("&next_ep=")
+				b.WriteString(url.QueryEscape(nextEp))
+			}
 		}
 	}
 	return b.String()
@@ -420,7 +520,23 @@ func (s *Server) handleMoviePlay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	finalRedirect := s.format302TargetWithNext(targetURL, nil)
+	var meta *skimmarrMetadata
+	if s.cfg != nil && strings.TrimSpace(s.cfg.SkimmarrURL) != "" {
+		title := ""
+		year := 0
+		if mst != nil {
+			year = mst.Year
+			title = normalizeSkimmarrTitle(mst.Title, year)
+		}
+		meta = &skimmarrMetadata{
+			MediaType: "movie",
+			Title:     title,
+			Year:      year,
+			Quality:   normalizeSkimmarrQuality(quality, effKey),
+		}
+	}
+
+	finalRedirect := s.format302Target(targetURL, nil, meta)
 	log.Printf("[Proxy] Movie %s (ID %d, variant %s) -> 302 %s", ident, movieID, effKey, xc.RedactURL(finalRedirect))
 
 	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
@@ -549,17 +665,45 @@ func (s *Server) handleSeriesPlay(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var nextURLs []string
+	var nextEpisodes []string
 	if s.cfg != nil && strings.TrimSpace(s.cfg.SkimmarrURL) != "" && s.cfg.PrehydrateCount > 0 {
 		if nextEps, nErr := s.database.GetNextSeriesEpisodes(seriesID, seasonNum, episodeNum, effKey, s.cfg.PrehydrateCount); nErr == nil {
 			for _, ep := range nextEps {
 				if nextTarget := s.resolveVariantURL("series", ep.StreamID, ep.ContainerExtension, ep.TargetURL); nextTarget != "" {
 					nextURLs = append(nextURLs, nextTarget)
+					nextEpisodes = append(nextEpisodes, fmt.Sprintf("%dx%d", ep.SeasonNum, ep.EpisodeNum))
 				}
 			}
 		}
 	}
 
-	finalRedirect := s.format302TargetWithNext(targetURL, nextURLs)
+	var meta *skimmarrMetadata
+	if s.cfg != nil && strings.TrimSpace(s.cfg.SkimmarrURL) != "" {
+		svQuality := ""
+		if sv != nil {
+			svQuality = sv.Quality
+		}
+		title := ""
+		year := 0
+		seriesHintID := formatSkimmarrSeriesID(seriesID, "", "")
+		if st != nil {
+			year = st.Year
+			title = normalizeSkimmarrTitle(st.Title, year)
+			seriesHintID = formatSkimmarrSeriesID(seriesID, st.TMDBID, st.IMDBID)
+		}
+		meta = &skimmarrMetadata{
+			MediaType:    "series",
+			Title:        title,
+			Year:         year,
+			Season:       seasonNum,
+			Episode:      episodeNum,
+			SeriesID:     seriesHintID,
+			Quality:      normalizeSkimmarrQuality(svQuality, effKey),
+			NextEpisodes: nextEpisodes,
+		}
+	}
+
+	finalRedirect := s.format302Target(targetURL, nextURLs, meta)
 	log.Printf("[Proxy] Series %s (ID %d S%02dE%02d, next=%d) -> 302 %s", ident, seriesID, seasonNum, episodeNum, len(nextURLs), xc.RedactURL(finalRedirect))
 
 	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")

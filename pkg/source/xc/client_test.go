@@ -225,11 +225,16 @@ func TestErrorsProbeAndCredentialRedaction(t *testing.T) {
 		"https://dp.example.com/series/alice/supersecret/456.mp4",
 		"https://dp.example.com/player_api.php?username=alice&password=supersecret&action=get_series",
 		"http://skimmarr:8080/stream?url=http%3A%2F%2Fprov.example.com%2Fseries%2Falice%2Fsupersecret%2F456.mkv&user=alice&next_url=http%3A%2F%2Fprov.example.com%2Fseries%2Falice%2Fsupersecret%2F457.mkv",
+		"http://skimmarr:8080/stream?url=http%3A%2F%2Fprov.example.com%2Fseries%2Falice%2Fsupersecret%2F456.mkv&user=alice&next_url=http%3A%2F%2Fprov.example.com%2Fseries%2Falice%2Fsupersecret%2F457.mkv&media_type=series&title=Breaking+Bad&year=2008&season=1&episode=1&series_id=tmdb%3A1396&quality=base&next_ep=1x2",
 	}
 	for _, s := range samples {
 		redacted := RedactURL(s)
 		if strings.Contains(redacted, "supersecret") || strings.Contains(redacted, "alice") {
 			t.Errorf("RedactURL leaked credentials! input=%q output=%q", s, redacted)
 		}
+	}
+	redactedMeta := RedactURL(samples[4])
+	if !strings.Contains(redactedMeta, "media_type=series") || !strings.Contains(redactedMeta, "next_ep=1x2") {
+		t.Errorf("RedactURL dropped non-credential metadata hints: %q", redactedMeta)
 	}
 }

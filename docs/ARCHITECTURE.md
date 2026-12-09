@@ -12,7 +12,7 @@ Fencerr (`module dp2strm`) is a single CGO-free Go binary (`modernc.org/sqlite` 
 - **Extensionless `.strm` Links + `302 Found` Proxy:** Emits `/play/movie/<id>[/<variant>]` and `/play/series/<id>/<season>/<episode>` URLs inside `.strm` files, resolving live upstream URLs dynamically from SQLite + current config (`resolveVariantURL`) at playback time so host/credential changes apply immediately without rewriting `.strm` files on disk.
 - **Unified Two-Topology Routing:**
   - **Topology A (Dispatcharr + Optional Skimmarr Plugin):** `XC_URL` points at Dispatcharr and `SKIMMARR_URL` is left empty. Fencerr issues direct `302` redirects to Dispatcharr's XC endpoints (`/movie/...`, `/series/...`), letting Dispatcharr's Skimmarr plugin handle VOD caching, Redis session tracking, stream-limit enforcement, and failover.
-  - **Topology B (Direct XC + Standalone Skimmarr):** `XC_URL` points at the upstream XC provider and `SKIMMARR_URL` is set (e.g. `http://skimmarr:8080`). Fencerr wraps redirects to `<SKIMMARR_URL>/stream?url=<escaped_xc_url>&user=<XC_USER>&next_url=...`, attaching up to `PREHYDRATE_COUNT` upcoming episodes for completion-gated prehydration.
+  - **Topology B (Direct XC + Standalone Skimmarr):** `XC_URL` points at the upstream XC provider and `SKIMMARR_URL` is set (e.g. `http://skimmarr:8080`). Fencerr wraps redirects to `<SKIMMARR_URL>/stream?url=<escaped_xc_url>&user=<XC_USER>&next_url=...`, attaching up to `PREHYDRATE_COUNT` upcoming episodes for completion-gated prehydration plus optional flat VOD metadata hints (`media_type`, `title`, `year`, `season`, `episode`, `series_id`, `quality`, and aligned `next_ep` coordinates).
 
 ---
 

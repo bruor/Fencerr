@@ -107,7 +107,7 @@ func TestMovieAndSeriesRedirectTopologiesAndCredentialRedaction(t *testing.T) {
 		t.Fatalf("Topology A movie Location mismatch: got %q", got)
 	}
 
-	// Topology B: SkimmarrURL set -> /stream?url=...&user=...&next_url=...
+	// Topology B: SkimmarrURL set -> /stream?url=...&user=...&next_url=... + metadata hints
 	cfgB := &models.Config{
 		XCURL:           "http://xc.example.com:8080",
 		XCUser:          "alice",
@@ -117,6 +117,33 @@ func TestMovieAndSeriesRedirectTopologiesAndCredentialRedaction(t *testing.T) {
 		OutputDir:       dir,
 	}
 	srvB := NewServer(cfgB, database, nil)
+
+	// Topology B Movie redirect includes movie metadata hints
+	recBM := httptest.NewRecorder()
+	reqBM := httptest.NewRequest(http.MethodGet, "/play/movie/tmdb:603", nil)
+	srvB.Handler().ServeHTTP(recBM, reqBM)
+	if recBM.Code != http.StatusFound {
+		t.Fatalf("Topology B movie status: want 302, got %d", recBM.Code)
+	}
+	parsedMov, mErr := url.Parse(recBM.Header().Get("Location"))
+	if mErr != nil {
+		t.Fatalf("invalid movie redirect Location: %v", mErr)
+	}
+	mq := parsedMov.Query()
+	if mq.Get("media_type") != "movie" || mq.Get("title") != "The Matrix" || mq.Get("year") != "1999" || mq.Get("quality") != "1080p" {
+		t.Errorf("unexpected movie metadata params: %v", mq)
+	}
+
+	// Topology A Series redirect stays untouched (no Skimmarr wrapper/params)
+	recAS := httptest.NewRecorder()
+	reqAS := httptest.NewRequest(http.MethodGet, "/play/series/tmdb:1396/1/1", nil)
+	srvA.Handler().ServeHTTP(recAS, reqAS)
+	if recAS.Code != http.StatusFound {
+		t.Fatalf("Topology A series status: want 302, got %d", recAS.Code)
+	}
+	if got := recAS.Header().Get("Location"); got != "http://xc.example.com:8080/series/alice/supersecret/1.mp4" {
+		t.Fatalf("Topology A series Location mismatch: got %q", got)
+	}
 
 	recB := httptest.NewRecorder()
 	reqB := httptest.NewRequest(http.MethodGet, "/play/series/tmdb:1396/1/1", nil)
@@ -142,6 +169,14 @@ func TestMovieAndSeriesRedirectTopologiesAndCredentialRedaction(t *testing.T) {
 	nextURLs := q["next_url"]
 	if len(nextURLs) != 2 || !strings.HasSuffix(nextURLs[0], "/2.mp4") || !strings.HasSuffix(nextURLs[1], "/3.mp4") {
 		t.Errorf("expected 2 sequential next_url params, got %v", nextURLs)
+	}
+	if q.Get("media_type") != "series" || q.Get("title") != "Breaking Bad" || q.Get("year") != "2008" ||
+		q.Get("season") != "1" || q.Get("episode") != "1" || q.Get("series_id") != "tmdb:1396" || q.Get("quality") != "1080p" {
+		t.Errorf("unexpected series metadata params: %v", q)
+	}
+	nextEps := q["next_ep"]
+	if len(nextEps) != 2 || nextEps[0] != "1x2" || nextEps[1] != "1x3" {
+		t.Errorf("expected aligned next_ep [1x2 1x3], got %v", nextEps)
 	}
 
 	// Verify credentials were never written to GlobalLogBuffer
