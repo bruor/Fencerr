@@ -1,6 +1,6 @@
 # Fencerr — XC-First Media Library Bridge for Emby
 
-**Fencerr** (`dp2strm` v2) connects huge Xtream Codes (XC) or [Dispatcharr](https://github.com/Dispatcharr/Dispatcharr) Movie and TV libraries to **Emby** in minutes — without downloading media, bloating disks with artwork/NFO files, hammering your IPTV provider, or overwhelming Emby's metadata scanner.
+**Fencerr** connects huge Xtream Codes (XC) or [Dispatcharr](https://github.com/Dispatcharr/Dispatcharr) Movie and TV libraries to **Emby** in minutes — without downloading media, bloating disks with artwork/NFO files, hammering your IPTV provider, or overwhelming Emby's metadata scanner.
 
 > [!NOTE]
 > Upgrading from v1 (`dp2strm`)? Fencerr automatically checkpoints and renames `dp2strm.db` → `fencerr.db` and migrates your existing activation and library state on startup. See [Upgrading from v1](docs/ARCHITECTURE.md#6-upgrading-from-v1-dp2strm--fencerr-v2) for legacy environment variable mappings.
