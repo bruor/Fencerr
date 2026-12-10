@@ -1,6 +1,7 @@
 package config
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -149,5 +150,84 @@ func TestDetectDeprecatedEnvVars(t *testing.T) {
 	joined := strings.Join(warnings, "\n")
 	if !strings.Contains(joined, "DISPATCHARR_API_KEY") || !strings.Contains(joined, "SKIMMARR_URL") {
 		t.Errorf("Warnings missing expected hints: %s", joined)
+	}
+}
+
+func unsetEnvForTest(t *testing.T, key string) {
+	t.Helper()
+	prev, had := os.LookupEnv(key)
+	_ = os.Unsetenv(key)
+	t.Cleanup(func() {
+		if had {
+			_ = os.Setenv(key, prev)
+		} else {
+			_ = os.Unsetenv(key)
+		}
+	})
+}
+
+func TestIngestOrderAndAutoActivateInheritance(t *testing.T) {
+	// 1. Unset INGEST_ORDER -> default "recent,year,rating", AutoActivateOrder inherits
+	unsetEnvForTest(t, "INGEST_ORDER")
+	unsetEnvForTest(t, "AUTO_ACTIVATE_ORDER")
+	cfg := LoadConfig()
+	if cfg.IngestOrder != "recent,year,rating" {
+		t.Fatalf("unset INGEST_ORDER = %q; want 'recent,year,rating'", cfg.IngestOrder)
+	}
+	if cfg.AutoActivateOrder != "" || cfg.EffectiveAutoActivateOrder() != "recent,year,rating" {
+		t.Fatalf("expected AutoActivateOrder to inherit default, got raw=%q eff=%q", cfg.AutoActivateOrder, cfg.EffectiveAutoActivateOrder())
+	}
+
+	// 2. Explicitly empty INGEST_ORDER="" -> provider listing order ("")
+	t.Setenv("INGEST_ORDER", "")
+	cfg = LoadConfig()
+	if cfg.IngestOrder != "" || cfg.EffectiveAutoActivateOrder() != "" {
+		t.Fatalf("empty INGEST_ORDER = %q (eff=%q); want empty provider order", cfg.IngestOrder, cfg.EffectiveAutoActivateOrder())
+	}
+
+	// 3. "none" / "provider" -> provider listing order ("")
+	for _, dis := range []string{"none", "provider"} {
+		t.Setenv("INGEST_ORDER", dis)
+		cfg = LoadConfig()
+		if cfg.IngestOrder != "" {
+			t.Errorf("INGEST_ORDER=%q -> %q; want empty", dis, cfg.IngestOrder)
+		}
+	}
+
+	// 4. Custom CSV normalization & dedup & invalid token stripping
+	t.Setenv("INGEST_ORDER", " year , RATING , year , bogus ")
+	cfg = LoadConfig()
+	if cfg.IngestOrder != "year,rating" {
+		t.Fatalf("normalized INGEST_ORDER = %q; want 'year,rating'", cfg.IngestOrder)
+	}
+	if cfg.EffectiveAutoActivateOrder() != "year,rating" {
+		t.Fatalf("EffectiveAutoActivateOrder() = %q; want 'year,rating'", cfg.EffectiveAutoActivateOrder())
+	}
+
+	// 5. Invalid-only non-empty value keeps default
+	t.Setenv("INGEST_ORDER", "bogus_only")
+	cfg = LoadConfig()
+	if cfg.IngestOrder != "recent,year,rating" {
+		t.Fatalf("invalid-only INGEST_ORDER = %q; want default 'recent,year,rating'", cfg.IngestOrder)
+	}
+
+	// 6. AUTO_ACTIVATE_ORDER overrides INGEST_ORDER, including "none" -> "provider"
+	t.Setenv("INGEST_ORDER", "year,rating")
+	t.Setenv("AUTO_ACTIVATE_ORDER", "alphabetical,year")
+	cfg = LoadConfig()
+	if cfg.AutoActivateOrder != "alphabetical,year" || cfg.EffectiveAutoActivateOrder() != "alphabetical,year" {
+		t.Fatalf("AUTO_ACTIVATE_ORDER override failed: raw=%q eff=%q", cfg.AutoActivateOrder, cfg.EffectiveAutoActivateOrder())
+	}
+
+	t.Setenv("AUTO_ACTIVATE_ORDER", "none")
+	cfg = LoadConfig()
+	if cfg.AutoActivateOrder != "provider" || cfg.EffectiveAutoActivateOrder() != "provider" {
+		t.Fatalf("AUTO_ACTIVATE_ORDER='none' override failed: raw=%q eff=%q", cfg.AutoActivateOrder, cfg.EffectiveAutoActivateOrder())
+	}
+
+	t.Setenv("AUTO_ACTIVATE_ORDER", "")
+	cfg = LoadConfig()
+	if cfg.AutoActivateOrder != "" || cfg.EffectiveAutoActivateOrder() != "year,rating" {
+		t.Fatalf("empty AUTO_ACTIVATE_ORDER should inherit INGEST_ORDER: raw=%q eff=%q", cfg.AutoActivateOrder, cfg.EffectiveAutoActivateOrder())
 	}
 }

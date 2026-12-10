@@ -7,36 +7,43 @@ import (
 	"dp2strm/pkg/models"
 )
 
-// EnqueueTask adds or updates a task in the persistent sync_queue.
-// Higher priorities upgrade existing tasks; completed tasks reset to pending.
+// EnqueueTask adds or updates a task in the persistent sync_queue with default sort_key 0.
 func (d *DB) EnqueueTask(itemType string, itemID int, action string, priority int) error {
+	return d.EnqueueTaskWithSortKey(itemType, itemID, action, priority, 0)
+}
+
+// EnqueueTaskWithSortKey adds or updates a task in the persistent sync_queue with an explicit sort_key.
+// Higher priorities upgrade existing tasks; completed/failed tasks reset to pending.
+func (d *DB) EnqueueTaskWithSortKey(itemType string, itemID int, action string, priority int, sortKey int64) error {
 	now := formatDBTime(time.Now())
 	query := `
-	INSERT INTO sync_queue (item_type, item_id, action, priority, status, attempts, created_at, updated_at)
-	VALUES (?, ?, ?, ?, 'pending', 0, ?, ?)
+	INSERT INTO sync_queue (item_type, item_id, action, priority, sort_key, status, attempts, created_at, updated_at)
+	VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, ?)
 	ON CONFLICT(item_type, item_id, action) DO UPDATE SET
 		priority = CASE WHEN EXCLUDED.priority > sync_queue.priority THEN EXCLUDED.priority ELSE sync_queue.priority END,
+		sort_key = EXCLUDED.sort_key,
 		status = CASE WHEN sync_queue.status IN ('completed', 'failed') THEN 'pending' ELSE sync_queue.status END,
 		updated_at = EXCLUDED.updated_at;
 	`
-	_, err := d.conn.Exec(query, itemType, itemID, action, priority, now, now)
+	_, err := d.conn.Exec(query, itemType, itemID, action, priority, sortKey, now, now)
 	return err
 }
 
 // PopNextTask atomically retrieves and marks in_progress the next pending task.
-// High-priority tasks (>= PriorityReconcile) execute before normal round-robin ordering.
+// VIP tasks (>= PriorityVIP) bypass round-robin; all lower priorities alternate by preferredType
+// and drain in priority DESC, sort_key DESC, id ASC order.
 func (d *DB) PopNextTask(preferredType string) (*models.QueueItem, error) {
 	nowTime := time.Now().UTC()
 	now := formatDBTime(nowTime)
 
-	// 1. High-priority tasks first (VIP, Reconcile, etc.)
+	// 1. High-priority VIP tasks first (bypass movie/series round-robin)
 	item, err := d.scanQueueRow(d.conn.QueryRow(`
-		SELECT id, item_type, item_id, action, priority, status, attempts, last_error, created_at, updated_at
+		SELECT id, item_type, item_id, action, priority, sort_key, status, attempts, last_error, created_at, updated_at
 		FROM sync_queue
 		WHERE status = 'pending' AND priority >= ?
-		ORDER BY priority DESC, id ASC
+		ORDER BY priority DESC, sort_key DESC, id ASC
 		LIMIT 1
-	`, models.PriorityReconcile))
+	`, models.PriorityVIP))
 	if err != nil && err != sql.ErrNoRows {
 		return nil, err
 	}
@@ -44,12 +51,12 @@ func (d *DB) PopNextTask(preferredType string) (*models.QueueItem, error) {
 	// 2. Round-robin by preferredType among highest remaining priority tier
 	if item == nil && preferredType != "" {
 		item, err = d.scanQueueRow(d.conn.QueryRow(`
-			SELECT id, item_type, item_id, action, priority, status, attempts, last_error, created_at, updated_at
+			SELECT id, item_type, item_id, action, priority, sort_key, status, attempts, last_error, created_at, updated_at
 			FROM sync_queue
 			WHERE status = 'pending'
 			  AND priority = (SELECT MAX(priority) FROM sync_queue WHERE status = 'pending')
 			  AND item_type = ?
-			ORDER BY id ASC
+			ORDER BY sort_key DESC, id ASC
 			LIMIT 1
 		`, preferredType))
 		if err != nil && err != sql.ErrNoRows {
@@ -60,10 +67,10 @@ func (d *DB) PopNextTask(preferredType string) (*models.QueueItem, error) {
 	// 3. Fallback to any pending task
 	if item == nil {
 		item, err = d.scanQueueRow(d.conn.QueryRow(`
-			SELECT id, item_type, item_id, action, priority, status, attempts, last_error, created_at, updated_at
+			SELECT id, item_type, item_id, action, priority, sort_key, status, attempts, last_error, created_at, updated_at
 			FROM sync_queue
 			WHERE status = 'pending'
-			ORDER BY priority DESC, id ASC
+			ORDER BY priority DESC, sort_key DESC, id ASC
 			LIMIT 1
 		`))
 		if err != nil {
@@ -95,7 +102,7 @@ func (d *DB) scanQueueRow(row *sql.Row) (*models.QueueItem, error) {
 	var item models.QueueItem
 	var lastErr sql.NullString
 	err := row.Scan(
-		&item.ID, &item.ItemType, &item.ItemID, &item.Action, &item.Priority,
+		&item.ID, &item.ItemType, &item.ItemID, &item.Action, &item.Priority, &item.SortKey,
 		&item.Status, &item.Attempts, &lastErr, &item.CreatedAt, &item.UpdatedAt,
 	)
 	if err != nil {
@@ -105,6 +112,96 @@ func (d *DB) scanQueueRow(row *sql.Row) (*models.QueueItem, error) {
 		item.LastError = lastErr.String
 	}
 	return &item, nil
+}
+
+// RefreshPendingSortKeys recomputes sort_key on existing pending queue tasks using the active
+// ingest and auto-activation ordering preferences so config changes reorder queued backlogs.
+func (d *DB) RefreshPendingSortKeys(ingestOrder, autoActivateOrder string) (int64, error) {
+	ingestFields := models.ParseIngestOrder(ingestOrder)
+	autoTokens := models.ParseAutoActivateOrder(autoActivateOrder)
+	autoHasAlpha := false
+	for _, tok := range autoTokens {
+		if tok == "alphabetical" {
+			autoHasAlpha = true
+			break
+		}
+	}
+
+	rows, err := d.conn.Query(`
+		SELECT sq.id, sq.action, sq.sort_key,
+		       COALESCE(m.added_at, s.last_modified, 0),
+		       COALESCE(m.year, s.year, 0),
+		       COALESCE(m.rating, s.rating, '')
+		FROM sync_queue sq
+		LEFT JOIN movie_state m ON sq.item_type = 'movie' AND sq.item_id = m.movie_id
+		LEFT JOIN series_state s ON sq.item_type = 'series' AND sq.item_id = s.series_id
+		WHERE sq.status = 'pending'
+	`)
+	if err != nil {
+		return 0, err
+	}
+
+	type sortUpdate struct {
+		id      int
+		sortKey int64
+	}
+	var updates []sortUpdate
+	for rows.Next() {
+		var id int
+		var action string
+		var oldSortKey, recentTS int64
+		var year int
+		var rating string
+		if sErr := rows.Scan(&id, &action, &oldSortKey, &recentTS, &year, &rating); sErr != nil {
+			rows.Close()
+			return 0, sErr
+		}
+
+		var newKey int64
+		if action == "activate" {
+			if !autoHasAlpha && len(autoTokens) > 0 {
+				newKey = models.ComputeSortKey(autoTokens, recentTS, year, rating)
+			}
+		} else {
+			newKey = models.ComputeSortKey(ingestFields, recentTS, year, rating)
+		}
+
+		if newKey != oldSortKey {
+			updates = append(updates, sortUpdate{id: id, sortKey: newKey})
+		}
+	}
+	rErr := rows.Err()
+	rows.Close()
+	if rErr != nil {
+		return 0, rErr
+	}
+	if len(updates) == 0 {
+		return 0, nil
+	}
+
+	tx, err := d.conn.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	stmt, err := tx.Prepare(`UPDATE sync_queue SET sort_key = ? WHERE id = ?`)
+	if err != nil {
+		return 0, err
+	}
+	defer stmt.Close()
+
+	var updated int64
+	for _, u := range updates {
+		if _, err := stmt.Exec(u.sortKey, u.id); err != nil {
+			return 0, err
+		}
+		updated++
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return updated, nil
 }
 
 func (d *DB) MarkTaskComplete(taskID int) error {
@@ -264,10 +361,10 @@ func (d *DB) GetRecentQueueTasks(limit int, statusFilter string) ([]models.Queue
 	var rows *sql.Rows
 	var err error
 	if statusFilter != "" {
-		query = `SELECT id, item_type, item_id, action, priority, status, attempts, last_error, created_at, updated_at FROM sync_queue WHERE status = ? ORDER BY updated_at DESC LIMIT ?`
+		query = `SELECT id, item_type, item_id, action, priority, sort_key, status, attempts, last_error, created_at, updated_at FROM sync_queue WHERE status = ? ORDER BY updated_at DESC LIMIT ?`
 		rows, err = d.conn.Query(query, statusFilter, limit)
 	} else {
-		query = `SELECT id, item_type, item_id, action, priority, status, attempts, last_error, created_at, updated_at FROM sync_queue ORDER BY updated_at DESC LIMIT ?`
+		query = `SELECT id, item_type, item_id, action, priority, sort_key, status, attempts, last_error, created_at, updated_at FROM sync_queue ORDER BY updated_at DESC LIMIT ?`
 		rows, err = d.conn.Query(query, limit)
 	}
 	if err != nil {
@@ -279,7 +376,7 @@ func (d *DB) GetRecentQueueTasks(limit int, statusFilter string) ([]models.Queue
 	for rows.Next() {
 		var item models.QueueItem
 		var lastErr sql.NullString
-		if err := rows.Scan(&item.ID, &item.ItemType, &item.ItemID, &item.Action, &item.Priority, &item.Status, &item.Attempts, &lastErr, &item.CreatedAt, &item.UpdatedAt); err == nil {
+		if err := rows.Scan(&item.ID, &item.ItemType, &item.ItemID, &item.Action, &item.Priority, &item.SortKey, &item.Status, &item.Attempts, &lastErr, &item.CreatedAt, &item.UpdatedAt); err == nil {
 			if lastErr.Valid {
 				item.LastError = lastErr.String
 			}

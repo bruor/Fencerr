@@ -6,6 +6,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -107,6 +108,14 @@ func (s *Syncer) ReconcileDiskState(ctx context.Context) error {
 	queuedSeriesMap, _ := s.database.GetQueuedItemIDsMap("series")
 	queuedMoviesMap, _ := s.database.GetQueuedItemIDsMap("movie")
 
+	type reconcileCandidate struct {
+		id      int
+		sortKey int64
+	}
+	orderFields := models.ParseIngestOrder(s.cfg.IngestOrder)
+	var seriesToReconcile []reconcileCandidate
+	var moviesToReconcile []reconcileCandidate
+
 	// 2. Audit TV Shows
 	tvRoot := filepath.Join(s.cfg.OutputDir, "TV Shows")
 	if allSeries, err := s.database.GetAllSeriesStates(); err == nil {
@@ -173,8 +182,11 @@ func (s *Syncer) ReconcileDiskState(ctx context.Context) error {
 			}
 
 			if needsReconcile {
-				_ = s.database.EnqueueTask("series", st.SeriesID, "reconcile_series", models.PriorityReconcile)
-				reconcileCount++
+				var sk int64
+				if len(orderFields) > 0 {
+					sk = models.ComputeSortKey(orderFields, st.LastModified, st.Year, st.Rating)
+				}
+				seriesToReconcile = append(seriesToReconcile, reconcileCandidate{id: st.SeriesID, sortKey: sk})
 			}
 		}
 	}
@@ -216,9 +228,38 @@ func (s *Syncer) ReconcileDiskState(ctx context.Context) error {
 			}
 
 			if needsReconcile {
-				_ = s.database.EnqueueTask("movie", mst.MovieID, "reconcile_movie", models.PriorityReconcile)
-				reconcileCount++
+				var sk int64
+				if len(orderFields) > 0 {
+					sk = models.ComputeSortKey(orderFields, mst.AddedAt, mst.Year, mst.Rating)
+				}
+				moviesToReconcile = append(moviesToReconcile, reconcileCandidate{id: mst.MovieID, sortKey: sk})
 			}
+		}
+	}
+
+	if len(orderFields) > 0 {
+		sort.SliceStable(seriesToReconcile, func(i, j int) bool {
+			return seriesToReconcile[i].sortKey > seriesToReconcile[j].sortKey
+		})
+		sort.SliceStable(moviesToReconcile, func(i, j int) bool {
+			return moviesToReconcile[i].sortKey > moviesToReconcile[j].sortKey
+		})
+	}
+
+	maxLen := len(seriesToReconcile)
+	if len(moviesToReconcile) > maxLen {
+		maxLen = len(moviesToReconcile)
+	}
+	for i := 0; i < maxLen; i++ {
+		if i < len(seriesToReconcile) {
+			c := seriesToReconcile[i]
+			_ = s.database.EnqueueTaskWithSortKey("series", c.id, "reconcile_series", models.PriorityReconcile, c.sortKey)
+			reconcileCount++
+		}
+		if i < len(moviesToReconcile) {
+			c := moviesToReconcile[i]
+			_ = s.database.EnqueueTaskWithSortKey("movie", c.id, "reconcile_movie", models.PriorityReconcile, c.sortKey)
+			reconcileCount++
 		}
 	}
 

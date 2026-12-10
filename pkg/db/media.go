@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"dp2strm/pkg/models"
 )
 
 // MovieState represents the SQLite record for a Movie entity.
@@ -764,14 +766,31 @@ func (d *DB) GetDripActivationCandidates(orderMode string, limit int) ([]*Series
 	}
 	nowStr := formatDBTime(time.Now())
 
+	tokens := models.ParseAutoActivateOrder(orderMode)
+	var clauses []string
+	for _, tok := range tokens {
+		switch tok {
+		case "recent":
+			clauses = append(clauses, "last_modified DESC")
+		case "year":
+			clauses = append(clauses, "year DESC")
+		case "rating":
+			clauses = append(clauses, "CAST(NULLIF(rating, '') AS REAL) DESC")
+		case "alphabetical":
+			clauses = append(clauses, "LOWER(title) ASC")
+		}
+	}
+
 	var orderClause string
-	switch strings.ToLower(strings.TrimSpace(orderMode)) {
-	case "rating":
-		orderClause = `CAST(NULLIF(rating, '') AS REAL) DESC, last_modified DESC, series_id DESC`
-	case "alphabetical":
-		orderClause = `LOWER(title) ASC, series_id ASC`
-	default: // "recent"
-		orderClause = `last_modified DESC, series_id DESC`
+	if len(clauses) == 0 {
+		orderClause = "series_id ASC"
+	} else {
+		if tokens[0] == "alphabetical" {
+			clauses = append(clauses, "series_id ASC")
+		} else {
+			clauses = append(clauses, "series_id DESC")
+		}
+		orderClause = strings.Join(clauses, ", ")
 	}
 
 	query := fmt.Sprintf(`

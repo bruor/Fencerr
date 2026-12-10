@@ -39,10 +39,11 @@ services:
       - EMBY_API_KEY=your_emby_api_key
       - EMBY_BATCH_SIZE=25
       - EMBY_EPISODE_BATCH_SIZE=150
+      - INGEST_ORDER=recent,year,rating
       - AUTO_ACTIVATE_DAILY_LIMIT=0
       - AUTO_ACTIVATE_BATCH_SIZE=5
       - AUTO_ACTIVATE_INTERVAL=1h
-      - AUTO_ACTIVATE_ORDER=recent
+      # - AUTO_ACTIVATE_ORDER= # Optional override; inherits INGEST_ORDER by default
       - AUTO_ACTIVATE_PAUSE_ON_PLAYBACK=true
 
       # Emby Stale-Metadata & Playback Self-Healing

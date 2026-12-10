@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -48,8 +49,15 @@ func (s *Syncer) StageCatalog(ctx context.Context) error {
 			fallbackBatch = 25
 		}
 		if dueIDs, err := s.database.GetSeriesDueForFallbackRefresh(s.cfg.SeriesFallbackRefreshInterval, fallbackBatch); err == nil && len(dueIDs) > 0 {
+			orderFields := models.ParseIngestOrder(s.cfg.IngestOrder)
 			for _, sid := range dueIDs {
-				_ = s.database.EnqueueTask("series", sid, "update_episodes", models.PriorityAiring)
+				var sortKey int64
+				if len(orderFields) > 0 {
+					if st, sErr := s.database.GetSeriesState(sid); sErr == nil && st != nil {
+						sortKey = models.ComputeSortKey(orderFields, st.LastModified, st.Year, st.Rating)
+					}
+				}
+				_ = s.database.EnqueueTaskWithSortKey("series", sid, "update_episodes", models.PriorityAiring, sortKey)
 			}
 			log.Printf("[Stager] Queued %d activated series for rolling fallback refresh (interval: %v).", len(dueIDs), s.cfg.SeriesFallbackRefreshInterval)
 		}
@@ -262,6 +270,7 @@ func (s *Syncer) stageMovies(ctx context.Context, movies []models.Movie, exclude
 		catName    string
 		rating     string
 		added      int64
+		sortKey    int64
 		items      []models.Movie
 	}
 
@@ -300,11 +309,25 @@ func (s *Syncer) stageMovies(ctx context.Context, movies []models.Movie, exclude
 			if grp.year == 0 && mv.Year > 0 {
 				grp.year = mv.Year
 			}
+			if (grp.rating == "" || grp.rating == "0") && mv.Rating != "" && mv.Rating != "0" {
+				grp.rating = mv.Rating
+			}
 			if mv.Added > grp.added {
 				grp.added = mv.Added
 			}
 		}
 		grp.items = append(grp.items, mv)
+	}
+
+	orderFields := models.ParseIngestOrder(s.cfg.IngestOrder)
+	if len(orderFields) > 0 {
+		for _, gk := range groupOrder {
+			grp := groupsMap[gk]
+			grp.sortKey = models.ComputeSortKey(orderFields, grp.added, grp.year, grp.rating)
+		}
+		sort.SliceStable(groupOrder, func(i, j int) bool {
+			return groupsMap[groupOrder[i]].sortKey > groupsMap[groupOrder[j]].sortKey
+		})
 	}
 
 	playbackBase := s.cfg.GetPlaybackBaseURL()
@@ -384,7 +407,7 @@ func (s *Syncer) stageMovies(ctx context.Context, movies []models.Movie, exclude
 			if folderChanged {
 				prio = models.PriorityReconcile
 			}
-			_ = s.database.EnqueueTask("movie", canonicalID, "write_movie", prio)
+			_ = s.database.EnqueueTaskWithSortKey("movie", canonicalID, "write_movie", prio, grp.sortKey)
 		}
 	}
 
@@ -396,11 +419,31 @@ func (s *Syncer) stageSeries(ctx context.Context, seriesList []models.Series, ex
 	seenIDs := make(map[int]bool)
 	stagedCount := 0
 
+	type stagedSeriesEntry struct {
+		series  models.Series
+		sortKey int64
+	}
+	orderFields := models.ParseIngestOrder(s.cfg.IngestOrder)
+	entries := make([]stagedSeriesEntry, 0, len(seriesList))
 	for _, srs := range seriesList {
 		if s.isAdultSeries(srs, excludedSrs) {
 			s.purgeAdultSeries(srs.SeriesID)
 			continue
 		}
+		var sortKey int64
+		if len(orderFields) > 0 {
+			sortKey = models.ComputeSortKey(orderFields, srs.LastModified, srs.Year, srs.Rating)
+		}
+		entries = append(entries, stagedSeriesEntry{series: srs, sortKey: sortKey})
+	}
+	if len(orderFields) > 0 {
+		sort.SliceStable(entries, func(i, j int) bool {
+			return entries[i].sortKey > entries[j].sortKey
+		})
+	}
+
+	for _, entry := range entries {
+		srs := entry.series
 		stagedCount++
 		seenIDs[srs.SeriesID] = true
 
@@ -434,7 +477,7 @@ func (s *Syncer) stageSeries(ctx context.Context, seriesList []models.Series, ex
 		folderChanged := oldFolder != "" && oldFolder != folderName
 
 		if isNew {
-			_ = s.database.EnqueueTask("series", srs.SeriesID, "write_series_shell", models.PriorityBatch)
+			_ = s.database.EnqueueTaskWithSortKey("series", srs.SeriesID, "write_series_shell", models.PriorityBatch, entry.sortKey)
 			continue
 		}
 
@@ -450,13 +493,13 @@ func (s *Syncer) stageSeries(ctx context.Context, seriesList []models.Series, ex
 				} else {
 					log.Printf("[Stager] Active Series %q (ID %d) 24h TTL recheck due; queueing episode sync.", cleanTitle, srs.SeriesID)
 				}
-				_ = s.database.EnqueueTask("series", srs.SeriesID, "update_episodes", models.PriorityAiring)
+				_ = s.database.EnqueueTaskWithSortKey("series", srs.SeriesID, "update_episodes", models.PriorityAiring, entry.sortKey)
 			}
 			if folderChanged {
-				_ = s.database.EnqueueTask("series", srs.SeriesID, "reconcile_series", models.PriorityReconcile)
+				_ = s.database.EnqueueTaskWithSortKey("series", srs.SeriesID, "reconcile_series", models.PriorityReconcile, entry.sortKey)
 			}
 		} else if folderChanged {
-			_ = s.database.EnqueueTask("series", srs.SeriesID, "reconcile_series", models.PriorityReconcile)
+			_ = s.database.EnqueueTaskWithSortKey("series", srs.SeriesID, "reconcile_series", models.PriorityReconcile, entry.sortKey)
 		}
 	}
 

@@ -491,3 +491,230 @@ func TestMassDeleteGuardrailPerTypeIsolationAndReconcilerPurgeGuard(t *testing.T
 		t.Fatalf("expected Movie 1 folder preserved on disk after purge guardrail trip: %v", statErr)
 	}
 }
+
+func TestGlobalIngestOrderStagingAndProviderOrder(t *testing.T) {
+	mockXC := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Query().Get("action") {
+		case "get_vod_categories":
+			_, _ = w.Write([]byte(`[{"category_id": "10", "category_name": "Movies"}]`))
+		case "get_series_categories":
+			_, _ = w.Write([]byte(`[{"category_id": "20", "category_name": "Shows"}]`))
+		case "get_vod_streams":
+			// Deliberately unsorted XC response:
+			// 101: ts=1000, year=2024, rating=9.0
+			// 102: ts=2000, year=2021, rating=6.0
+			// 103: ts=1000, year=2025, rating=7.0
+			// 104: ts=1000, year=2025, rating=8.5
+			_, _ = w.Write([]byte(`[
+				{"stream_id": 101, "name": "Old Year", "year": 2024, "rating": "9.0", "added": 1000, "category_id": "10", "container_extension": "mkv"},
+				{"stream_id": 102, "name": "Newest Added", "year": 2021, "rating": "6.0", "added": 2000, "category_id": "10", "container_extension": "mkv"},
+				{"stream_id": 103, "name": "Tie Lower Rating", "year": 2025, "rating": "7.0", "added": 1000, "category_id": "10", "container_extension": "mkv"},
+				{"stream_id": 104, "name": "Tie Higher Rating", "year": 2025, "rating": "8.5", "added": 1000, "category_id": "10", "container_extension": "mkv"}
+			]`))
+		case "get_series":
+			// Deliberately unsorted XC response:
+			// 201: ts=1000, year=2020, rating=9.5
+			// 202: ts=3000, year=2018, rating=6.0
+			// 203: ts=1000, year=2026, rating=7.0
+			// 204: ts=1000, year=2026, rating=8.8
+			_, _ = w.Write([]byte(`[
+				{"series_id": 201, "name": "Show Old", "year": 2020, "rating": "9.5", "last_modified": 1000, "category_id": "20"},
+				{"series_id": 202, "name": "Show Recent", "year": 2018, "rating": "6.0", "last_modified": 3000, "category_id": "20"},
+				{"series_id": 203, "name": "Show Tie Low", "year": 2026, "rating": "7.0", "last_modified": 1000, "category_id": "20"},
+				{"series_id": 204, "name": "Show Tie High", "year": 2026, "rating": "8.8", "last_modified": 1000, "category_id": "20"}
+			]`))
+		}
+	}))
+	defer mockXC.Close()
+
+	// 1. Default global order (recent,year,rating): movies [102, 104, 103, 101], series [202, 204, 203, 201]
+	tempDir1 := t.TempDir()
+	db1, err := db.Open(filepath.Join(tempDir1, "fencerr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db1.Close()
+
+	cfg1 := &models.Config{
+		XCURL:                 mockXC.URL,
+		XCUser:                "u",
+		XCPassword:            "p",
+		OutputDir:             tempDir1,
+		URL:                   "http://fencerr:8080",
+		AdultContent:          "disabled",
+		IngestOrder:           models.DefaultIngestOrder,
+		CircuitBreakerEnabled: true,
+	}
+	s1 := NewSyncer(cfg1, xc.NewClient(cfg1.XCURL, "u", "p", true), db1)
+	if err := s1.StageCatalog(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	var gotSeries, gotMovies []int
+	pref := "series"
+	for {
+		tk, pErr := db1.PopNextTask(pref)
+		if pErr != nil {
+			t.Fatal(pErr)
+		}
+		if tk == nil {
+			break
+		}
+		if tk.ItemType == "series" {
+			gotSeries = append(gotSeries, tk.ItemID)
+			pref = "movie"
+		} else {
+			gotMovies = append(gotMovies, tk.ItemID)
+			pref = "series"
+		}
+		_ = db1.MarkTaskComplete(tk.ID)
+	}
+	wantSeries := []int{202, 204, 203, 201}
+	wantMovies := []int{102, 104, 103, 101}
+	if fmt.Sprint(gotSeries) != fmt.Sprint(wantSeries) {
+		t.Errorf("series pop order = %v; want %v", gotSeries, wantSeries)
+	}
+	if fmt.Sprint(gotMovies) != fmt.Sprint(wantMovies) {
+		t.Errorf("movies pop order = %v; want %v", gotMovies, wantMovies)
+	}
+
+	// 2. Empty IngestOrder ("") -> preserves XC provider listing order [101, 102, 103, 104] & [201, 202, 203, 204]
+	tempDir2 := t.TempDir()
+	db2, err := db.Open(filepath.Join(tempDir2, "fencerr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db2.Close()
+
+	cfg2 := &models.Config{
+		XCURL:                 mockXC.URL,
+		XCUser:                "u",
+		XCPassword:            "p",
+		OutputDir:             tempDir2,
+		URL:                   "http://fencerr:8080",
+		AdultContent:          "disabled",
+		IngestOrder:           "",
+		CircuitBreakerEnabled: true,
+	}
+	s2 := NewSyncer(cfg2, xc.NewClient(cfg2.XCURL, "u", "p", true), db2)
+	if err := s2.StageCatalog(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	var provSeries, provMovies []int
+	pref = "series"
+	for {
+		tk, _ := db2.PopNextTask(pref)
+		if tk == nil {
+			break
+		}
+		if tk.SortKey != 0 {
+			t.Fatalf("expected sort_key=0 for provider order, got %d", tk.SortKey)
+		}
+		if tk.ItemType == "series" {
+			provSeries = append(provSeries, tk.ItemID)
+			pref = "movie"
+		} else {
+			provMovies = append(provMovies, tk.ItemID)
+			pref = "series"
+		}
+		_ = db2.MarkTaskComplete(tk.ID)
+	}
+	if fmt.Sprint(provSeries) != "[201 202 203 204]" {
+		t.Errorf("provider series order = %v; want [201 202 203 204]", provSeries)
+	}
+	if fmt.Sprint(provMovies) != "[101 102 103 104]" {
+		t.Errorf("provider movies order = %v; want [101 102 103 104]", provMovies)
+	}
+}
+
+func TestReconcileDiskStatePrioritizesEmptyFoldersAndAlternates(t *testing.T) {
+	tempDir := t.TempDir()
+	database, err := db.Open(filepath.Join(tempDir, "fencerr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	now := time.Now()
+	_, _, _, _ = database.UpsertMovieFromSync(db.MovieState{MovieID: 1, Title: "Older Movie", Year: 2019, Rating: "8.0", AddedAt: 1000, FolderName: "Older Movie (2019)"}, now)
+	_, _, _, _ = database.UpsertMovieFromSync(db.MovieState{MovieID: 2, Title: "Newer Movie", Year: 2025, Rating: "7.5", AddedAt: 3000, FolderName: "Newer Movie (2025)"}, now)
+	_, _, _, _, _ = database.UpsertSeriesFromSync(db.SeriesState{SeriesID: 10, Title: "Older Show", Year: 2018, Rating: "9.0", LastModified: 1000, FolderName: "Older Show (2018)"}, now)
+	_, _, _, _, _ = database.UpsertSeriesFromSync(db.SeriesState{SeriesID: 20, Title: "Newer Show", Year: 2026, Rating: "7.0", LastModified: 4000, FolderName: "Newer Show (2026)"}, now)
+
+	cfg := &models.Config{
+		OutputDir:   tempDir,
+		URL:         "http://fencerr:8080",
+		IngestOrder: models.DefaultIngestOrder,
+	}
+	s := NewSyncer(cfg, nil, database)
+	if err := s.ReconcileDiskState(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	var popOrder []string
+	pref := "series"
+	for {
+		tk, pErr := database.PopNextTask(pref)
+		if pErr != nil {
+			t.Fatal(pErr)
+		}
+		if tk == nil {
+			break
+		}
+		popOrder = append(popOrder, fmt.Sprintf("%s:%d", tk.ItemType, tk.ItemID))
+		if tk.ItemType == "series" {
+			pref = "movie"
+		} else {
+			pref = "series"
+		}
+		if pErr, _ := s.processQueueTask(context.Background(), tk); pErr != nil {
+			t.Fatalf("processQueueTask failed: %v", pErr)
+		}
+		_ = database.MarkTaskComplete(tk.ID)
+	}
+
+	wantOrder := []string{"series:20", "movie:2", "series:10", "movie:1"}
+	if fmt.Sprint(popOrder) != fmt.Sprint(wantOrder) {
+		t.Fatalf("reconcile pop order = %v; want %v", popOrder, wantOrder)
+	}
+	if _, err := os.Stat(filepath.Join(tempDir, "Movies", "Newer Movie (2025)", "Newer Movie (2025).strm")); err != nil {
+		t.Errorf("expected reconciled movie STRM on disk: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(tempDir, "TV Shows", "Newer Show (2026)", "Season 01", "Newer Show - S01E01.strm")); err != nil {
+		t.Errorf("expected reconciled series STRM on disk: %v", err)
+	}
+}
+
+func TestDripActivationInheritsGlobalIngestOrder(t *testing.T) {
+	tempDir := t.TempDir()
+	database, err := db.Open(filepath.Join(tempDir, "fencerr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	now := time.Now()
+	// Series 1 has newer last_modified (5000) but older year (2015); Series 2 has year 2026
+	_, _, _, _, _ = database.UpsertSeriesFromSync(db.SeriesState{SeriesID: 1, Title: "Old Premiere", Year: 2015, Rating: "9.0", LastModified: 5000}, now)
+	_, _, _, _, _ = database.UpsertSeriesFromSync(db.SeriesState{SeriesID: 2, Title: "New Premiere", Year: 2026, Rating: "7.0", LastModified: 1000}, now)
+
+	cfg := &models.Config{
+		OutputDir:              tempDir,
+		URL:                    "http://fencerr:8080",
+		IngestOrder:            "year,rating",
+		AutoActivateDailyLimit: 5,
+		AutoActivateBatchSize:  1,
+		AutoActivateOrder:      "", // inherits IngestOrder ("year,rating")
+	}
+	s := NewSyncer(cfg, nil, database)
+	if n := s.EnqueueDripBatch(context.Background()); n != 1 {
+		t.Fatalf("expected 1 drip task enqueued, got %d", n)
+	}
+
+	tk, err := database.PopNextTask("series")
+	if err != nil || tk == nil || tk.ItemID != 2 || tk.SortKey == 0 {
+		t.Fatalf("expected Series 2 (year 2026) inherited from IngestOrder='year,rating', got %+v err=%v", tk, err)
+	}
+}

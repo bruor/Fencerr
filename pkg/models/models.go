@@ -52,6 +52,7 @@ type Config struct {
 	CircuitBreakerEnabled  bool          `json:"circuit_breaker_enabled"`
 
 	// Series Drip Auto-Activation & Episode Updates
+	IngestOrder                   string        `json:"ingest_order"`
 	AutoActivateDailyLimit        int           `json:"auto_activate_daily_limit"`
 	AutoActivateBatchSize         int           `json:"auto_activate_batch_size"`
 	AutoActivateInterval          time.Duration `json:"auto_activate_interval"`
@@ -98,6 +99,18 @@ func (c *Config) ResolveDBPath() string {
 	return filepath.Join(out, "fencerr.db")
 }
 
+// EffectiveAutoActivateOrder returns AutoActivateOrder when explicitly set,
+// falling back to the global IngestOrder otherwise.
+func (c *Config) EffectiveAutoActivateOrder() string {
+	if c == nil {
+		return ""
+	}
+	if v := strings.TrimSpace(c.AutoActivateOrder); v != "" {
+		return v
+	}
+	return c.IngestOrder
+}
+
 // Activation placeholder coordinates (Season 01 Episode 01).
 const (
 	ActivationSeasonNumber  = 1
@@ -120,6 +133,7 @@ type QueueItem struct {
 	ItemID    int       `json:"item_id"`
 	Action    string    `json:"action"` // "write_movie", "write_series_shell", "activate", "update_episodes", "reconcile_movie", "reconcile_series"
 	Priority  int       `json:"priority"`
+	SortKey   int64     `json:"sort_key"`
 	Status    string    `json:"status"` // "pending", "in_progress", "completed", "failed"
 	Attempts  int       `json:"attempts"`
 	LastError string    `json:"last_error"`

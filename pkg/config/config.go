@@ -48,10 +48,11 @@ func DefaultConfig() *models.Config {
 		RetentionGraceDays:            7,
 		MassDeleteGuardrailPct:        5.0,
 		CircuitBreakerEnabled:         true,
+		IngestOrder:                   models.DefaultIngestOrder,
 		AutoActivateDailyLimit:        0,
 		AutoActivateBatchSize:         5,
 		AutoActivateInterval:          1 * time.Hour,
-		AutoActivateOrder:             "recent",
+		AutoActivateOrder:             "",
 		AutoActivatePaceDelay:         5 * time.Second,
 		AutoActivateCooldown:          30 * time.Second,
 		AutoActivatePauseOnPlayback:   true,
@@ -198,6 +199,19 @@ func LoadConfig() *models.Config {
 	}
 
 	// Series Drip Auto-Activation & Episode Updates
+	if raw, ok := os.LookupEnv("INGEST_ORDER"); ok {
+		tokens, disabled, invalid := models.ParseOrderTokens(raw, false)
+		if len(invalid) > 0 {
+			log.Printf("[Config] Warning: Ignoring unknown INGEST_ORDER token(s): %s", strings.Join(invalid, ", "))
+		}
+		if disabled {
+			cfg.IngestOrder = ""
+		} else if len(tokens) > 0 {
+			cfg.IngestOrder = strings.Join(tokens, ",")
+		} else {
+			log.Printf("[Config] Warning: INGEST_ORDER %q contains no valid fields; keeping default %q.", raw, models.DefaultIngestOrder)
+		}
+	}
 	if n, ok := parseIntEnv("AUTO_ACTIVATE_DAILY_LIMIT", 0); ok {
 		cfg.AutoActivateDailyLimit = n
 	}
@@ -207,10 +221,21 @@ func LoadConfig() *models.Config {
 	if d, ok := parseDurationEnv("AUTO_ACTIVATE_INTERVAL", false); ok {
 		cfg.AutoActivateInterval = d
 	}
-	if v := strings.ToLower(strings.TrimSpace(os.Getenv("AUTO_ACTIVATE_ORDER"))); v != "" {
-		switch v {
-		case "recent", "rating", "alphabetical":
-			cfg.AutoActivateOrder = v
+	if raw, ok := os.LookupEnv("AUTO_ACTIVATE_ORDER"); ok {
+		if strings.TrimSpace(raw) == "" {
+			cfg.AutoActivateOrder = ""
+		} else {
+			tokens, disabled, invalid := models.ParseOrderTokens(raw, true)
+			if len(invalid) > 0 {
+				log.Printf("[Config] Warning: Ignoring unknown AUTO_ACTIVATE_ORDER token(s): %s", strings.Join(invalid, ", "))
+			}
+			if disabled {
+				cfg.AutoActivateOrder = "provider"
+			} else if len(tokens) > 0 {
+				cfg.AutoActivateOrder = strings.Join(tokens, ",")
+			} else {
+				log.Printf("[Config] Warning: AUTO_ACTIVATE_ORDER %q contains no valid fields; inheriting INGEST_ORDER.", raw)
+			}
 		}
 	}
 	if d, ok := parseDurationEnv("AUTO_ACTIVATE_PACE_DELAY", true); ok {

@@ -268,33 +268,57 @@ func TestBatchMarkTasksCompleteAndQueueTypeIndex(t *testing.T) {
 	}
 	defer database.Close()
 
-	// Verify EXPLAIN QUERY PLAN uses idx_sync_queue_type_poll for round-robin item_type polling
-	rows, err := database.conn.Query(`
-		EXPLAIN QUERY PLAN
-		SELECT id, item_type, item_id, action, priority, status, attempts, last_error, created_at, updated_at
+	// Verify EXPLAIN QUERY PLAN uses idx_sync_queue_type_poll and idx_sync_queue_poll without temp B-trees
+	assertQueryPlan := func(query, wantIndex string) {
+		t.Helper()
+		rows, qErr := database.conn.Query("EXPLAIN QUERY PLAN " + query)
+		if qErr != nil {
+			t.Fatal(qErr)
+		}
+		var planText strings.Builder
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			if sErr := rows.Scan(&id, &parent, &notused, &detail); sErr == nil {
+				planText.WriteString(detail)
+				planText.WriteByte('\n')
+			}
+		}
+		rows.Close()
+		out := planText.String()
+		if !strings.Contains(out, wantIndex) {
+			t.Fatalf("expected query plan to use %s, got:\n%s", wantIndex, out)
+		}
+		if strings.Contains(strings.ToUpper(out), "TEMP B-TREE") {
+			t.Fatalf("unexpected TEMP B-TREE sort in query plan for %s:\n%s", wantIndex, out)
+		}
+	}
+
+	assertQueryPlan(`
+		SELECT id, item_type, item_id, action, priority, sort_key, status, attempts, last_error, created_at, updated_at
 		FROM sync_queue
 		WHERE status = 'pending'
 		  AND priority = (SELECT MAX(priority) FROM sync_queue WHERE status = 'pending')
 		  AND item_type = 'series'
-		ORDER BY id ASC
+		ORDER BY sort_key DESC, id ASC
 		LIMIT 1
-	`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var planText strings.Builder
-	for rows.Next() {
-		var id, parent, notused int
-		var detail string
-		if sErr := rows.Scan(&id, &parent, &notused, &detail); sErr == nil {
-			planText.WriteString(detail)
-			planText.WriteByte('\n')
-		}
-	}
-	rows.Close()
-	if !strings.Contains(planText.String(), "idx_sync_queue_type_poll") {
-		t.Fatalf("expected query plan to use idx_sync_queue_type_poll, got:\n%s", planText.String())
-	}
+	`, "idx_sync_queue_type_poll")
+
+	assertQueryPlan(`
+		SELECT id, item_type, item_id, action, priority, sort_key, status, attempts, last_error, created_at, updated_at
+		FROM sync_queue
+		WHERE status = 'pending' AND priority >= 100
+		ORDER BY priority DESC, sort_key DESC, id ASC
+		LIMIT 1
+	`, "idx_sync_queue_poll")
+
+	assertQueryPlan(`
+		SELECT id, item_type, item_id, action, priority, sort_key, status, attempts, last_error, created_at, updated_at
+		FROM sync_queue
+		WHERE status = 'pending'
+		ORDER BY priority DESC, sort_key DESC, id ASC
+		LIMIT 1
+	`, "idx_sync_queue_poll")
 
 	// Verify MarkTasksComplete removes a batch of tasks atomically
 	for i := 1; i <= 5; i++ {
@@ -473,5 +497,175 @@ func TestSameTitleYearDifferentTMDBIDsCoexist(t *testing.T) {
 
 	if match, sErr := database.FindSeriesByFingerprint(1001, "11111", "", "Life", 2009); sErr != nil || match != nil {
 		t.Fatalf("expected nil series fingerprint match across distinct TMDB IDs, got %+v (err=%v)", match, sErr)
+	}
+}
+
+func TestV2SchemaSortKeyAutoMigration(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "fencerr.db")
+	rawConn, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	_, err = rawConn.Exec(`
+		CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+		INSERT INTO schema_meta (key, value) VALUES ('version', '2');
+		CREATE TABLE sync_queue (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			item_type TEXT NOT NULL,
+			item_id INTEGER NOT NULL,
+			action TEXT NOT NULL,
+			priority INTEGER NOT NULL DEFAULT 10,
+			status TEXT NOT NULL DEFAULT 'pending',
+			attempts INTEGER NOT NULL DEFAULT 0,
+			last_error TEXT DEFAULT '',
+			created_at DATETIME NOT NULL,
+			updated_at DATETIME NOT NULL,
+			UNIQUE(item_type, item_id, action)
+		);
+		CREATE INDEX idx_sync_queue_poll ON sync_queue(status, priority DESC, id ASC);
+		CREATE INDEX idx_sync_queue_type_poll ON sync_queue(status, priority DESC, item_type, id ASC);
+		INSERT INTO sync_queue (item_type, item_id, action, priority, status, created_at, updated_at)
+		VALUES ('movie', 55, 'write_movie', 10, 'pending', '2026-01-01 00:00:00', '2026-01-01 00:00:00');
+	`)
+	if err != nil {
+		t.Fatalf("seed legacy v2 db: %v", err)
+	}
+	_ = rawConn.Close()
+
+	database, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open(migrated v2 db) failed: %v", err)
+	}
+	defer database.Close()
+
+	for _, idxName := range []string{"idx_sync_queue_poll", "idx_sync_queue_type_poll"} {
+		var idxSQL string
+		if qErr := database.conn.QueryRow(`SELECT sql FROM sqlite_master WHERE type='index' AND name=?`, idxName).Scan(&idxSQL); qErr != nil {
+			t.Fatalf("missing index %s: %v", idxName, qErr)
+		}
+		if !strings.Contains(strings.ToLower(idxSQL), "sort_key") {
+			t.Fatalf("expected %s to be recreated with sort_key, got %s", idxName, idxSQL)
+		}
+	}
+
+	task, err := database.PopNextTask("movie")
+	if err != nil || task == nil || task.ItemID != 55 || task.SortKey != 0 {
+		t.Fatalf("expected migrated pending task popped cleanly, got %+v err=%v", task, err)
+	}
+}
+
+func TestQueueSortKeyOrderingReconcileRoundRobinAndRefresh(t *testing.T) {
+	database, err := Open(filepath.Join(t.TempDir(), "fencerr.db"))
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer database.Close()
+
+	now := time.Now()
+	// Movies: M1 (old ts, newest year 2026), M2 (newest ts, older year 2020)
+	_, _, _, _ = database.UpsertMovieFromSync(MovieState{MovieID: 1, Title: "M1", Year: 2026, Rating: "7.0", AddedAt: 1000}, now)
+	_, _, _, _ = database.UpsertMovieFromSync(MovieState{MovieID: 2, Title: "M2", Year: 2020, Rating: "9.0", AddedAt: 2000}, now)
+	// Series: S1 (old ts, newest year 2026), S2 (newest ts, older year 2021)
+	_, _, _, _, _ = database.UpsertSeriesFromSync(SeriesState{SeriesID: 11, Title: "S1", Year: 2026, Rating: "7.5", LastModified: 1000}, now)
+	_, _, _, _, _ = database.UpsertSeriesFromSync(SeriesState{SeriesID: 12, Title: "S2", Year: 2021, Rating: "9.5", LastModified: 2000}, now)
+
+	recentFields := models.ParseIngestOrder("recent,year,rating")
+	_ = database.EnqueueTaskWithSortKey("series", 11, "reconcile_series", models.PriorityReconcile, models.ComputeSortKey(recentFields, 1000, 2026, "7.5"))
+	_ = database.EnqueueTaskWithSortKey("series", 12, "reconcile_series", models.PriorityReconcile, models.ComputeSortKey(recentFields, 2000, 2021, "9.5"))
+	_ = database.EnqueueTaskWithSortKey("movie", 1, "reconcile_movie", models.PriorityReconcile, models.ComputeSortKey(recentFields, 1000, 2026, "7.0"))
+	_ = database.EnqueueTaskWithSortKey("movie", 2, "reconcile_movie", models.PriorityReconcile, models.ComputeSortKey(recentFields, 2000, 2020, "9.0"))
+
+	// PriorityVIP must jump ahead and bypass round-robin
+	_ = database.EnqueueTaskWithSortKey("series", 99, "activate", models.PriorityVIP, 0)
+	_ = database.EnqueueTaskWithSortKey("series", 98, "activate", models.PriorityVIP, 0)
+
+	vip1, _ := database.PopNextTask("movie")
+	vip2, _ := database.PopNextTask("movie")
+	if vip1 == nil || vip1.ItemID != 99 || vip2 == nil || vip2.ItemID != 98 {
+		t.Fatalf("expected both VIP tasks before round-robin reconcile, got %+v, %+v", vip1, vip2)
+	}
+
+	// Reconcile tasks must round-robin (series -> movie -> series -> movie) by sort_key DESC
+	r1, _ := database.PopNextTask("series")
+	r2, _ := database.PopNextTask("movie")
+	r3, _ := database.PopNextTask("series")
+	r4, _ := database.PopNextTask("movie")
+	if r1 == nil || r1.ItemID != 12 || r2 == nil || r2.ItemID != 2 || r3 == nil || r3.ItemID != 11 || r4 == nil || r4.ItemID != 1 {
+		t.Fatalf("expected 1:1 reconcile round-robin by recent sort_key (12, 2, 11, 1), got %+v %+v %+v %+v", r1, r2, r3, r4)
+	}
+
+	// Test RefreshPendingSortKeys reorders pending queue without deadlocking on SetMaxOpenConns(1)
+	_ = database.EnqueueTaskWithSortKey("movie", 1, "write_movie", models.PriorityBatch, models.ComputeSortKey(recentFields, 1000, 2026, "7.0"))
+	_ = database.EnqueueTaskWithSortKey("movie", 2, "write_movie", models.PriorityBatch, models.ComputeSortKey(recentFields, 2000, 2020, "9.0"))
+	_ = database.EnqueueTaskWithSortKey("series", 11, "activate", models.PriorityAutoActivate, models.ComputeSortKey(recentFields, 1000, 2026, "7.5"))
+	_ = database.EnqueueTaskWithSortKey("series", 12, "activate", models.PriorityAutoActivate, models.ComputeSortKey(recentFields, 2000, 2021, "9.5"))
+
+	updated, err := database.RefreshPendingSortKeys("year,recent", "alphabetical")
+	if err != nil {
+		t.Fatalf("RefreshPendingSortKeys failed: %v", err)
+	}
+	if updated != 4 {
+		t.Fatalf("expected 4 updated pending tasks, got %d", updated)
+	}
+
+	// PriorityAutoActivate (15) pops before PriorityBatch (10); alphabetical resets sort_key=0 -> FIFO id ASC (11 then 12)
+	a1, _ := database.PopNextTask("series")
+	a2, _ := database.PopNextTask("series")
+	if a1 == nil || a1.ItemID != 11 || a1.SortKey != 0 || a2 == nil || a2.ItemID != 12 || a2.SortKey != 0 {
+		t.Fatalf("expected alphabetical activate tasks with sort_key=0 FIFO, got %+v %+v", a1, a2)
+	}
+
+	// Movies now sorted by year DESC -> Movie 1 (2026) before Movie 2 (2020)
+	m1, _ := database.PopNextTask("movie")
+	m2, _ := database.PopNextTask("movie")
+	if m1 == nil || m1.ItemID != 1 || m2 == nil || m2.ItemID != 2 {
+		t.Fatalf("expected Movie 1 (2026) before Movie 2 (2020) after RefreshPendingSortKeys, got %+v %+v", m1, m2)
+	}
+	if err := database.MarkTasksComplete([]int{m1.ID, m2.ID}); err != nil {
+		t.Fatalf("MarkTasksComplete failed: %v", err)
+	}
+
+	// Re-enqueue and switch to provider order ("") -> sort_key resets to 0
+	_ = database.EnqueueTaskWithSortKey("movie", 2, "write_movie", models.PriorityBatch, 99999)
+	_ = database.EnqueueTaskWithSortKey("movie", 1, "write_movie", models.PriorityBatch, 11111)
+	if _, err := database.RefreshPendingSortKeys("", ""); err != nil {
+		t.Fatalf("RefreshPendingSortKeys provider order failed: %v", err)
+	}
+	p1, _ := database.PopNextTask("movie")
+	p2, _ := database.PopNextTask("movie")
+	if p1 == nil || p1.ItemID != 2 || p1.SortKey != 0 || p2 == nil || p2.ItemID != 1 || p2.SortKey != 0 {
+		t.Fatalf("expected provider order (id ASC, sort_key=0: 2 then 1), got %+v %+v", p1, p2)
+	}
+}
+
+func TestDripCandidatesCSVOrdering(t *testing.T) {
+	database, err := Open(filepath.Join(t.TempDir(), "fencerr.db"))
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer database.Close()
+
+	now := time.Now()
+	_, _, _, _, _ = database.UpsertSeriesFromSync(SeriesState{SeriesID: 1, Title: "Show 2022", Year: 2022, Rating: "9.5", LastModified: 1000}, now)
+	_, _, _, _, _ = database.UpsertSeriesFromSync(SeriesState{SeriesID: 2, Title: "Show 2026 Low", Year: 2026, Rating: "6.0", LastModified: 1000}, now)
+	_, _, _, _, _ = database.UpsertSeriesFromSync(SeriesState{SeriesID: 3, Title: "Show 2026 High", Year: 2026, Rating: "8.5", LastModified: 1000}, now)
+	_, _, _, _, _ = database.UpsertSeriesFromSync(SeriesState{SeriesID: 4, Title: "Show 2019 Recent", Year: 2019, Rating: "5.0", LastModified: 5000}, now)
+
+	// recent,year,rating -> 4 (ts 5000), 3 (ts 1000, 2026, 8.5), 2 (ts 1000, 2026, 6.0), 1 (ts 1000, 2022, 9.5)
+	got, err := database.GetDripActivationCandidates("recent,year,rating", 10)
+	if err != nil || len(got) != 4 || got[0].SeriesID != 4 || got[1].SeriesID != 3 || got[2].SeriesID != 2 || got[3].SeriesID != 1 {
+		t.Fatalf("unexpected recent,year,rating order: %+v err=%v", got, err)
+	}
+
+	// year,rating -> 3 (2026, 8.5), 2 (2026, 6.0), 1 (2022, 9.5), 4 (2019, 5.0)
+	got, err = database.GetDripActivationCandidates("year,rating", 10)
+	if err != nil || len(got) != 4 || got[0].SeriesID != 3 || got[1].SeriesID != 2 || got[2].SeriesID != 1 || got[3].SeriesID != 4 {
+		t.Fatalf("unexpected year,rating order: %+v err=%v", got, err)
+	}
+
+	// "" -> provider order (series_id ASC: 1, 2, 3, 4)
+	got, err = database.GetDripActivationCandidates("", 10)
+	if err != nil || len(got) != 4 || got[0].SeriesID != 1 || got[1].SeriesID != 2 || got[2].SeriesID != 3 || got[3].SeriesID != 4 {
+		t.Fatalf("unexpected provider order: %+v err=%v", got, err)
 	}
 }

@@ -75,7 +75,7 @@ flowchart LR
 
 - **Zero Admin API Keys Required:** Syncs purely over standard Xtream Codes (`player_api.php`) endpoints — no Dispatcharr Admin REST keys or slow page scraping.
 - **Zero-Bloat Disk Layout:** Writes only `.strm` files (plus the temporary S01E01 activation `.nfo`). Emby scrapes posters, fanart, and metadata cleanly via `[tmdbid=...]` folder names.
-- **Gradual Drip Series Auto-Activation:** Optionally activate unactivated shows slowly over time (`AUTO_ACTIVATE_DAILY_LIMIT`), ordered by `recent`, `rating`, or `alphabetical`, automatically pausing while someone is watching in Emby.
+- **Gradual Drip Series Auto-Activation:** Optionally activate unactivated shows slowly over time (`AUTO_ACTIVATE_DAILY_LIMIT`), globally ordered via `INGEST_ORDER` (default `recent,year,rating`, or overridable via `AUTO_ACTIVATE_ORDER` including `alphabetical`), automatically pausing while someone is watching in Emby.
 - **Accurate Episode Drops (`last_modified` Diffing):** Tracks upstream `last_modified` stamps so Fencerr only fetches episode lists when a series actually updates — enhanced by the optional [Dispatcharr Companion Plugin](integrations/dispatcharr/README.md).
 - **Two-Layer Emby Self-Healing:** Automatically nudges Emby when stream URLs or containers change, clears residual placeholder metadata, and watches active playback starts to recover from stale `.strm` entries.
 - **Built-In Rate-Limit & Catalog Guardrails:** Trips a circuit breaker on HTTP `429` responses, waits through a configurable grace period before purging disappeared titles, and aborts accidental mass deletions (`MASS_DELETE_GUARDRAIL_PCT`).
@@ -196,11 +196,12 @@ Point your Emby **Movies** library at `/data/strm/Movies` and **TV Shows** libra
 | `EMBY_MOVIES_LIBRARY` | `""` | Optional Movies library name override when auto-detection needs disambiguation. |
 | `EMBY_BATCH_SIZE` | `25` | New movies or Pass-1 series placeholders written before flushing an Emby scan batch. |
 | `EMBY_EPISODE_BATCH_SIZE` | `150` | New episode `.strm` files written before flushing an Emby scan batch. |
+| `INGEST_ORDER` | `recent,year,rating` | Global CSV priority hierarchy (`recent`, `year`, `rating`) applied across initial staging, disk reconciliation, and drip auto-activation. Set empty (`""`) or `provider`/`none` to preserve upstream XC listing order. |
 | `ACTIVATION_REFRESH_DELAY` | `10s` | Wait time after episode activation before triggering Emby's targeted series refresh. |
 | `AUTO_ACTIVATE_DAILY_LIMIT` | `0` | Max series auto-activated per 24h (`0` disables background drip; play-to-activate only). |
 | `AUTO_ACTIVATE_BATCH_SIZE` | `5` | Max unactivated shows queued per drip evaluation tick. |
 | `AUTO_ACTIVATE_INTERVAL` | `1h` | How often Fencerr checks for drip auto-activation candidates. |
-| `AUTO_ACTIVATE_ORDER` | `recent` | Selection order for drip activation: `recent`, `rating`, or `alphabetical`. |
+| `AUTO_ACTIVATE_ORDER` | `""` (inherits `INGEST_ORDER`) | Optional drip-only ordering override: CSV of `recent`, `year`, `rating`, `alphabetical` (or `provider`/`none`). |
 | `AUTO_ACTIVATE_PACE_DELAY` | `5s` | Minimum pause between consecutive `get_series_info` calls during drip activation. |
 | `AUTO_ACTIVATE_COOLDOWN` | `30s` | Cooldown after a drip scan batch finishes before starting the next batch. |
 | `AUTO_ACTIVATE_PAUSE_ON_PLAYBACK` | `true` | Pause background drip activation whenever Emby reports active playback. |

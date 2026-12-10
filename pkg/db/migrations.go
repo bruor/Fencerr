@@ -92,6 +92,7 @@ func (d *DB) initAndMigrateSchema() error {
 		item_id INTEGER NOT NULL,
 		action TEXT NOT NULL,
 		priority INTEGER NOT NULL DEFAULT 10,
+		sort_key INTEGER NOT NULL DEFAULT 0,
 		status TEXT NOT NULL DEFAULT 'pending',
 		attempts INTEGER NOT NULL DEFAULT 0,
 		last_error TEXT DEFAULT '',
@@ -119,6 +120,10 @@ func (d *DB) initAndMigrateSchema() error {
 		}
 	}
 
+	if err := d.ensureSyncQueueSortKeySchema(); err != nil {
+		return err
+	}
+
 	// Ensure v2 indexes exist (after any legacy index referencing dropped v1 columns has been replaced).
 	indexes := `
 	CREATE INDEX IF NOT EXISTS idx_series_state_activated ON series_state(is_activated, deleted_at);
@@ -131,14 +136,54 @@ func (d *DB) initAndMigrateSchema() error {
 	CREATE INDEX IF NOT EXISTS idx_movie_state_imdb ON movie_state(imdb_id);
 	CREATE INDEX IF NOT EXISTS idx_movie_state_title_year ON movie_state(title, year);
 	CREATE INDEX IF NOT EXISTS idx_stream_variants_lookup ON stream_variants(item_id, item_type, season_num, episode_num, variant_key);
-	CREATE INDEX IF NOT EXISTS idx_sync_queue_poll ON sync_queue(status, priority DESC, id ASC);
-	CREATE INDEX IF NOT EXISTS idx_sync_queue_type_poll ON sync_queue(status, priority DESC, item_type, id ASC);
+	CREATE INDEX IF NOT EXISTS idx_sync_queue_poll ON sync_queue(status, priority DESC, sort_key DESC, id ASC);
+	CREATE INDEX IF NOT EXISTS idx_sync_queue_type_poll ON sync_queue(status, priority DESC, item_type, sort_key DESC, id ASC);
 	CREATE INDEX IF NOT EXISTS idx_activation_audit_time ON activation_audit(source, activated_at);
 	`
 	if _, err := d.conn.Exec(indexes); err != nil {
 		return err
 	}
 
+	return nil
+}
+
+func (d *DB) ensureSyncQueueSortKeySchema() error {
+	rows, err := d.conn.Query(`PRAGMA table_info(sync_queue);`)
+	if err != nil {
+		return err
+	}
+	hasSortKey := false
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, colType string
+		var dflt sql.NullString
+		if sErr := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); sErr == nil {
+			if strings.EqualFold(name, "sort_key") {
+				hasSortKey = true
+			}
+		}
+	}
+	rErr := rows.Err()
+	rows.Close()
+	if rErr != nil {
+		return rErr
+	}
+
+	if !hasSortKey {
+		if _, err := d.conn.Exec(`ALTER TABLE sync_queue ADD COLUMN sort_key INTEGER NOT NULL DEFAULT 0;`); err != nil {
+			return err
+		}
+	}
+
+	for _, idxName := range []string{"idx_sync_queue_poll", "idx_sync_queue_type_poll"} {
+		var idxSQL sql.NullString
+		qErr := d.conn.QueryRow(`SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?`, idxName).Scan(&idxSQL)
+		if qErr == nil && idxSQL.Valid && !strings.Contains(strings.ToLower(idxSQL.String), "sort_key") {
+			if _, dErr := d.conn.Exec(`DROP INDEX IF EXISTS ` + idxName); dErr != nil {
+				return dErr
+			}
+		}
+	}
 	return nil
 }
 

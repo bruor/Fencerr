@@ -239,8 +239,12 @@ func (s *Syncer) dripActivatorLoop(ctx context.Context) {
 	if interval <= 0 {
 		interval = 1 * time.Hour
 	}
+	orderLabel := s.cfg.EffectiveAutoActivateOrder()
+	if orderLabel == "" {
+		orderLabel = "provider"
+	}
 	log.Printf("[Drip] Background series auto-activation active (daily limit: %d, batch: %d, order: %s, interval: %v).",
-		s.cfg.AutoActivateDailyLimit, s.cfg.AutoActivateBatchSize, s.cfg.AutoActivateOrder, interval)
+		s.cfg.AutoActivateDailyLimit, s.cfg.AutoActivateBatchSize, orderLabel, interval)
 
 	// Short initial delay so initial sync/reconciler settle cleanly
 	select {
@@ -295,20 +299,45 @@ func (s *Syncer) EnqueueDripBatch(ctx context.Context) int {
 		batchLimit = remaining
 	}
 
-	candidates, err := s.database.GetDripActivationCandidates(s.cfg.AutoActivateOrder, batchLimit)
+	order := s.cfg.EffectiveAutoActivateOrder()
+	candidates, err := s.database.GetDripActivationCandidates(order, batchLimit)
 	if err != nil || len(candidates) == 0 {
 		return 0
 	}
 
+	autoTokens := models.ParseAutoActivateOrder(order)
+	hasAlpha := false
+	for _, tok := range autoTokens {
+		if tok == "alphabetical" {
+			hasAlpha = true
+			break
+		}
+	}
+	var sortFields []string
+	if !hasAlpha {
+		sortFields = models.ParseIngestOrder(order)
+	}
+
 	enqueued := 0
 	for _, cand := range candidates {
-		if err := s.database.EnqueueTask("series", cand.SeriesID, "activate", models.PriorityAutoActivate); err == nil {
+		var err error
+		if len(sortFields) > 0 {
+			sk := models.ComputeSortKey(sortFields, cand.LastModified, cand.Year, cand.Rating)
+			err = s.database.EnqueueTaskWithSortKey("series", cand.SeriesID, "activate", models.PriorityAutoActivate, sk)
+		} else {
+			err = s.database.EnqueueTask("series", cand.SeriesID, "activate", models.PriorityAutoActivate)
+		}
+		if err == nil {
 			enqueued++
 		}
 	}
 	if enqueued > 0 {
+		orderLabel := order
+		if orderLabel == "" {
+			orderLabel = "provider"
+		}
 		log.Printf("[Drip] Enqueued %d series for gradual auto-activation (order: %s, daily usage: %d/%d).",
-			enqueued, s.cfg.AutoActivateOrder, usedToday, s.cfg.AutoActivateDailyLimit)
+			enqueued, orderLabel, usedToday, s.cfg.AutoActivateDailyLimit)
 	}
 	return enqueued
 }
@@ -365,7 +394,9 @@ func (s *Syncer) RediscoverMovie(ctx context.Context, movieID int) (int, string,
 		StreamID:           strconv.Itoa(matched.StreamID),
 		ContainerExtension: matched.ContainerExtension,
 	})
-	_ = s.database.EnqueueTask("movie", matched.StreamID, "reconcile_movie", models.PriorityReconcile)
+	orderFields := models.ParseIngestOrder(s.cfg.IngestOrder)
+	sortKey := models.ComputeSortKey(orderFields, matched.Added, matched.Year, matched.Rating)
+	_ = s.database.EnqueueTaskWithSortKey("movie", matched.StreamID, "reconcile_movie", models.PriorityReconcile, sortKey)
 
 	log.Printf("[Rediscovery] Recovered soft-deleted movie %q (ID %d -> %d).", cleanTitle, movieID, matched.StreamID)
 	return matched.StreamID, targetURL, nil
@@ -381,7 +412,16 @@ func (s *Syncer) RediscoverSeries(ctx context.Context, seriesID int) (int, error
 	if info, err := s.source.GetSeriesInfo(ctx, seriesID); err == nil && len(info.Episodes) > 0 {
 		_ = s.database.ClearSeriesDeleted(seriesID)
 		_, _, _, _ = s.ResolveSeriesStreamVariants(ctx, seriesID, false)
-		_ = s.database.EnqueueTask("series", seriesID, "reconcile_series", models.PriorityReconcile)
+		var sortKey int64
+		orderFields := models.ParseIngestOrder(s.cfg.IngestOrder)
+		if len(orderFields) > 0 {
+			if st, _ := s.database.GetSeriesState(seriesID); st != nil {
+				sortKey = models.ComputeSortKey(orderFields, st.LastModified, st.Year, st.Rating)
+			} else {
+				sortKey = models.ComputeSortKey(orderFields, info.Series.LastModified, info.Series.Year, info.Series.Rating)
+			}
+		}
+		_ = s.database.EnqueueTaskWithSortKey("series", seriesID, "reconcile_series", models.PriorityReconcile, sortKey)
 		return seriesID, nil
 	}
 
@@ -407,7 +447,9 @@ func (s *Syncer) RediscoverSeries(ctx context.Context, seriesID int) (int, error
 				LastModified: srs.LastModified,
 			}, time.Now())
 			if _, _, _, rErr := s.ResolveSeriesStreamVariants(ctx, srs.SeriesID, false); rErr == nil {
-				_ = s.database.EnqueueTask("series", srs.SeriesID, "reconcile_series", models.PriorityReconcile)
+				orderFields := models.ParseIngestOrder(s.cfg.IngestOrder)
+				sortKey := models.ComputeSortKey(orderFields, srs.LastModified, srs.Year, srs.Rating)
+				_ = s.database.EnqueueTaskWithSortKey("series", srs.SeriesID, "reconcile_series", models.PriorityReconcile, sortKey)
 				log.Printf("[Rediscovery] Recovered soft-deleted series %q (ID %d -> %d).", cleanTitle, seriesID, srs.SeriesID)
 				return srs.SeriesID, nil
 			}

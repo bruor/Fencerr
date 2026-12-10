@@ -210,14 +210,23 @@ func (s *Syncer) StartWorkers(ctx context.Context) {
 		} else if pruned > 0 {
 			log.Printf("[Syncer] Pruned %d duplicate queue task(s)", pruned)
 		}
+		if updated, err := s.database.RefreshPendingSortKeys(s.cfg.IngestOrder, s.cfg.EffectiveAutoActivateOrder()); err != nil {
+			log.Printf("[Syncer] Error refreshing queue sort keys: %v", err)
+		} else if updated > 0 {
+			log.Printf("[Syncer] Refreshed sort keys for %d pending queue task(s)", updated)
+		}
 	}
 
 	workerCtx, cancel := context.WithCancel(ctx)
 	s.workerCancel = cancel
 
+	orderLabel := s.cfg.IngestOrder
+	if orderLabel == "" {
+		orderLabel = "provider"
+	}
 	summary := s.GetQueueProgressSummary()
-	log.Printf("[Queue] Starting coordinated Emby ingestion worker (Item Batch: %d, Episode Batch: %d) | Initial Queue: %s | %s",
-		s.embyItemBatchSize(), s.embyEpisodeBatchSize(), summary.RemainingString(), summary.EstimateString())
+	log.Printf("[Queue] Starting coordinated Emby ingestion worker (Item Batch: %d, Episode Batch: %d, Order: %s) | Initial Queue: %s | %s",
+		s.embyItemBatchSize(), s.embyEpisodeBatchSize(), orderLabel, summary.RemainingString(), summary.EstimateString())
 
 	s.workerWg.Add(1)
 	go s.embyWorkerLoop(workerCtx)
