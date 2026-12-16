@@ -267,13 +267,30 @@ func (s *Syncer) dripActivatorLoop(ctx context.Context) {
 	}
 }
 
-// EnqueueDripBatch checks daily limits, VIP locks, and active Emby viewers, then enqueues
-// eligible unactivated series at PriorityAutoActivate (15).
+// EnqueueDripBatch checks queue idle state, daily limits, VIP locks, and active Emby viewers,
+// then enqueues eligible unactivated series at PriorityAutoActivate (5).
 func (s *Syncer) EnqueueDripBatch(ctx context.Context) int {
 	if s.database == nil || s.cfg.AutoActivateDailyLimit <= 0 {
 		return 0
 	}
 	if s.IsVIPActivationInProgress() || s.isCircuitTripped() {
+		return 0
+	}
+	if s.IsStagingInProgress() {
+		log.Println("[Drip] Catalog staging in progress; deferring drip auto-activation batch.")
+		return 0
+	}
+	higher, queuedDrip, qErr := s.database.CountActiveTasksByTier()
+	if qErr != nil {
+		log.Printf("[Drip] Error checking queue state: %v", qErr)
+		return 0
+	}
+	if higher > 0 {
+		log.Printf("[Drip] Deferring drip auto-activation batch: %d higher-priority task(s) still queued.", higher)
+		return 0
+	}
+	if queuedDrip > 0 {
+		log.Printf("[Drip] Deferring drip auto-activation batch: %d drip activation task(s) already queued.", queuedDrip)
 		return 0
 	}
 	if s.cfg.AutoActivatePauseOnPlayback && s.embyClient != nil && s.embyClient.IsConfigured() && s.embyClient.HasActivePlayback(ctx) {

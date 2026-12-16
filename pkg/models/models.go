@@ -117,13 +117,13 @@ const (
 	ActivationEpisodeNumber = 1
 )
 
-// Queue priorities (Strict Priority Ordering: VIP > Reconcile > Airing > AutoActivate > Batch).
+// Queue priorities (Strict Priority Ordering: VIP > Reconcile > Airing > Batch > AutoActivate).
 const (
 	PriorityVIP          = 100 // On-demand user playback activation
 	PriorityReconcile    = 50  // Daily reconciliation & maintenance
 	PriorityAiring       = 30  // Activated series episode updates
-	PriorityAutoActivate = 15  // Background drip series activation
 	PriorityBatch        = 10  // Pass 1 catalog staging
+	PriorityAutoActivate = 5   // Background drip series activation (idle lowest-priority job)
 )
 
 // QueueItem represents a task in the SQLite persistent sync_queue.

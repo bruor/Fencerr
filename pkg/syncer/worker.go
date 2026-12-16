@@ -100,8 +100,12 @@ func (s *Syncer) embyWorkerLoop(ctx context.Context) {
 			preferredType = "series"
 		}
 
-		// Background drip activation guards (active viewer yield + daily cap + pace delay)
+		// Background drip activation guards (disabled check + active viewer yield + daily cap + pace delay)
 		if task.Action == "activate" && task.Priority < models.PriorityVIP {
+			if s.cfg.AutoActivateDailyLimit <= 0 {
+				_ = s.database.MarkTaskComplete(task.ID)
+				continue
+			}
 			if s.cfg.AutoActivatePauseOnPlayback && s.embyClient != nil && s.embyClient.IsConfigured() && s.embyClient.HasActivePlayback(ctx) {
 				_ = s.database.RequeueTask(task.ID)
 				log.Println("[Drip] Active Emby playback detected; pausing drip activation for 15s.")

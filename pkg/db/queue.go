@@ -249,6 +249,40 @@ func (d *DB) ResetInProgressTasks() error {
 	return err
 }
 
+// NormalizeAutoActivatePriorities demotes any queued non-VIP drip activation tasks
+// (including legacy priority=15 rows from earlier builds) to PriorityAutoActivate.
+func (d *DB) NormalizeAutoActivatePriorities() (int64, error) {
+	res, err := d.conn.Exec(`
+		UPDATE sync_queue
+		SET priority = ?
+		WHERE action = 'activate'
+		  AND status IN ('pending', 'in_progress')
+		  AND priority < ?
+		  AND priority != ?;
+	`, models.PriorityAutoActivate, models.PriorityVIP, models.PriorityAutoActivate)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// CountActiveTasksByTier returns active (pending/in_progress) counts split between
+// tasks higher than PriorityAutoActivate and background drip activation tasks.
+func (d *DB) CountActiveTasksByTier() (higherPriority, drip int, err error) {
+	var higherNull, dripNull sql.NullInt64
+	err = d.conn.QueryRow(`
+		SELECT
+			SUM(CASE WHEN priority > ? THEN 1 ELSE 0 END),
+			SUM(CASE WHEN action = 'activate' AND priority <= ? THEN 1 ELSE 0 END)
+		FROM sync_queue
+		WHERE status IN ('pending', 'in_progress');
+	`, models.PriorityAutoActivate, models.PriorityAutoActivate).Scan(&higherNull, &dripNull)
+	if err != nil {
+		return 0, 0, err
+	}
+	return int(higherNull.Int64), int(dripNull.Int64), nil
+}
+
 func (d *DB) GetQueuedItemIDsMap(itemType string) (map[int]bool, error) {
 	rows, err := d.conn.Query(`SELECT item_id FROM sync_queue WHERE item_type = ? AND status IN ('pending', 'in_progress')`, itemType)
 	if err != nil {

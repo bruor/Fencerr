@@ -29,6 +29,9 @@ func (s *Syncer) StageCatalog(ctx context.Context) error {
 		return fmt.Errorf("database required for staging")
 	}
 
+	s.stagingActive.Store(true)
+	defer s.stagingActive.Store(false)
+
 	log.Println("[Stager] Starting XC catalog ingest & delta staging pass...")
 	start := time.Now()
 	s.resetCircuitBreaker()

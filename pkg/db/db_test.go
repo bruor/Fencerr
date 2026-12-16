@@ -389,11 +389,16 @@ func TestDripCandidatesBackoffOrderingAndQueuePriority(t *testing.T) {
 		t.Errorf("expected 1 auto activation in audit (vip excluded), got %d, err=%v", cnt, err)
 	}
 
-	// Verify priority ordering in sync_queue
+	// Verify priority ordering in sync_queue: VIP > Airing > Batch > AutoActivate
 	_ = database.EnqueueTask("movie", 1, "write_movie", models.PriorityBatch)
 	_ = database.EnqueueTask("series", 2, "activate", models.PriorityAutoActivate)
 	_ = database.EnqueueTask("series", 3, "update_episodes", models.PriorityAiring)
 	_ = database.EnqueueTask("series", 4, "activate", models.PriorityVIP)
+
+	higherCnt, dripCnt, err := database.CountActiveTasksByTier()
+	if err != nil || higherCnt != 3 || dripCnt != 1 {
+		t.Fatalf("expected 3 higher-priority and 1 drip task, got higher=%d drip=%d err=%v", higherCnt, dripCnt, err)
+	}
 
 	t1, _ := database.PopNextTask("movie")
 	if t1 == nil || t1.ItemID != 4 || t1.Priority != models.PriorityVIP {
@@ -404,8 +409,34 @@ func TestDripCandidatesBackoffOrderingAndQueuePriority(t *testing.T) {
 		t.Fatalf("expected Airing task second, got %+v", t2)
 	}
 	t3, _ := database.PopNextTask("movie")
-	if t3 == nil || t3.ItemID != 2 || t3.Priority != models.PriorityAutoActivate {
-		t.Fatalf("expected AutoActivate task third, got %+v", t3)
+	if t3 == nil || t3.ItemID != 1 || t3.Priority != models.PriorityBatch {
+		t.Fatalf("expected Batch ingestion task third, got %+v", t3)
+	}
+	t4, _ := database.PopNextTask("movie")
+	if t4 == nil || t4.ItemID != 2 || t4.Priority != models.PriorityAutoActivate {
+		t.Fatalf("expected AutoActivate task fourth (lowest), got %+v", t4)
+	}
+	_ = database.MarkTasksComplete([]int{t1.ID, t2.ID, t3.ID, t4.ID})
+
+	// Verify NormalizeAutoActivatePriorities demotes legacy priority=15 drip rows without touching VIP rows
+	_ = database.EnqueueTask("series", 10, "activate", 15)
+	_ = database.EnqueueTask("series", 11, "activate", models.PriorityVIP)
+	normalized, err := database.NormalizeAutoActivatePriorities()
+	if err != nil || normalized != 1 {
+		t.Fatalf("expected 1 normalized drip task, got %d err=%v", normalized, err)
+	}
+	_ = database.EnqueueTask("movie", 12, "write_movie", models.PriorityBatch)
+	n1, _ := database.PopNextTask("movie")
+	n2, _ := database.PopNextTask("movie")
+	n3, _ := database.PopNextTask("movie")
+	if n1 == nil || n1.ItemID != 11 || n1.Priority != models.PriorityVIP {
+		t.Fatalf("expected VIP row untouched first, got %+v", n1)
+	}
+	if n2 == nil || n2.ItemID != 12 || n2.Priority != models.PriorityBatch {
+		t.Fatalf("expected Batch row before demoted drip row, got %+v", n2)
+	}
+	if n3 == nil || n3.ItemID != 10 || n3.Priority != models.PriorityAutoActivate {
+		t.Fatalf("expected demoted drip row last with priority=%d, got %+v", models.PriorityAutoActivate, n3)
 	}
 }
 
@@ -608,20 +639,23 @@ func TestQueueSortKeyOrderingReconcileRoundRobinAndRefresh(t *testing.T) {
 		t.Fatalf("expected 4 updated pending tasks, got %d", updated)
 	}
 
-	// PriorityAutoActivate (15) pops before PriorityBatch (10); alphabetical resets sort_key=0 -> FIFO id ASC (11 then 12)
-	a1, _ := database.PopNextTask("series")
-	a2, _ := database.PopNextTask("series")
-	if a1 == nil || a1.ItemID != 11 || a1.SortKey != 0 || a2 == nil || a2.ItemID != 12 || a2.SortKey != 0 {
-		t.Fatalf("expected alphabetical activate tasks with sort_key=0 FIFO, got %+v %+v", a1, a2)
-	}
-
-	// Movies now sorted by year DESC -> Movie 1 (2026) before Movie 2 (2020)
+	// PriorityBatch (10) pops before PriorityAutoActivate (5); movies sorted by year DESC -> Movie 1 (2026) before Movie 2 (2020)
 	m1, _ := database.PopNextTask("movie")
 	m2, _ := database.PopNextTask("movie")
 	if m1 == nil || m1.ItemID != 1 || m2 == nil || m2.ItemID != 2 {
 		t.Fatalf("expected Movie 1 (2026) before Movie 2 (2020) after RefreshPendingSortKeys, got %+v %+v", m1, m2)
 	}
 	if err := database.MarkTasksComplete([]int{m1.ID, m2.ID}); err != nil {
+		t.Fatalf("MarkTasksComplete failed: %v", err)
+	}
+
+	// Remaining PriorityAutoActivate (5) tasks; alphabetical resets sort_key=0 -> FIFO id ASC (11 then 12)
+	a1, _ := database.PopNextTask("series")
+	a2, _ := database.PopNextTask("series")
+	if a1 == nil || a1.ItemID != 11 || a1.SortKey != 0 || a2 == nil || a2.ItemID != 12 || a2.SortKey != 0 {
+		t.Fatalf("expected alphabetical activate tasks with sort_key=0 FIFO, got %+v %+v", a1, a2)
+	}
+	if err := database.MarkTasksComplete([]int{a1.ID, a2.ID}); err != nil {
 		t.Fatalf("MarkTasksComplete failed: %v", err)
 	}
 

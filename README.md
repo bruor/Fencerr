@@ -111,6 +111,25 @@ services:
 
 Point your Emby **Movies** library at `/data/strm/Movies` and **TV Shows** library at `/data/strm/TV Shows`.
 
+### Linux Host Tuning (Emby inotify Limits)
+
+Large `.strm` catalogs contain tens of thousands of directories. If Emby's real-time library monitoring (`RealtimeMonitor`) is enabled on Linux (including Docker/Ubuntu container hosts, which inherit kernel `inotify` limits from the host), default kernel limits can be exhausted—causing Emby to miss file changes or throw watcher errors.
+
+Apply higher persistent limits on the **Linux host** (e.g., `/etc/sysctl.d/99-emby-inotify.conf`):
+
+```bash
+sudo tee /etc/sysctl.d/99-emby-inotify.conf >/dev/null <<'EOF'
+fs.inotify.max_user_watches = 524288
+fs.inotify.max_user_instances = 512
+fs.inotify.max_queued_events = 65536
+EOF
+
+sudo sysctl --system
+sysctl fs.inotify.max_user_watches fs.inotify.max_user_instances fs.inotify.max_queued_events
+```
+
+Restart the Emby server/container after applying these limits so its file watcher re-initializes cleanly.
+
 ### HTTP Endpoints & CLI Flags
 
 - **Playback & Health (Open for Emby / Docker):** `GET /play/movie/<id>[/<variant>]`, `GET /play/series/<id>/<season>/<episode>`, `GET /healthz`

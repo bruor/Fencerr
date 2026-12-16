@@ -331,6 +331,11 @@ func TestDripAutoActivationDailyCapActivePlaybackPauseAndEpisodeBatchFlush(t *te
 	if err := s.StageCatalog(ctx); err != nil {
 		t.Fatal(err)
 	}
+	// 0. Higher-priority catalog ingestion tasks pending -> drip defers (0 enqueued)
+	if n := s.EnqueueDripBatch(ctx); n != 0 {
+		t.Fatalf("expected 0 drip tasks while catalog ingestion tasks are queued, got %d", n)
+	}
+
 	// Clear initial write_series_shell queue items so we isolate drip activation behavior
 	for {
 		tk, _ := database.PopNextTask("")
@@ -346,10 +351,13 @@ func TestDripAutoActivationDailyCapActivePlaybackPauseAndEpisodeBatchFlush(t *te
 		t.Fatalf("expected 0 drip tasks while playback active, got %d", n)
 	}
 
-	// 2. Viewer stops -> enqueues top 2 most recent (Series 3 and Series 2)
+	// 2. Viewer stops -> enqueues top 2 most recent (Series 3 and Series 2), and skips stacking another batch while pending
 	embyActiveSession.Store(false)
 	if n := s.EnqueueDripBatch(ctx); n != 2 {
 		t.Fatalf("expected 2 drip tasks, got %d", n)
+	}
+	if n := s.EnqueueDripBatch(ctx); n != 0 {
+		t.Fatalf("expected 0 additional drip tasks while drip batch already queued, got %d", n)
 	}
 
 	workerCtx, cancel := context.WithCancel(ctx)

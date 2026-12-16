@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"dp2strm/pkg/db"
@@ -24,6 +25,7 @@ type Syncer struct {
 
 	mu             sync.Mutex
 	circuitTripped bool
+	stagingActive  atomic.Bool
 	workerCancel   context.CancelFunc
 	workerWg       sync.WaitGroup
 
@@ -184,6 +186,11 @@ func (s *Syncer) IsVIPActivationInProgress() bool {
 	return s.activeActivations > 0
 }
 
+// IsStagingInProgress returns true while StageCatalog is running.
+func (s *Syncer) IsStagingInProgress() bool {
+	return s.stagingActive.Load()
+}
+
 // CancelRunningEmbyScan cancels any active global Emby library scan.
 func (s *Syncer) CancelRunningEmbyScan(ctx context.Context) (bool, error) {
 	if s.embyClient != nil && s.embyClient.IsConfigured() {
@@ -204,6 +211,11 @@ func (s *Syncer) StartWorkers(ctx context.Context) {
 	if s.database != nil {
 		if err := s.database.ResetInProgressTasks(); err != nil {
 			log.Printf("[Syncer] Error resetting in-progress tasks: %v", err)
+		}
+		if normalized, err := s.database.NormalizeAutoActivatePriorities(); err != nil {
+			log.Printf("[Syncer] Error normalizing drip activation priorities: %v", err)
+		} else if normalized > 0 {
+			log.Printf("[Syncer] Demoted %d queued drip activation task(s) to idle priority (%d)", normalized, models.PriorityAutoActivate)
 		}
 		if pruned, err := s.database.DeduplicateQueue(); err != nil {
 			log.Printf("[Syncer] Error deduplicating queue: %v", err)
