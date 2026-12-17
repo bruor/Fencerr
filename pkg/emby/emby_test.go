@@ -421,6 +421,24 @@ func TestSyncSystemConfigurationPreservesUnknownFields(t *testing.T) {
 	if postCount.Load() != 1 {
 		t.Fatalf("expected idempotent re-run to make 0 extra POSTs, got total=%d", postCount.Load())
 	}
+
+	// 4. Restoring Emby default via =default (EmbyMonitorDelaySeconds=90) -> writes 90 back while preserving fields
+	cfgRestore := &models.Config{EmbyURL: mockServer.URL, EmbyAPIKey: "k", EmbyMonitorDelaySeconds: models.EmbyServerDefaultMonitorDelaySeconds}
+	clientRestore := NewClient(cfgRestore)
+	if err := clientRestore.SyncSystemConfiguration(ctx); err != nil {
+		t.Fatalf("SyncSystemConfiguration restore default failed: %v", err)
+	}
+	if postCount.Load() != 2 || clientRestore.GetMonitorDelay() != 90*time.Second {
+		t.Fatalf("expected 2nd POST restoring 90s delay, got posts=%d delay=%v", postCount.Load(), clientRestore.GetMonitorDelay())
+	}
+	mu.Lock()
+	if gotDelay, ok := postedBody["LibraryMonitorDelaySeconds"].(json.Number); !ok || gotDelay.String() != "90" {
+		t.Errorf("expected LibraryMonitorDelaySeconds restored to 90, got %v", postedBody["LibraryMonitorDelaySeconds"])
+	}
+	if postedBody["EnableHttps"] != true {
+		t.Errorf("lost EnableHttps on restore POST: %+v", postedBody)
+	}
+	mu.Unlock()
 }
 
 func TestGetLibraryItemCountAndTriggerLibraryRefresh(t *testing.T) {

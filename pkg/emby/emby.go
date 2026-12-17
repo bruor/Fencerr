@@ -414,8 +414,13 @@ func (c *Client) SyncSystemConfiguration(ctx context.Context) error {
 		c.mu.Lock()
 		c.monitorDelaySeconds = desiredDelay
 		c.mu.Unlock()
-		log.Printf("[Emby] Updated Emby LibraryMonitorDelaySeconds: %ds -> %ds (persisted to system.xml; restart Emby once if active file watchers continue using the previous delay).",
-			currentDelay, desiredDelay)
+		if desiredDelay == models.EmbyServerDefaultMonitorDelaySeconds {
+			log.Printf("[Emby] Restored Emby LibraryMonitorDelaySeconds to Emby default: %ds -> %ds (persisted to system.xml; restart Emby once if active file watchers continue using the previous delay).",
+				currentDelay, desiredDelay)
+		} else {
+			log.Printf("[Emby] Updated Emby LibraryMonitorDelaySeconds: %ds -> %ds (persisted to system.xml; restart Emby once if active file watchers continue using the previous delay). Note: this adjusts Emby's server-wide monitor delay; set EMBY_MONITOR_DELAY_SECONDS=default to restore Emby's %ds default (at the cost of increased reconciliation and VIP activation time), or 0 to leave Emby unmanaged.",
+				currentDelay, desiredDelay, models.EmbyServerDefaultMonitorDelaySeconds)
+		}
 	}
 	return nil
 }

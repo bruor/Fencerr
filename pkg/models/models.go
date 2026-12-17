@@ -119,6 +119,12 @@ const (
 	ActivationEpisodeNumber = 1
 )
 
+// Emby LibraryMonitorDelaySeconds defaults.
+const (
+	DefaultEmbyMonitorDelaySeconds    = 10 // Fast .strm monitoring debounce applied by default
+	EmbyServerDefaultMonitorDelaySeconds = 90 // Emby's built-in server default (restored via =default)
+)
+
 // Queue priorities (Strict Priority Ordering: VIP > Reconcile > Airing > Batch > AutoActivate).
 const (
 	PriorityVIP          = 100 // On-demand user playback activation

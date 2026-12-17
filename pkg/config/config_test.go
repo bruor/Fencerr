@@ -132,7 +132,7 @@ func TestAdultContentDefaultsAndParsing(t *testing.T) {
 	if !cfgDefault.IsAdultContentDisabled() {
 		t.Fatalf("Default IsAdultContentDisabled() should be true")
 	}
-	if cfgDefault.EmbyBatchSize != 50 || cfgDefault.EmbyBatchCooldown != 30*time.Second || cfgDefault.EmbyMonitorDelaySeconds != 0 {
+	if cfgDefault.EmbyBatchSize != 50 || cfgDefault.EmbyBatchCooldown != 30*time.Second || cfgDefault.EmbyMonitorDelaySeconds != 10 {
 		t.Fatalf("Unexpected Emby defaults: batch=%d cooldown=%v monitorDelay=%d",
 			cfgDefault.EmbyBatchSize, cfgDefault.EmbyBatchCooldown, cfgDefault.EmbyMonitorDelaySeconds)
 	}
@@ -238,5 +238,41 @@ func TestIngestOrderAndAutoActivateInheritance(t *testing.T) {
 	cfg = LoadConfig()
 	if cfg.AutoActivateOrder != "" || cfg.EffectiveAutoActivateOrder() != "year,rating" {
 		t.Fatalf("empty AUTO_ACTIVATE_ORDER should inherit INGEST_ORDER: raw=%q eff=%q", cfg.AutoActivateOrder, cfg.EffectiveAutoActivateOrder())
+	}
+}
+
+func TestEmbyMonitorDelaySecondsParsing(t *testing.T) {
+	unsetEnvForTest(t, "EMBY_MONITOR_DELAY_SECONDS")
+	if got := LoadConfig().EmbyMonitorDelaySeconds; got != 10 {
+		t.Fatalf("unset EMBY_MONITOR_DELAY_SECONDS = %d; want default 10", got)
+	}
+
+	for _, val := range []string{"default", "DEFAULT", " default "} {
+		t.Setenv("EMBY_MONITOR_DELAY_SECONDS", val)
+		if got := LoadConfig().EmbyMonitorDelaySeconds; got != 90 {
+			t.Errorf("EMBY_MONITOR_DELAY_SECONDS=%q = %d; want 90", val, got)
+		}
+	}
+
+	for _, val := range []string{"0", "off", "none", "disabled"} {
+		t.Setenv("EMBY_MONITOR_DELAY_SECONDS", val)
+		if got := LoadConfig().EmbyMonitorDelaySeconds; got != 0 {
+			t.Errorf("EMBY_MONITOR_DELAY_SECONDS=%q = %d; want 0 (unmanaged)", val, got)
+		}
+	}
+
+	t.Setenv("EMBY_MONITOR_DELAY_SECONDS", "15")
+	if got := LoadConfig().EmbyMonitorDelaySeconds; got != 15 {
+		t.Errorf("EMBY_MONITOR_DELAY_SECONDS=15 = %d; want 15", got)
+	}
+
+	t.Setenv("EMBY_MONITOR_DELAY_SECONDS", "20s")
+	if got := LoadConfig().EmbyMonitorDelaySeconds; got != 20 {
+		t.Errorf("EMBY_MONITOR_DELAY_SECONDS=20s = %d; want 20", got)
+	}
+
+	t.Setenv("EMBY_MONITOR_DELAY_SECONDS", "bogus")
+	if got := LoadConfig().EmbyMonitorDelaySeconds; got != 10 {
+		t.Errorf("invalid EMBY_MONITOR_DELAY_SECONDS = %d; want fallback default 10", got)
 	}
 }

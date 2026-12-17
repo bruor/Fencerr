@@ -45,7 +45,7 @@ func DefaultConfig() *models.Config {
 		EmbyBatchSize:                 50,
 		EmbyEpisodeBatchSize:          150,
 		EmbyBatchCooldown:             30 * time.Second,
-		EmbyMonitorDelaySeconds:       0,
+		EmbyMonitorDelaySeconds:       models.DefaultEmbyMonitorDelaySeconds,
 		ActivationRefreshDelay:        10 * time.Second,
 		RetentionGraceDays:            7,
 		MassDeleteGuardrailPct:        5.0,
@@ -188,7 +188,7 @@ func LoadConfig() *models.Config {
 	if d, ok := parseDurationEnv("EMBY_BATCH_COOLDOWN", true); ok {
 		cfg.EmbyBatchCooldown = d
 	}
-	if n, ok := parseIntEnv("EMBY_MONITOR_DELAY_SECONDS", 0); ok {
+	if n, ok := parseMonitorDelayEnv("EMBY_MONITOR_DELAY_SECONDS", cfg.EmbyMonitorDelaySeconds); ok {
 		cfg.EmbyMonitorDelaySeconds = n
 	}
 	if d, ok := parseDurationEnv("ACTIVATION_REFRESH_DELAY", true); ok {
@@ -379,5 +379,31 @@ func parseDurationEnv(name string, allowZero bool) (time.Duration, bool) {
 			return d, true
 		}
 	}
+	return 0, false
+}
+
+func parseMonitorDelayEnv(name string, defaultSeconds int) (int, bool) {
+	raw, ok := os.LookupEnv(name)
+	if !ok {
+		return 0, false
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, false
+	}
+	lower := strings.ToLower(trimmed)
+	switch lower {
+	case "default":
+		return models.EmbyServerDefaultMonitorDelaySeconds, true
+	case "0", "off", "none", "disabled":
+		return 0, true
+	}
+	if n, err := strconv.Atoi(trimmed); err == nil && n >= 1 {
+		return n, true
+	}
+	if d, err := time.ParseDuration(lower); err == nil && d >= time.Second {
+		return int(d / time.Second), true
+	}
+	log.Printf("[Config] Warning: Ignoring invalid %s %q; keeping default (%ds).", name, raw, defaultSeconds)
 	return 0, false
 }

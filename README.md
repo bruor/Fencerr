@@ -116,8 +116,11 @@ Point your Emby **Movies** library at `/data/strm/Movies` and **TV Shows** libra
 Keeping **Enable real time monitoring** turned **ON** on your Emby **Movies** and **TV Shows** libraries is recommended when using Fencerr so Emby's `LibraryMonitor` picks up on-demand VIP series activations (`POST /Library/Media/Updated`) in near real time.
 
 Fencerr automatically inspects per-library `EnableRealtimeMonitor` and `LibraryMonitorDelaySeconds` from Emby at startup and adapts its ingestion pipeline accordingly:
-- **When Real-Time Monitoring is ON:** Fencerr writes alternating single-library batches (`EMBY_BATCH_SIZE`, default `50`), skips redundant full `/Library/Refresh` triggers, monitors `VirtualFolders` progress and Emby's indexed `TotalRecordCount` until complete (with automatic fallback if `inotify` doesn't fire), and rests `EMBY_BATCH_COOLDOWN` (`30s`) between batches. You can also set `EMBY_MONITOR_DELAY_SECONDS=10` (recommended for `.strm`-primary servers) to lower Emby's default `90s` watcher debounce via `/System/Configuration`.
+- **When Real-Time Monitoring is ON:** Fencerr writes alternating single-library batches (`EMBY_BATCH_SIZE`, default `50`), skips redundant full `/Library/Refresh` triggers, monitors `VirtualFolders` progress and Emby's indexed `TotalRecordCount` until complete (with automatic fallback if `inotify` doesn't fire), and rests `EMBY_BATCH_COOLDOWN` (`30s`) between batches. Fencerr sets `EMBY_MONITOR_DELAY_SECONDS=10` by default to lower Emby's `90s` watcher debounce via `/System/Configuration`.
 - **When Real-Time Monitoring is OFF:** Fencerr targets each single-library refresh (`POST /Items/{libraryID}/Refresh`) per batch instead of global library scans.
+
+> [!WARNING]
+> **Emby Server-Wide Monitor Delay (`EMBY_MONITOR_DELAY_SECONDS=10`):** Because Fencerr libraries consist of tiny `.strm` files, Fencerr lowers Emby's server-wide `LibraryMonitorDelaySeconds` from `90` to `10` by default so VIP series activations and batches ingest promptly. If the same Emby server also watches folders where large local video files are copied slowly over minutes, set `EMBY_MONITOR_DELAY_SECONDS=default` to restore Emby's built-in `90s` default (at the cost of increased reconciliation and VIP activation time), or set it to `0` (`off`/`none`) to leave Emby's setting unmanaged. A one-time Emby restart may be needed for active file watchers to pick up a changed delay.
 
 Because `.strm` catalogs contain tens of thousands of directories on Linux (including Docker/Ubuntu container hosts, which inherit kernel `inotify` limits from the host), default kernel limits can be exhausted—causing Emby to miss file changes or throw watcher errors.
 
@@ -222,7 +225,7 @@ Restart the Emby server/container after applying these limits so its file watche
 | `EMBY_BATCH_SIZE` | `50` | New movies or Pass-1 series placeholders written per single-library batch before syncing with Emby. |
 | `EMBY_EPISODE_BATCH_SIZE` | `150` | New episode `.strm` files written before flushing an Emby scan batch. |
 | `EMBY_BATCH_COOLDOWN` | `30s` | Rest window between completed batches so metadata APIs, SQLite, and VIP activations stay responsive (`0` disables). |
-| `EMBY_MONITOR_DELAY_SECONDS` | `0` (read-only) | Optional (`>= 1`): safely updates Emby's `LibraryMonitorDelaySeconds` via `/System/Configuration` (`10` recommended for `.strm`-primary servers; may require a one-time Emby restart). |
+| `EMBY_MONITOR_DELAY_SECONDS` | `10` | Sets Emby's server-wide `LibraryMonitorDelaySeconds` via `/System/Configuration` (fast `.strm` indexing). Use `default` to restore Emby's `90s` default (slower reconciliation), or `0`/`off`/`none` for read-only mode. |
 | `INGEST_ORDER` | `recent,year,rating` | Global CSV priority hierarchy (`recent`, `year`, `rating`) applied across initial staging, disk reconciliation, and drip auto-activation. Set empty (`""`) or `provider`/`none` to preserve upstream XC listing order. |
 | `ACTIVATION_REFRESH_DELAY` | `10s` | Wait time after episode activation before triggering Emby's targeted series refresh. |
 | `AUTO_ACTIVATE_DAILY_LIMIT` | `0` | Max series auto-activated per 24h (`0` disables background drip; play-to-activate only). |
