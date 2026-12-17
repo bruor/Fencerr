@@ -782,3 +782,202 @@ func TestIsSeriesPlayingTargetAndWaitMinEpisodesBehavior(t *testing.T) {
 		t.Fatalf("expected minEpisodes=1 to confirm 1-episode show, got confirmed=%v count=%d", confirmed1, count1)
 	}
 }
+
+func TestHasItemAtFolderRejectsLegacyFolderFallback(t *testing.T) {
+	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/Library/VirtualFolders":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"Name": "Movies", "CollectionType": "movies", "ItemId": "45715",
+					"Locations":      []string{"/media/strm/Movies"},
+					"LibraryOptions": map[string]any{"EnableRealtimeMonitor": true},
+				},
+			})
+		case r.URL.Path == "/Items" && r.URL.Query().Get("Limit") == "0":
+			_ = json.NewEncoder(w).Encode(map[string]any{"TotalRecordCount": 1})
+		case r.URL.Path == "/Items" && r.URL.Query().Get("AnyProviderIdEquals") == "tmdb.1323010":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Items": []map[string]any{
+					{
+						"Id":   "mv-legacy",
+						"Name": "Paradise Records",
+						"Path": "/media/strm/Movies/Paradise Records (2025)",
+					},
+				},
+			})
+		case r.URL.Path == "/Items" && r.URL.Query().Get("AnyProviderIdEquals") == "tmdb.9999999":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Items": []map[string]any{
+					{
+						"Id":   "mv-new",
+						"Name": "New Movie",
+						"Path": "/media/strm/Movies/New Movie (2025) [tmdbid=9999999]",
+					},
+				},
+			})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"Items": []any{}})
+		}
+	}))
+	defer mockServer.Close()
+
+	client := NewClient(&models.Config{EmbyURL: mockServer.URL, EmbyAPIKey: "k"})
+	ctx := context.Background()
+	if err := client.DiscoverLibraries(ctx); err != nil {
+		t.Fatalf("DiscoverLibraries failed: %v", err)
+	}
+
+	if client.HasItemAtFolder(ctx, "movie", "1323010", "", "Paradise Records (2025)", "Paradise Records (2025) [tmdbid=1323010]") {
+		t.Fatalf("expected HasItemAtFolder to return false when Emby only has legacy non-tmdbid folder")
+	}
+	if !client.HasItemAtFolder(ctx, "movie", "9999999", "", "New Movie (2025)", "New Movie (2025) [tmdbid=9999999]") {
+		t.Fatalf("expected HasItemAtFolder to return true when canonical folder matches")
+	}
+}
+
+func TestWaitForLibraryBatchSyncMonitorDelayGuardsSampleEarlyExit(t *testing.T) {
+	var movieRefreshCalls, tvRefreshCalls atomic.Int32
+	var sampleChecks atomic.Int32
+
+	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/Library/VirtualFolders":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"Name": "Movies", "CollectionType": "movies", "ItemId": "45715",
+					"Locations":      []string{"/media/strm/Movies"},
+					"LibraryOptions": map[string]any{"EnableRealtimeMonitor": true},
+				},
+				{
+					"Name": "TV shows", "CollectionType": "tvshows", "ItemId": "70525",
+					"Locations":      []string{"/media/strm/TV Shows"},
+					"LibraryOptions": map[string]any{"EnableRealtimeMonitor": true},
+				},
+			})
+		case r.URL.Path == "/System/Configuration":
+			_, _ = w.Write([]byte(`{"LibraryMonitorDelaySeconds": 10}`))
+		case r.URL.Path == "/ScheduledTasks":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"Key": "RefreshLibrary", "State": "Idle"}})
+		case r.URL.Path == "/Items":
+			_ = json.NewEncoder(w).Encode(map[string]any{"TotalRecordCount": 100})
+		case r.URL.Path == "/Items/45715/Refresh":
+			movieRefreshCalls.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		case r.URL.Path == "/Items/70525/Refresh":
+			tvRefreshCalls.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockServer.Close()
+
+	ctx := context.Background()
+	client := NewClient(&models.Config{EmbyURL: mockServer.URL, EmbyAPIKey: "k"})
+	client.SetTestTimings(10*time.Millisecond, 100*time.Millisecond, 500*time.Millisecond)
+	client.SetTestMonitorDelay(60 * time.Millisecond)
+	if err := client.DiscoverLibraries(ctx); err != nil {
+		t.Fatalf("DiscoverLibraries failed: %v", err)
+	}
+
+	// (a) sampleCheckFn returning true immediately must NOT short-circuit before monitorDelay (60ms)
+	startA := time.Now()
+	resA := client.WaitForLibraryBatchSync(ctx, "movie", 100, 1, func(cctx context.Context) bool {
+		sampleChecks.Add(1)
+		if time.Since(startA) < 55*time.Millisecond {
+			t.Errorf("sampleCheckFn called too early before monitorDelay: elapsed=%v", time.Since(startA))
+		}
+		return true
+	}, nil)
+	if !resA.Verified || resA.FallbackScan || resA.Duration < 55*time.Millisecond || movieRefreshCalls.Load() != 0 {
+		t.Fatalf("expected RTM WaitForLibraryBatchSync to respect monitorDelay and avoid fallback, got %+v calls=%d", resA, movieRefreshCalls.Load())
+	}
+	if sampleChecks.Load() == 0 {
+		t.Fatalf("expected sampleCheckFn to run after monitorDelay")
+	}
+
+	// (b) Episode-only RTM batch with expectedNew=0 and sampleCheckFn completes cleanly without library fallback refresh
+	sampleChecks.Store(0)
+	resB := client.WaitForLibraryBatchSync(ctx, "series", 100, 0, func(cctx context.Context) bool {
+		return sampleChecks.Add(1) >= 2
+	}, nil)
+	if !resB.UsedRealtime || resB.FallbackScan || !resB.Verified || tvRefreshCalls.Load() != 0 {
+		t.Fatalf("expected episode-only RTM batch (expectedNew=0) to complete via sampleCheckFn without library refresh, got %+v tvCalls=%d", resB, tvRefreshCalls.Load())
+	}
+}
+
+func TestRefreshStaleActivationPlaceholdersSeasonScoped(t *testing.T) {
+	var sawSeasonQuery string
+	var refreshedIDs []string
+	var mu sync.Mutex
+
+	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/Shows/ser-1/Episodes":
+			sawSeasonQuery = r.URL.RawQuery
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Items": []map[string]any{
+					{"Id": "ep-ok", "ParentIndexNumber": 1, "IndexNumber": 1, "Name": "Activated", "Overview": "Real episode overview", "RunTimeTicks": int64(2400 * 10_000_000)},
+					{"Id": "ep-title", "ParentIndexNumber": 1, "IndexNumber": 2, "Name": "▶ Play Episode 1 to Load Full Series", "Overview": "Real"},
+					{"Id": "ep-overview", "ParentIndexNumber": 1, "IndexNumber": 3, "Name": "Pilot", "Overview": "Press Play to start watching 'Test'. Episode 1 will begin right away, and all remaining seasons and episodes will automatically appear in your library within moments."},
+				},
+			})
+		case r.URL.Path == "/Shows/ser-bumper/Episodes":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Items": []map[string]any{
+					{"Id": "ep-bumper", "ParentIndexNumber": 1, "IndexNumber": 1, "Name": "Pilot", "Overview": "Real", "RunTimeTicks": int64(50_000_000)},
+				},
+			})
+		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/Items/") && strings.HasSuffix(r.URL.Path, "/Refresh"):
+			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/Items/"), "/Refresh")
+			mu.Lock()
+			refreshedIDs = append(refreshedIDs, id)
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockServer.Close()
+
+	client := NewClient(&models.Config{EmbyURL: mockServer.URL, EmbyAPIKey: "k"})
+	ctx := context.Background()
+
+	// forceS01E01=false skips healthy "Activated" S01E01 while refreshing stale title and stale overview
+	cnt, err := client.RefreshStaleActivationPlaceholders(ctx, "ser-1", false)
+	if err != nil {
+		t.Fatalf("RefreshStaleActivationPlaceholders failed: %v", err)
+	}
+	if !strings.Contains(sawSeasonQuery, "Season=1") {
+		t.Fatalf("expected Season=1 query param, got %q", sawSeasonQuery)
+	}
+	if cnt != 2 {
+		t.Fatalf("expected 2 refreshed items (title + overview placeholders, skipping 'Activated'), got %d (%v)", cnt, refreshedIDs)
+	}
+	mu.Lock()
+	got1 := strings.Join(refreshedIDs, ",")
+	refreshedIDs = nil
+	mu.Unlock()
+	if got1 != "ep-title,ep-overview" {
+		t.Fatalf("expected refreshed IDs ep-title,ep-overview, got %q", got1)
+	}
+
+	// forceS01E01=true always refreshes S01E01 even if title & overview look normal
+	cntForce, err := client.RefreshStaleActivationPlaceholders(ctx, "ser-1", true)
+	if err != nil || cntForce != 3 {
+		t.Fatalf("expected forceS01E01=true to refresh all 3 flagged items, got cnt=%d err=%v", cntForce, err)
+	}
+
+	// Bumper runtime triggers refresh even with forceS01E01=false
+	mu.Lock()
+	refreshedIDs = nil
+	mu.Unlock()
+	cntBumper, err := client.RefreshStaleActivationPlaceholders(ctx, "ser-bumper", false)
+	if err != nil || cntBumper != 1 {
+		t.Fatalf("expected bumper S01E01 to refresh, got cnt=%d err=%v", cntBumper, err)
+	}
+}

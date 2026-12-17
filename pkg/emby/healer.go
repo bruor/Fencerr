@@ -133,12 +133,12 @@ func (h *Healer) VerifyActivationMetadata(ctx context.Context, embySeriesID stri
 	if h == nil || h.emby == nil || !h.emby.IsConfigured() || embySeriesID == "" {
 		return
 	}
-	episodes, err := h.emby.GetSeriesEpisodes(ctx, embySeriesID, "MediaSources")
+	episodes, err := h.emby.GetSeriesSeasonEpisodes(ctx, embySeriesID, 1, "Overview", "MediaSources")
 	if err != nil {
 		return
 	}
 	for _, ep := range episodes {
-		isPlaceholder := nfo.IsActivationPlaceholderTitle(ep.Name)
+		isPlaceholder := nfo.IsActivationPlaceholderTitle(ep.Name) || nfo.IsActivationPlaceholderOverview(ep.Overview)
 		isBumperDuration := ep.ParentIndexNumber == 1 && ep.IndexNumber == 1 && ep.RunTimeTicks > 0 && ep.RunTimeTicks <= bumperMaxTicks
 		if isPlaceholder || isBumperDuration {
 			log.Printf("[Healer] Detected residual placeholder/bumper metadata on S%02dE%02d (Emby ID: %s, Name: %q). Forcing refresh...",

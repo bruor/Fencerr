@@ -40,9 +40,11 @@ type Syncer struct {
 	pendingModMu sync.Mutex
 	pendingMod   map[int]int64
 
-	// Pace tracking for drip activations
-	paceMu               sync.Mutex
-	lastAutoActivatePace time.Time
+	// Pace tracking for drip activations and reconciler placeholder backfill
+	paceMu                      sync.Mutex
+	lastAutoActivatePace        time.Time
+	reconcileRefreshPace        time.Duration
+	hasTestReconcileRefreshPace bool
 
 	// Queue progress & Emby scan duration metrics
 	progressMu         sync.Mutex
@@ -73,6 +75,25 @@ func NewSyncer(cfg *models.Config, source *xc.Client, database *db.DB) *Syncer {
 		return ev.ItemType == "series" && s.IsSeriesVIPActivationInProgress(ev.ItemID)
 	})
 	return s
+}
+
+// SetTestReconcileRefreshPace overrides the pacing delay between reconciler S01E01 refreshes during tests.
+func (s *Syncer) SetTestReconcileRefreshPace(d time.Duration) {
+	s.mu.Lock()
+	s.reconcileRefreshPace = d
+	s.hasTestReconcileRefreshPace = true
+	s.mu.Unlock()
+}
+
+func (s *Syncer) effectiveReconcileRefreshPace() time.Duration {
+	s.mu.Lock()
+	hasOverride := s.hasTestReconcileRefreshPace
+	override := s.reconcileRefreshPace
+	s.mu.Unlock()
+	if hasOverride {
+		return override
+	}
+	return 1 * time.Second
 }
 
 // EmbyClient returns the Syncer's Emby API client.

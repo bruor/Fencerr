@@ -275,6 +275,45 @@ func (s *Syncer) TriggerEmbyEpisodeUpdateRefresh(ctx context.Context, seriesID i
 	return true
 }
 
+type activatedSeriesRef struct {
+	SeriesID    int
+	ForceS01E01 bool
+}
+
+func (s *Syncer) refreshActivatedSeriesPlaceholders(ctx context.Context, refs []activatedSeriesRef) {
+	if s.embyClient == nil || !s.embyClient.IsConfigured() || len(refs) == 0 {
+		return
+	}
+
+	idxByID := make(map[int]int, len(refs))
+	deduped := make([]activatedSeriesRef, 0, len(refs))
+	for _, ref := range refs {
+		if idx, exists := idxByID[ref.SeriesID]; exists {
+			if ref.ForceS01E01 {
+				deduped[idx].ForceS01E01 = true
+			}
+			continue
+		}
+		idxByID[ref.SeriesID] = len(deduped)
+		deduped = append(deduped, ref)
+	}
+
+	for _, ref := range deduped {
+		if ctx.Err() != nil {
+			return
+		}
+		s.WaitForVIPActivations(ctx)
+		_, _, title, _, embyItemID, _ := s.loadSeriesEmbyLookup(ctx, ref.SeriesID)
+		if embyItemID == "" {
+			continue
+		}
+		refreshed, err := s.embyClient.RefreshStaleActivationPlaceholders(ctx, embyItemID, ref.ForceS01E01)
+		if err == nil && refreshed > 0 {
+			log.Printf("[Emby] Refreshed S01E01 placeholder metadata for activated series %q (Emby ID: %s).", title, embyItemID)
+		}
+	}
+}
+
 // dripActivatorLoop periodically enqueues batches of unactivated series for gradual library growth.
 func (s *Syncer) dripActivatorLoop(ctx context.Context) {
 	defer s.workerWg.Done()

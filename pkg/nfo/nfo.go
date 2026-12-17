@@ -37,7 +37,19 @@ func IsActivationPlaceholderTitle(name string) bool {
 	return strings.Contains(lower, "load full series") ||
 		strings.Contains(lower, "load all seasons") ||
 		strings.Contains(lower, "play episode 1 to load") ||
-		strings.Contains(lower, "activate")
+		strings.Contains(lower, "play to activate") ||
+		strings.Contains(lower, "activate series")
+}
+
+// IsActivationPlaceholderOverview reports whether an Emby episode overview matches Fencerr's
+// temporary S01E01 activation NFO plot copy.
+func IsActivationPlaceholderOverview(overview string) bool {
+	lower := strings.ToLower(strings.TrimSpace(overview))
+	if lower == "" {
+		return false
+	}
+	return strings.Contains(lower, "press play to start watching") &&
+		strings.Contains(lower, "automatically appear in your library")
 }
 
 // WriteActivationEpisodeNFO generates the temporary Season 01 Episode 01 instruction NFO

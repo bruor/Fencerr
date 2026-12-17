@@ -12,6 +12,7 @@ import (
 
 	"github.com/robfig/cron/v3"
 
+	"dp2strm/pkg/db"
 	"dp2strm/pkg/models"
 	"dp2strm/pkg/sanitizer"
 	"dp2strm/pkg/strm"
@@ -118,9 +119,10 @@ func (s *Syncer) ReconcileDiskState(ctx context.Context) error {
 
 	// 2. Audit TV Shows
 	tvRoot := filepath.Join(s.cfg.OutputDir, "TV Shows")
+	var activatedSeries []*db.SeriesState
 	if allSeries, err := s.database.GetAllSeriesStates(); err == nil {
 		for _, st := range allSeries {
-			if st.DeletedAt != nil || (queuedSeriesMap != nil && queuedSeriesMap[st.SeriesID]) {
+			if st.DeletedAt != nil {
 				continue
 			}
 
@@ -132,6 +134,18 @@ func (s *Syncer) ReconcileDiskState(ctx context.Context) error {
 			}
 			seriesDir := filepath.Join(tvRoot, currentFolder)
 			canonicalDir := filepath.Join(tvRoot, canonicalFolder)
+
+			isQueued := queuedSeriesMap != nil && queuedSeriesMap[st.SeriesID]
+			if isQueued {
+				if st.IsActivated {
+					checkDir := seriesDir
+					if _, cErr := os.Stat(canonicalDir); cErr == nil {
+						checkDir = canonicalDir
+					}
+					cleanActivatedSeriesStrayNFOs(checkDir, st)
+				}
+				continue
+			}
 
 			needsReconcile := false
 			if _, cErr := os.Stat(canonicalDir); cErr == nil {
@@ -178,6 +192,9 @@ func (s *Syncer) ReconcileDiskState(ctx context.Context) error {
 					log.Printf("[Reconciler] Healing empty activated series %q (ID %d): resetting to placeholder.", st.Title, st.SeriesID)
 					_ = s.database.SetSeriesUnactivated(st.SeriesID, nil)
 					needsReconcile = true
+				} else {
+					cleanActivatedSeriesStrayNFOs(seriesDir, st)
+					activatedSeries = append(activatedSeries, st)
 				}
 			}
 
@@ -264,5 +281,62 @@ func (s *Syncer) ReconcileDiskState(ctx context.Context) error {
 	}
 
 	log.Printf("[Reconciler] Disk audit completed in %v. Enqueued %d reconcile task(s).", time.Since(start).Round(time.Millisecond), reconcileCount)
+	s.reconcileActivatedEmbyPlaceholders(ctx, activatedSeries)
 	return nil
+}
+
+func cleanActivatedSeriesStrayNFOs(seriesDir string, st *db.SeriesState) {
+	_ = os.Remove(filepath.Join(seriesDir, "tvshow.nfo"))
+	season1Dir := filepath.Join(seriesDir, "Season 01")
+	s1Entries, err := os.ReadDir(season1Dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range s1Entries {
+		if !entry.IsDir() && strings.HasSuffix(strings.ToLower(entry.Name()), ".nfo") {
+			nfoPath := filepath.Join(season1Dir, entry.Name())
+			if rmErr := os.Remove(nfoPath); rmErr == nil {
+				log.Printf("[Reconciler] Removed stray activation NFO %q for activated series %q (ID %d).", entry.Name(), st.Title, st.SeriesID)
+			}
+		}
+	}
+}
+
+func (s *Syncer) reconcileActivatedEmbyPlaceholders(ctx context.Context, activated []*db.SeriesState) {
+	if s.embyClient == nil || !s.embyClient.IsConfigured() || len(activated) == 0 {
+		return
+	}
+	checked, refreshedTotal := 0, 0
+	pace := s.effectiveReconcileRefreshPace()
+	for _, st := range activated {
+		if ctx.Err() != nil {
+			break
+		}
+		s.WaitForVIPActivations(ctx)
+		if s.IsSeriesVIPActivationInProgress(st.SeriesID) {
+			continue
+		}
+		embySeriesID, err := s.embyClient.FindSeriesItemID(ctx, st.TMDBID, st.IMDBID, st.Title, st.FolderName)
+		if err != nil || embySeriesID == "" {
+			continue
+		}
+		checked++
+		refreshed, err := s.embyClient.RefreshStaleActivationPlaceholders(ctx, embySeriesID, false)
+		if err == nil && refreshed > 0 {
+			refreshedTotal += refreshed
+			log.Printf("[Reconciler] Refreshed stale S01E01 placeholder metadata in Emby for activated series %q (Emby ID: %s).", st.Title, embySeriesID)
+			if pace > 0 {
+				t := time.NewTimer(pace)
+				select {
+				case <-ctx.Done():
+					t.Stop()
+					return
+				case <-t.C:
+				}
+			}
+		}
+	}
+	if refreshedTotal > 0 {
+		log.Printf("[Reconciler] Emby placeholder audit checked %d activated series and refreshed %d stale S01E01 episode(s).", checked, refreshedTotal)
+	}
 }

@@ -1156,3 +1156,460 @@ func TestSingleLibraryAlternatingBatchesAndAdaptiveFlush(t *testing.T) {
 		t.Errorf("expected cooldown windows between batches to take >=100ms, took %v", elapsed)
 	}
 }
+
+func TestDripAutoActivationRefreshesS01E01PlaceholderAndRTMCompletes(t *testing.T) {
+	tempDir := t.TempDir()
+	database, err := db.Open(filepath.Join(tempDir, "fencerr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	var tvLibRefreshCalls, globalRefreshCalls atomic.Int32
+	var series10RefreshCalls, series20RefreshCalls atomic.Int32
+	var ep10RefreshCalls, ep20RefreshCalls atomic.Int32
+	var tvEpsIndexed atomic.Bool
+
+	mockXC := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Query().Get("action") == "get_series_info" {
+			switch r.URL.Query().Get("series_id") {
+			case "10":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"info": map[string]any{"name": "Only Murders in the Building (2021)", "tmdb": "107113", "last_modified": "1700000100"},
+					"episodes": map[string]any{
+						"1": []map[string]any{
+							{"id": 1001, "season": 1, "episode_num": 1, "title": "Ep 1", "container_extension": "mkv"},
+							{"id": 1002, "season": 1, "episode_num": 2, "title": "Ep 2", "container_extension": "mkv"},
+							{"id": 1003, "season": 1, "episode_num": 3, "title": "Ep 3", "container_extension": "mkv"},
+						},
+					},
+				})
+			case "20":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"info": map[string]any{"name": "One Episode Wonder (2025)", "tmdb": "202020", "last_modified": "1700000050"},
+					"episodes": map[string]any{
+						"1": []map[string]any{
+							{"id": 2001, "season": 1, "episode_num": 1, "title": "Only Episode", "container_extension": "mkv"},
+						},
+					},
+				})
+			}
+		}
+	}))
+	defer mockXC.Close()
+
+	mockEmby := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/Library/VirtualFolders":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"Name": "TV shows", "CollectionType": "tvshows", "ItemId": "70525",
+					"Locations":      []string{filepath.Join(tempDir, "TV Shows")},
+					"LibraryOptions": map[string]any{"EnableRealtimeMonitor": true},
+				},
+			})
+		case r.URL.Path == "/System/Configuration":
+			_, _ = w.Write([]byte(`{"LibraryMonitorDelaySeconds": 10}`))
+		case r.URL.Path == "/ScheduledTasks":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"Key": "RefreshLibrary", "State": "Idle"}})
+		case r.URL.Path == "/Items" && r.URL.Query().Get("Limit") == "0":
+			_ = json.NewEncoder(w).Encode(map[string]any{"TotalRecordCount": 2})
+		case r.URL.Path == "/Items" && r.URL.Query().Get("AnyProviderIdEquals") == "tmdb.107113":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Items": []map[string]any{
+					{"Id": "emby-10", "Path": filepath.Join(tempDir, "TV Shows", "Only Murders in the Building (2021) [tmdbid=107113]")},
+				},
+			})
+		case r.URL.Path == "/Items" && r.URL.Query().Get("AnyProviderIdEquals") == "tmdb.202020":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Items": []map[string]any{
+					{"Id": "emby-20", "Path": filepath.Join(tempDir, "TV Shows", "One Episode Wonder (2025) [tmdbid=202020]")},
+				},
+			})
+		case r.URL.Path == "/Shows/emby-10/Episodes":
+			eps := []map[string]any{
+				{"Id": "ep-10-1", "ParentIndexNumber": 1, "IndexNumber": 1, "Name": "▶ Play Episode 1 to Load Full Series"},
+			}
+			if tvEpsIndexed.Load() {
+				eps = append(eps,
+					map[string]any{"Id": "ep-10-2", "ParentIndexNumber": 1, "IndexNumber": 2, "Name": "Who Is Tim Kono?"},
+					map[string]any{"Id": "ep-10-3", "ParentIndexNumber": 1, "IndexNumber": 3, "Name": "How Well Do You Know Your Neighbors?"},
+				)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"Items": eps})
+		case r.URL.Path == "/Shows/emby-20/Episodes":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Items": []map[string]any{
+					{"Id": "ep-20-1", "ParentIndexNumber": 1, "IndexNumber": 1, "Name": "▶ Play Episode 1 to Load Full Series"},
+				},
+			})
+		case r.URL.Path == "/Items/emby-10/Refresh":
+			series10RefreshCalls.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		case r.URL.Path == "/Items/emby-20/Refresh":
+			series20RefreshCalls.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		case r.URL.Path == "/Items/ep-10-1/Refresh":
+			if r.URL.Query().Get("Recursive") == "false" && r.URL.Query().Get("ReplaceAllMetadata") == "true" {
+				ep10RefreshCalls.Add(1)
+			}
+			w.WriteHeader(http.StatusNoContent)
+		case r.URL.Path == "/Items/ep-20-1/Refresh":
+			if r.URL.Query().Get("Recursive") == "false" && r.URL.Query().Get("ReplaceAllMetadata") == "true" {
+				ep20RefreshCalls.Add(1)
+			}
+			w.WriteHeader(http.StatusNoContent)
+		case r.URL.Path == "/Items/70525/Refresh":
+			tvLibRefreshCalls.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		case r.URL.Path == "/Library/Refresh":
+			globalRefreshCalls.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"Items": []any{}})
+		}
+	}))
+	defer mockEmby.Close()
+
+	cfg := &models.Config{
+		XCURL:                  mockXC.URL,
+		XCUser:                 "u",
+		XCPassword:             "p",
+		OutputDir:              tempDir,
+		URL:                    "http://fencerr:8080",
+		EmbyURL:                mockEmby.URL,
+		EmbyAPIKey:             "key",
+		EmbyBatchSize:          25,
+		EmbyEpisodeBatchSize:   150,
+		EmbyBatchCooldown:      0,
+		AutoActivateDailyLimit: 10,
+		AutoActivateBatchSize:  5,
+		AutoActivateOrder:      "recent",
+	}
+	now := time.Now()
+	st1 := &db.SeriesState{SeriesID: 10, TMDBID: "107113", Title: "Only Murders in the Building (2021)", Year: 2021, LastModified: 1700000100}
+	st2 := &db.SeriesState{SeriesID: 20, TMDBID: "202020", Title: "One Episode Wonder (2025)", Year: 2025, LastModified: 1700000050}
+	_, _, _, _, _ = database.UpsertSeriesFromSync(*st1, now)
+	_, _, _, _, _ = database.UpsertSeriesFromSync(*st2, now)
+	s := NewSyncer(cfg, xc.NewClient(cfg.XCURL, "u", "p", true), database)
+	s.EmbyClient().SetTestTimings(10*time.Millisecond, 100*time.Millisecond, 500*time.Millisecond)
+	s.EmbyClient().SetTestMonitorDelay(30 * time.Millisecond)
+
+	ctx := context.Background()
+	if err := s.EmbyClient().DiscoverLibraries(ctx); err != nil {
+		t.Fatalf("DiscoverLibraries failed: %v", err)
+	}
+	if _, err := s.WriteSeriesShell(st1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.WriteSeriesShell(st2); err != nil {
+		t.Fatal(err)
+	}
+
+	// (a) Multi-episode drip activation under RTM ON
+	if err := database.EnqueueTask("series", 10, "activate", models.PriorityAutoActivate); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		time.Sleep(35 * time.Millisecond)
+		tvEpsIndexed.Store(true)
+	}()
+
+	workerCtx, cancel := context.WithCancel(ctx)
+	s.workerWg.Add(1)
+	go s.embyWorkerLoop(workerCtx)
+
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if ep10RefreshCalls.Load() >= 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	cancel()
+	s.workerWg.Wait()
+
+	if ep10RefreshCalls.Load() != 1 || series10RefreshCalls.Load() != 0 {
+		t.Fatalf("expected non-recursive FullRefresh on S01E01 ep-10-1 (ep=%d series=%d)",
+			ep10RefreshCalls.Load(), series10RefreshCalls.Load())
+	}
+	if tvLibRefreshCalls.Load() != 0 || globalRefreshCalls.Load() != 0 {
+		t.Fatalf("expected RTM episode batch completion without full TV/global refresh (tv=%d global=%d)",
+			tvLibRefreshCalls.Load(), globalRefreshCalls.Load())
+	}
+	nfo1Path := filepath.Join(tempDir, "TV Shows", "Only Murders in the Building (2021) [tmdbid=107113]", "Season 01", "Only Murders in the Building - S01E01.nfo")
+	if _, err := os.Stat(nfo1Path); !os.IsNotExist(err) {
+		t.Errorf("expected S01E01 activation NFO deleted for Series 10")
+	}
+
+	// (b) Single-episode drip activation (newEps == 0, maintenance flush branch) STILL deletes NFO & refreshes S01E01
+	if err := database.EnqueueTask("series", 20, "activate", models.PriorityAutoActivate); err != nil {
+		t.Fatal(err)
+	}
+	workerCtx2, cancel2 := context.WithCancel(ctx)
+	s.workerWg.Add(1)
+	go s.embyWorkerLoop(workerCtx2)
+
+	deadline2 := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline2) {
+		if ep20RefreshCalls.Load() >= 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	cancel2()
+	s.workerWg.Wait()
+
+	if ep20RefreshCalls.Load() != 1 || series20RefreshCalls.Load() != 0 {
+		t.Fatalf("expected 1-episode auto-activation to refresh ep-20-1 via maintenance flush (ep=%d series=%d)",
+			ep20RefreshCalls.Load(), series20RefreshCalls.Load())
+	}
+	nfo2Path := filepath.Join(tempDir, "TV Shows", "One Episode Wonder (2025) [tmdbid=202020]", "Season 01", "One Episode Wonder - S01E01.nfo")
+	if _, err := os.Stat(nfo2Path); !os.IsNotExist(err) {
+		t.Errorf("expected S01E01 activation NFO deleted for 1-episode Series 20")
+	}
+}
+
+func TestReconcileDiskStateHealsStaleActivatedPlaceholders(t *testing.T) {
+	tempDir := t.TempDir()
+	database, err := db.Open(filepath.Join(tempDir, "fencerr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	var staleEpRefreshCalls, healthyEpRefreshCalls atomic.Int32
+	tvRoot := filepath.Join(tempDir, "TV Shows")
+
+	mockEmby := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/Library/VirtualFolders":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"Name": "TV shows", "CollectionType": "tvshows", "ItemId": "70525",
+					"Locations":      []string{tvRoot},
+					"LibraryOptions": map[string]any{"EnableRealtimeMonitor": true},
+				},
+			})
+		case r.URL.Path == "/Items" && r.URL.Query().Get("Limit") == "0":
+			_ = json.NewEncoder(w).Encode(map[string]any{"TotalRecordCount": 2})
+		case r.URL.Path == "/Items" && r.URL.Query().Get("AnyProviderIdEquals") == "tmdb.111":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Items": []map[string]any{{"Id": "emby-s1", "Path": filepath.Join(tvRoot, "Stale Show (2022) [tmdbid=111]")}},
+			})
+		case r.URL.Path == "/Items" && r.URL.Query().Get("AnyProviderIdEquals") == "tmdb.222":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Items": []map[string]any{{"Id": "emby-s2", "Path": filepath.Join(tvRoot, "Healthy Show (2023) [tmdbid=222]")}},
+			})
+		case r.URL.Path == "/Shows/emby-s1/Episodes":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Items": []map[string]any{
+					{"Id": "ep-s1-1", "ParentIndexNumber": 1, "IndexNumber": 1, "Name": "▶ Play Episode 1 to Load Full Series"},
+					{"Id": "ep-s1-2", "ParentIndexNumber": 1, "IndexNumber": 2, "Name": "Episode 2"},
+				},
+			})
+		case r.URL.Path == "/Shows/emby-s2/Episodes":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Items": []map[string]any{
+					{"Id": "ep-s2-1", "ParentIndexNumber": 1, "IndexNumber": 1, "Name": "Activated", "Overview": "Normal real overview"},
+					{"Id": "ep-s2-2", "ParentIndexNumber": 1, "IndexNumber": 2, "Name": "Episode 2"},
+				},
+			})
+		case r.URL.Path == "/Items/ep-s1-1/Refresh":
+			if r.URL.Query().Get("Recursive") == "false" && r.URL.Query().Get("ReplaceAllMetadata") == "true" {
+				staleEpRefreshCalls.Add(1)
+			}
+			w.WriteHeader(http.StatusNoContent)
+		case r.URL.Path == "/Items/ep-s2-1/Refresh":
+			healthyEpRefreshCalls.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"Items": []any{}})
+		}
+	}))
+	defer mockEmby.Close()
+
+	now := time.Now()
+	_, _, _, _, _ = database.UpsertSeriesFromSync(db.SeriesState{
+		SeriesID: 1, TMDBID: "111", Title: "Stale Show (2022)", Year: 2022,
+		FolderName: "Stale Show (2022) [tmdbid=111]", IsActivated: true,
+	}, now)
+	_ = database.SetSeriesActivated(1, "111", "Stale Show (2022)")
+	_, _, _, _, _ = database.UpsertSeriesFromSync(db.SeriesState{
+		SeriesID: 2, TMDBID: "222", Title: "Healthy Show (2023)", Year: 2023,
+		FolderName: "Healthy Show (2023) [tmdbid=222]", IsActivated: true,
+	}, now)
+	_ = database.SetSeriesActivated(2, "222", "Healthy Show (2023)")
+
+	s1Dir := filepath.Join(tvRoot, "Stale Show (2022) [tmdbid=111]", "Season 01")
+	_ = os.MkdirAll(s1Dir, 0777)
+	_ = os.WriteFile(filepath.Join(s1Dir, "Stale Show - S01E01.strm"), []byte("http://fencerr:8080/play/series/tmdb:111/1/1"), 0666)
+	_ = os.WriteFile(filepath.Join(s1Dir, "Stale Show - S01E02.strm"), []byte("http://fencerr:8080/play/series/tmdb:111/1/2"), 0666)
+	strayNFO := filepath.Join(s1Dir, "Stale Show - S01E01.nfo")
+	_ = os.WriteFile(strayNFO, []byte("<episodedetails><title>▶ Play Episode 1 to Load Full Series</title></episodedetails>"), 0666)
+	tvshowNFO := filepath.Join(tvRoot, "Stale Show (2022) [tmdbid=111]", "tvshow.nfo")
+	_ = os.WriteFile(tvshowNFO, []byte("<tvshow/>"), 0666)
+
+	s2Dir := filepath.Join(tvRoot, "Healthy Show (2023) [tmdbid=222]", "Season 01")
+	_ = os.MkdirAll(s2Dir, 0777)
+	_ = os.WriteFile(filepath.Join(s2Dir, "Healthy Show - S01E01.strm"), []byte("http://fencerr:8080/play/series/tmdb:222/1/1"), 0666)
+	_ = os.WriteFile(filepath.Join(s2Dir, "Healthy Show - S01E02.strm"), []byte("http://fencerr:8080/play/series/tmdb:222/1/2"), 0666)
+
+	cfg := &models.Config{
+		OutputDir:  tempDir,
+		URL:        "http://fencerr:8080",
+		EmbyURL:    mockEmby.URL,
+		EmbyAPIKey: "key",
+	}
+	s := NewSyncer(cfg, nil, database)
+	s.SetTestReconcileRefreshPace(0)
+	ctx := context.Background()
+	if err := s.EmbyClient().DiscoverLibraries(ctx); err != nil {
+		t.Fatalf("DiscoverLibraries failed: %v", err)
+	}
+
+	if err := s.ReconcileDiskState(ctx); err != nil {
+		t.Fatalf("ReconcileDiskState failed: %v", err)
+	}
+
+	if _, err := os.Stat(strayNFO); !os.IsNotExist(err) {
+		t.Errorf("expected stray S01E01.nfo removed from disk")
+	}
+	if _, err := os.Stat(tvshowNFO); !os.IsNotExist(err) {
+		t.Errorf("expected stray tvshow.nfo removed from disk")
+	}
+	if staleEpRefreshCalls.Load() != 1 {
+		t.Fatalf("expected 1 RefreshItemByID call for stale S01E01 ep-s1-1, got %d", staleEpRefreshCalls.Load())
+	}
+	if healthyEpRefreshCalls.Load() != 0 {
+		t.Fatalf("expected 0 RefreshItemByID calls for healthy 'Activated' episode, got %d", healthyEpRefreshCalls.Load())
+	}
+}
+
+func TestMigratedMovieFolderDoesNotTriggerZeroSecondBatchExit(t *testing.T) {
+	tempDir := t.TempDir()
+	database, err := db.Open(filepath.Join(tempDir, "fencerr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	moviesRoot := filepath.Join(tempDir, "Movies")
+	legacyDir := filepath.Join(moviesRoot, "Paradise Records (2025)")
+	if err := os.MkdirAll(legacyDir, 0777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(legacyDir, "Paradise Records (2025).strm"), []byte("http://fencerr:8080/play/movie/tmdb:1323010"), 0666); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now()
+	_, _, _, _ = database.UpsertMovieFromSync(db.MovieState{
+		MovieID:    1323010,
+		TMDBID:     "1323010",
+		Title:      "Paradise Records (2025)",
+		Year:       2025,
+		FolderName: "Paradise Records (2025)",
+	}, now)
+	_ = database.EnqueueTask("movie", 1323010, "write_movie", models.PriorityBatch)
+
+	var rtmScanActive atomic.Bool
+	var movieFallbackCalls atomic.Int32
+	mockEmby := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/Library/VirtualFolders":
+			var mProg any = nil
+			if rtmScanActive.Load() {
+				mProg = 50.0
+			}
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"Name": "Movies", "CollectionType": "movies", "ItemId": "45715",
+					"Locations":       []string{moviesRoot},
+					"LibraryOptions":  map[string]any{"EnableRealtimeMonitor": true},
+					"RefreshProgress": mProg,
+				},
+			})
+		case r.URL.Path == "/System/Configuration":
+			_, _ = w.Write([]byte(`{"LibraryMonitorDelaySeconds": 10}`))
+		case r.URL.Path == "/ScheduledTasks":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"Key": "RefreshLibrary", "State": "Idle"}})
+		case r.URL.Path == "/Items" && r.URL.Query().Get("Limit") == "0":
+			_ = json.NewEncoder(w).Encode(map[string]any{"TotalRecordCount": 82203})
+		case r.URL.Path == "/Items" && r.URL.Query().Get("AnyProviderIdEquals") == "tmdb.1323010":
+			// Emby still indexes legacy folder path without [tmdbid=...]
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Items": []map[string]any{
+					{"Id": "emby-legacy", "Path": filepath.Join(moviesRoot, "Paradise Records (2025)")},
+				},
+			})
+		case r.URL.Path == "/Items/45715/Refresh":
+			movieFallbackCalls.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"Items": []any{}})
+		}
+	}))
+	defer mockEmby.Close()
+
+	cfg := &models.Config{
+		OutputDir:            tempDir,
+		URL:                  "http://fencerr:8080",
+		EmbyURL:              mockEmby.URL,
+		EmbyAPIKey:           "key",
+		EmbyBatchSize:        50,
+		EmbyEpisodeBatchSize: 150,
+		EmbyBatchCooldown:    0,
+	}
+	s := NewSyncer(cfg, nil, database)
+	s.EmbyClient().SetTestTimings(10*time.Millisecond, 100*time.Millisecond, 500*time.Millisecond)
+	s.EmbyClient().SetTestMonitorDelay(70 * time.Millisecond)
+
+	ctx := context.Background()
+	if err := s.EmbyClient().DiscoverLibraries(ctx); err != nil {
+		t.Fatalf("DiscoverLibraries failed: %v", err)
+	}
+
+	task, err := database.PopNextTask("movie")
+	if err != nil || task == nil {
+		t.Fatalf("expected queued write_movie task, got %+v err=%v", task, err)
+	}
+	pErr, sum := s.processQueueTask(ctx, task)
+	if pErr != nil {
+		t.Fatalf("processQueueTask failed: %v", pErr)
+	}
+	if sum.Pass1Files != 1 {
+		t.Fatalf("expected Pass1Files=1 for migrated movie folder, got %d", sum.Pass1Files)
+	}
+	if sum.Sample != nil {
+		t.Fatalf("expected Sample=nil for migrated movie folder, got %+v", sum.Sample)
+	}
+
+	batch := newIngestBatch()
+	batch.maybeSnapshotBeforeCount(ctx, s.EmbyClient(), task)
+	batch.addSuccess(task, sum)
+
+	go func() {
+		time.Sleep(35 * time.Millisecond)
+		rtmScanActive.Store(true)
+		time.Sleep(55 * time.Millisecond)
+		rtmScanActive.Store(false)
+	}()
+
+	start := time.Now()
+	pref := "movie"
+	lastMaint := time.Now()
+	batch.flush(ctx, s, &pref, &lastMaint, false)
+	elapsed := time.Since(start)
+
+	if elapsed < 80*time.Millisecond {
+		t.Fatalf("expected migrated batch flush to wait for real Emby RTM scan (>=80ms), returned early in %v", elapsed)
+	}
+	if movieFallbackCalls.Load() != 0 {
+		t.Fatalf("expected 0 fallback movie refreshes, got %d", movieFallbackCalls.Load())
+	}
+}

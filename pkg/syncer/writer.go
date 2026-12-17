@@ -86,11 +86,12 @@ func MovieVariantFilename(title string, year int, variantKey, quality string) st
 	return fmt.Sprintf("%s%s%s.strm", safeBase, yearStr, suffix)
 }
 
-// WriteMovieFiles writes base and multi-version .strm files for a movie, prunes obsolete .strm files,
-// and optionally bumps mtimes when the backing upstream stream changed.
-func (s *Syncer) WriteMovieFiles(mst *db.MovieState, variants []*db.StreamVariant, bumpMtime bool) (newFiles int, err error) {
+// WriteMovieFilesDetailed writes base and multi-version .strm files for a movie, prunes
+// obsolete .strm files, optionally bumps mtimes when the backing upstream stream changed, and
+// reports both newly created files and whether an existing folder was renamed/migrated.
+func (s *Syncer) WriteMovieFilesDetailed(mst *db.MovieState, variants []*db.StreamVariant, bumpMtime bool) (newFiles int, migrated bool, err error) {
 	if mst == nil {
-		return 0, nil
+		return 0, false, nil
 	}
 	moviesRoot := filepath.Join(s.cfg.OutputDir, "Movies")
 	cleanTitle := sanitizer.CleanTitle(mst.Title)
@@ -146,14 +147,22 @@ func (s *Syncer) WriteMovieFiles(mst *db.MovieState, variants []*db.StreamVarian
 		}
 	}
 
-	return newFiles, nil
+	return newFiles, migrated, nil
 }
 
-// WriteSeriesShell writes the lightweight Pass 1 Season 01 S01E01 activation placeholder
-// and user-friendly instructional NFO for an unactivated TV series.
-func (s *Syncer) WriteSeriesShell(st *db.SeriesState) (newFiles int, err error) {
+// WriteMovieFiles writes base and multi-version .strm files for a movie, prunes obsolete .strm files,
+// and optionally bumps mtimes when the backing upstream stream changed.
+func (s *Syncer) WriteMovieFiles(mst *db.MovieState, variants []*db.StreamVariant, bumpMtime bool) (newFiles int, err error) {
+	newFiles, _, err = s.WriteMovieFilesDetailed(mst, variants, bumpMtime)
+	return newFiles, err
+}
+
+// WriteSeriesShellDetailed writes the lightweight Pass 1 Season 01 S01E01 activation placeholder
+// and user-friendly instructional NFO for an unactivated TV series, also reporting whether an
+// existing folder was renamed/migrated.
+func (s *Syncer) WriteSeriesShellDetailed(st *db.SeriesState) (newFiles int, migrated bool, err error) {
 	if st == nil {
-		return 0, nil
+		return 0, false, nil
 	}
 	tvRoot := filepath.Join(s.cfg.OutputDir, "TV Shows")
 	cleanTitle := sanitizer.CleanTitle(st.Title)
@@ -182,14 +191,21 @@ func (s *Syncer) WriteSeriesShell(st *db.SeriesState) (newFiles int, err error) 
 
 	status, wErr := strm.WriteSTRMFileDetailed(actStrmPath, actURL)
 	if wErr != nil {
-		return newFiles, wErr
+		return newFiles, migrated, wErr
 	}
 	if status == strm.STRMCreated {
 		newFiles++
 	}
 
 	_, _ = nfo.WriteActivationEpisodeNFO(actNFOPath, cleanTitle)
-	return newFiles, nil
+	return newFiles, migrated, nil
+}
+
+// WriteSeriesShell writes the lightweight Pass 1 Season 01 S01E01 activation placeholder
+// and user-friendly instructional NFO for an unactivated TV series.
+func (s *Syncer) WriteSeriesShell(st *db.SeriesState) (newFiles int, err error) {
+	newFiles, _, err = s.WriteSeriesShellDetailed(st)
+	return newFiles, err
 }
 
 // WriteActivatedSeriesFilesDetailed writes real episode .strm files for an activated series,

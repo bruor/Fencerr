@@ -77,10 +77,36 @@ func TestIsActivationPlaceholderTitle(t *testing.T) {
 		"Pilot",
 		"Episode 1",
 		"The Beginning",
+		"Activated",
+		"Reactivate",
 	}
 	for _, n := range negatives {
 		if IsActivationPlaceholderTitle(n) {
 			t.Errorf("IsActivationPlaceholderTitle(%q) = true; want false", n)
+		}
+	}
+}
+
+func TestIsActivationPlaceholderOverview(t *testing.T) {
+	positives := []string{
+		"Press Play to start watching 'Only Murders in the Building (2021)'. Episode 1 will begin right away, and all remaining seasons and episodes will automatically appear in your library within moments.",
+		"  PRESS PLAY TO START WATCHING 'Show'. ALL REMAINING SEASONS WILL AUTOMATICALLY APPEAR IN YOUR LIBRARY. ",
+	}
+	for _, p := range positives {
+		if !IsActivationPlaceholderOverview(p) {
+			t.Errorf("IsActivationPlaceholderOverview(%q) = false; want true", p)
+		}
+	}
+
+	negatives := []string{
+		"",
+		"Three strangers share an obsession with true crime.",
+		"Press play to start watching this movie.",
+		"New episodes automatically appear in your library.",
+	}
+	for _, n := range negatives {
+		if IsActivationPlaceholderOverview(n) {
+			t.Errorf("IsActivationPlaceholderOverview(%q) = true; want false", n)
 		}
 	}
 }

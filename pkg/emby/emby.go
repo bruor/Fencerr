@@ -99,7 +99,7 @@ func (c *Client) effectiveRTMPickupGrace() time.Duration {
 	if d > 0 {
 		return d
 	}
-	return 30 * time.Second
+	return 60 * time.Second
 }
 
 func (c *Client) effectiveStallWarnAfter() time.Duration {
@@ -611,6 +611,24 @@ func (c *Client) HasRealtimeMonitor(itemType string) bool {
 	return c.moviesRealtimeMonitor
 }
 
+func buildItemLookupQueries(includeType, tmdbID, imdbID, title string) []string {
+	var queries []string
+	if tmdbID != "" {
+		queries = append(queries, fmt.Sprintf("AnyProviderIdEquals=tmdb.%s&IncludeItemTypes=%s", url.QueryEscape(tmdbID), includeType))
+	}
+	if imdbID != "" {
+		cleanIMDB := imdbID
+		if !strings.HasPrefix(strings.ToLower(cleanIMDB), "tt") {
+			cleanIMDB = "tt" + cleanIMDB
+		}
+		queries = append(queries, fmt.Sprintf("AnyProviderIdEquals=imdb.%s&IncludeItemTypes=%s", url.QueryEscape(cleanIMDB), includeType))
+	}
+	if title != "" {
+		queries = append(queries, fmt.Sprintf("searchTerm=%s&IncludeItemTypes=%s", url.QueryEscape(title), includeType))
+	}
+	return queries
+}
+
 // FindSeriesItemID resolves Emby's internal Item ID for a TV series using TMDB ID, IMDb ID, or Title.
 func (c *Client) FindSeriesItemID(ctx context.Context, tmdbID, imdbID, title string, expectedFolderName ...string) (string, error) {
 	folderName := ""
@@ -619,22 +637,8 @@ func (c *Client) FindSeriesItemID(ctx context.Context, tmdbID, imdbID, title str
 	}
 	tvDir := c.GetTVLibraryPath()
 
-	if tmdbID != "" {
-		if id := c.queryItemID(ctx, fmt.Sprintf("AnyProviderIdEquals=tmdb.%s&IncludeItemTypes=Series", url.QueryEscape(tmdbID)), folderName, tvDir); id != "" {
-			return id, nil
-		}
-	}
-	if imdbID != "" {
-		cleanIMDB := imdbID
-		if !strings.HasPrefix(strings.ToLower(cleanIMDB), "tt") {
-			cleanIMDB = "tt" + cleanIMDB
-		}
-		if id := c.queryItemID(ctx, fmt.Sprintf("AnyProviderIdEquals=imdb.%s&IncludeItemTypes=Series", url.QueryEscape(cleanIMDB)), folderName, tvDir); id != "" {
-			return id, nil
-		}
-	}
-	if title != "" {
-		if id := c.queryItemID(ctx, fmt.Sprintf("searchTerm=%s&IncludeItemTypes=Series", url.QueryEscape(title)), folderName, tvDir); id != "" {
+	for _, qp := range buildItemLookupQueries("Series", tmdbID, imdbID, title) {
+		if id := c.queryItemID(ctx, qp, folderName, tvDir); id != "" {
 			return id, nil
 		}
 	}
@@ -649,64 +653,115 @@ func (c *Client) FindMovieItemID(ctx context.Context, tmdbID, imdbID, title stri
 	}
 	movieDir := c.GetMoviesLibraryPath()
 
-	if tmdbID != "" {
-		if id := c.queryItemID(ctx, fmt.Sprintf("AnyProviderIdEquals=tmdb.%s&IncludeItemTypes=Movie", url.QueryEscape(tmdbID)), folderName, movieDir); id != "" {
-			return id, nil
-		}
-	}
-	if imdbID != "" {
-		cleanIMDB := imdbID
-		if !strings.HasPrefix(strings.ToLower(cleanIMDB), "tt") {
-			cleanIMDB = "tt" + cleanIMDB
-		}
-		if id := c.queryItemID(ctx, fmt.Sprintf("AnyProviderIdEquals=imdb.%s&IncludeItemTypes=Movie", url.QueryEscape(cleanIMDB)), folderName, movieDir); id != "" {
-			return id, nil
-		}
-	}
-	if title != "" {
-		if id := c.queryItemID(ctx, fmt.Sprintf("searchTerm=%s&IncludeItemTypes=Movie", url.QueryEscape(title)), folderName, movieDir); id != "" {
+	for _, qp := range buildItemLookupQueries("Movie", tmdbID, imdbID, title) {
+		if id := c.queryItemID(ctx, qp, folderName, movieDir); id != "" {
 			return id, nil
 		}
 	}
 	return "", nil
 }
 
-func (c *Client) queryItemID(ctx context.Context, queryParam, expectedFolderName, expectedBaseDir string) string {
+// HasItemAtFolder reports whether Emby has an indexed item matching the item metadata
+// whose on-disk folder name strictly matches expectedFolderName (without falling back to
+// legacy non-matching paths).
+func (c *Client) HasItemAtFolder(ctx context.Context, itemType, tmdbID, imdbID, title, expectedFolderName string) bool {
+	if !c.IsConfigured() || strings.TrimSpace(expectedFolderName) == "" {
+		return false
+	}
+	includeType := "Movie"
+	baseDir := c.GetMoviesLibraryPath()
+	if itemType == "series" {
+		includeType = "Series"
+		baseDir = c.GetTVLibraryPath()
+	}
+
+	for _, qp := range buildItemLookupQueries(includeType, tmdbID, imdbID, title) {
+		if c.queryItemHasExactFolder(ctx, qp, expectedFolderName, baseDir) {
+			return true
+		}
+	}
+	return false
+}
+
+type itemPathEntry struct {
+	ID   string `json:"Id"`
+	Path string `json:"Path"`
+}
+
+func (c *Client) queryItemEntries(ctx context.Context, queryParam string) []itemPathEntry {
 	if !c.IsConfigured() {
-		return ""
+		return nil
 	}
 	searchURL := fmt.Sprintf("%s/Items?%s&Recursive=true&Fields=Path", strings.TrimRight(c.cfg.EmbyURL, "/"), queryParam)
 	req, err := c.newRequest(ctx, http.MethodGet, searchURL, nil)
 	if err != nil {
-		return ""
+		return nil
 	}
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil || resp == nil {
-		return ""
+		return nil
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return ""
+		return nil
 	}
 
 	var res struct {
-		Items []struct {
-			ID   string `json:"Id"`
-			Path string `json:"Path"`
-		} `json:"Items"`
+		Items []itemPathEntry `json:"Items"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil || len(res.Items) == 0 {
+		return nil
+	}
+	return res.Items
+}
+
+func pathMatchesExactFolder(itemPath, expectedFolderName string) bool {
+	if itemPath == "" || expectedFolderName == "" {
+		return false
+	}
+	cleaned := filepath.Clean(itemPath)
+	return filepath.Base(cleaned) == expectedFolderName ||
+		strings.HasSuffix(cleaned, string(filepath.Separator)+expectedFolderName)
+}
+
+func (c *Client) queryItemHasExactFolder(ctx context.Context, queryParam, expectedFolderName, expectedBaseDir string) bool {
+	if expectedFolderName == "" {
+		return false
+	}
+	items := c.queryItemEntries(ctx, queryParam)
+	if len(items) == 0 {
+		return false
+	}
+	if expectedBaseDir != "" {
+		for _, it := range items {
+			if it.Path != "" && (strings.HasPrefix(it.Path, expectedBaseDir) || strings.Contains(it.Path, expectedBaseDir)) &&
+				pathMatchesExactFolder(it.Path, expectedFolderName) {
+				return true
+			}
+		}
+	}
+	for _, it := range items {
+		if pathMatchesExactFolder(it.Path, expectedFolderName) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Client) queryItemID(ctx context.Context, queryParam, expectedFolderName, expectedBaseDir string) string {
+	items := c.queryItemEntries(ctx, queryParam)
+	if len(items) == 0 {
 		return ""
 	}
 
-	if len(res.Items) == 1 && expectedFolderName == "" && expectedBaseDir == "" {
-		return res.Items[0].ID
+	if len(items) == 1 && expectedFolderName == "" && expectedBaseDir == "" {
+		return items[0].ID
 	}
 
 	if expectedFolderName != "" && expectedBaseDir != "" {
-		for _, it := range res.Items {
+		for _, it := range items {
 			if it.Path != "" && (strings.HasPrefix(it.Path, expectedBaseDir) || strings.Contains(it.Path, expectedBaseDir)) &&
 				(filepath.Base(it.Path) == expectedFolderName || strings.HasSuffix(filepath.Clean(it.Path), expectedFolderName)) {
 				return it.ID
@@ -715,7 +770,7 @@ func (c *Client) queryItemID(ctx context.Context, queryParam, expectedFolderName
 	}
 
 	if expectedFolderName != "" {
-		for _, it := range res.Items {
+		for _, it := range items {
 			if it.Path != "" && (filepath.Base(it.Path) == expectedFolderName || strings.HasSuffix(filepath.Clean(it.Path), expectedFolderName)) {
 				return it.ID
 			}
@@ -723,20 +778,21 @@ func (c *Client) queryItemID(ctx context.Context, queryParam, expectedFolderName
 	}
 
 	if expectedBaseDir != "" {
-		for _, it := range res.Items {
+		for _, it := range items {
 			if it.Path != "" && (strings.HasPrefix(it.Path, expectedBaseDir) || strings.Contains(it.Path, expectedBaseDir)) {
 				return it.ID
 			}
 		}
 	}
 
-	return res.Items[0].ID
+	return items[0].ID
 }
 
 // EpisodeSummary captures basic episode metadata and MediaSources returned by Emby.
 type EpisodeSummary struct {
 	ID                string            `json:"Id"`
 	Name              string            `json:"Name"`
+	Overview          string            `json:"Overview"`
 	IndexNumber       int               `json:"IndexNumber"`
 	ParentIndexNumber int               `json:"ParentIndexNumber"`
 	RunTimeTicks      int64             `json:"RunTimeTicks"`
@@ -744,14 +800,18 @@ type EpisodeSummary struct {
 	MediaSources      []MediaSourceInfo `json:"MediaSources"`
 }
 
-// GetSeriesEpisodes queries Emby for child episodes under a series.
-func (c *Client) GetSeriesEpisodes(ctx context.Context, seriesID string, fields ...string) ([]EpisodeSummary, error) {
+func (c *Client) fetchSeriesEpisodes(ctx context.Context, seriesID string, season *int, fields ...string) ([]EpisodeSummary, error) {
 	if !c.IsConfigured() || seriesID == "" {
 		return nil, nil
 	}
 	epURL := fmt.Sprintf("%s/Shows/%s/Episodes", strings.TrimRight(c.cfg.EmbyURL, "/"), url.PathEscape(seriesID))
+	sep := "?"
+	if season != nil {
+		epURL += fmt.Sprintf("%sSeason=%d", sep, *season)
+		sep = "&"
+	}
 	if len(fields) > 0 {
-		epURL += "?Fields=" + url.QueryEscape(strings.Join(fields, ","))
+		epURL += sep + "Fields=" + url.QueryEscape(strings.Join(fields, ","))
 	}
 	req, err := c.newRequest(ctx, http.MethodGet, epURL, nil)
 	if err != nil {
@@ -775,6 +835,16 @@ func (c *Client) GetSeriesEpisodes(ctx context.Context, seriesID string, fields 
 		return nil, err
 	}
 	return epRes.Items, nil
+}
+
+// GetSeriesEpisodes queries Emby for child episodes under a series.
+func (c *Client) GetSeriesEpisodes(ctx context.Context, seriesID string, fields ...string) ([]EpisodeSummary, error) {
+	return c.fetchSeriesEpisodes(ctx, seriesID, nil, fields...)
+}
+
+// GetSeriesSeasonEpisodes queries Emby for child episodes of a specific season under a series.
+func (c *Client) GetSeriesSeasonEpisodes(ctx context.Context, seriesID string, season int, fields ...string) ([]EpisodeSummary, error) {
+	return c.fetchSeriesEpisodes(ctx, seriesID, &season, fields...)
 }
 
 // FindEpisodeItemID resolves Emby's Item ID for a specific season/episode under an Emby series ID.
@@ -862,18 +932,34 @@ func (c *Client) RefreshItemByID(ctx context.Context, itemID string) error {
 	)
 }
 
-// RefreshSeriesEpisodes triggers ReplaceAllMetadata on S01E01 and any placeholder episodes under a series.
-func (c *Client) RefreshSeriesEpisodes(ctx context.Context, seriesID string) error {
-	items, err := c.GetSeriesEpisodes(ctx, seriesID)
-	if err != nil || len(items) == 0 {
-		return err
+// RefreshStaleActivationPlaceholders inspects Season 1 of a series in Emby and triggers
+// a non-recursive FullRefresh (ReplaceAllMetadata=true) on S01E01 (when forceS01E01 is true)
+// and any episode retaining activation placeholder wording or bumper runtime.
+func (c *Client) RefreshStaleActivationPlaceholders(ctx context.Context, seriesID string, forceS01E01 bool) (int, error) {
+	if !c.IsConfigured() || seriesID == "" {
+		return 0, nil
 	}
+	items, err := c.GetSeriesSeasonEpisodes(ctx, seriesID, 1, "Overview", "MediaSources")
+	if err != nil || len(items) == 0 {
+		return 0, err
+	}
+	refreshed := 0
 	for _, ep := range items {
-		if (ep.ParentIndexNumber == 1 && ep.IndexNumber == 1) || nfo.IsActivationPlaceholderTitle(ep.Name) {
+		isS01E01 := ep.ParentIndexNumber == 1 && ep.IndexNumber == 1
+		isPlaceholder := nfo.IsActivationPlaceholderTitle(ep.Name) || nfo.IsActivationPlaceholderOverview(ep.Overview)
+		isBumper := isS01E01 && ep.RunTimeTicks > 0 && ep.RunTimeTicks <= bumperMaxTicks
+		if (forceS01E01 && isS01E01) || isPlaceholder || isBumper {
 			_ = c.RefreshItemByID(ctx, ep.ID)
+			refreshed++
 		}
 	}
-	return nil
+	return refreshed, nil
+}
+
+// RefreshSeriesEpisodes triggers ReplaceAllMetadata on S01E01 and any placeholder episodes under a series.
+func (c *Client) RefreshSeriesEpisodes(ctx context.Context, seriesID string) error {
+	_, err := c.RefreshStaleActivationPlaceholders(ctx, seriesID, true)
+	return err
 }
 
 // MediaStreamInfo describes a single video/audio/subtitle stream cached by Emby.
@@ -1426,7 +1512,8 @@ func (c *Client) WaitForLibraryBatchSync(
 
 	if c.HasRealtimeMonitor(itemType) {
 		res.UsedRealtime = true
-		pickupWindow := c.effectiveMonitorDelay() + c.effectiveRTMPickupGrace()
+		monitorDelay := c.effectiveMonitorDelay()
+		pickupWindow := monitorDelay + c.effectiveRTMPickupGrace()
 		pickupDeadline := time.Now().Add(pickupWindow)
 		pollNum := 0
 
@@ -1453,15 +1540,17 @@ func (c *Client) WaitForLibraryBatchSync(
 				break
 			}
 
-			if expectedNew > 0 && (pollNum%5 == 0 || pollInterval < 500*time.Millisecond) {
-				if after, err := c.GetLibraryItemCount(ctx, itemType); err == nil && beforeCount >= 0 && after >= beforeCount+expectedNew {
-					res.AfterCount = after
-					res.HasAfterCount = true
-					res.Verified = true
-					res.Duration = time.Since(scanStart)
-					return res
+			if (expectedNew > 0 || sampleCheckFn != nil) && (pollNum%5 == 0 || pollInterval < 500*time.Millisecond) {
+				if expectedNew > 0 {
+					if after, err := c.GetLibraryItemCount(ctx, itemType); err == nil && beforeCount >= 0 && after >= beforeCount+expectedNew {
+						res.AfterCount = after
+						res.HasAfterCount = true
+						res.Verified = true
+						res.Duration = time.Since(scanStart)
+						return res
+					}
 				}
-				if sampleCheckFn != nil && sampleCheckFn(ctx) {
+				if sampleCheckFn != nil && time.Since(scanStart) >= monitorDelay && sampleCheckFn(ctx) {
 					if after, err := c.GetLibraryItemCount(ctx, itemType); err == nil {
 						res.AfterCount = after
 						res.HasAfterCount = true
