@@ -17,6 +17,7 @@ import (
 
 	"dp2strm/pkg/models"
 	"dp2strm/pkg/nfo"
+	"dp2strm/pkg/sanitizer"
 )
 
 // Client handles Emby library discovery, session inspection, targeted refreshes, and log checks.
@@ -32,6 +33,18 @@ type Client struct {
 	moviesLibraryPath     string
 	moviesRealtimeMonitor bool
 	discovered            bool
+
+	monitorDelaySeconds int
+	hasTestMonitorDelay bool
+	testMonitorDelay    time.Duration
+	lastMoviesCount     int
+	lastTVCount         int
+	activeScanLibrary   string
+	activeScanPct       float64
+
+	pollInterval   time.Duration
+	rtmPickupGrace time.Duration
+	stallWarnAfter time.Duration
 }
 
 // NewClient initializes a new Emby API client.
@@ -41,7 +54,167 @@ func NewClient(cfg *models.Config) *Client {
 		httpClient: &http.Client{
 			Timeout: 15 * time.Second,
 		},
+		lastMoviesCount: -1,
+		lastTVCount:     -1,
 	}
+}
+
+// SetTestTimings overrides polling, RTM pickup grace, and stall warning durations for fast tests.
+func (c *Client) SetTestTimings(pollInterval, rtmPickupGrace, stallWarnAfter time.Duration) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.pollInterval = pollInterval
+	c.rtmPickupGrace = rtmPickupGrace
+	c.stallWarnAfter = stallWarnAfter
+	c.mu.Unlock()
+}
+
+// SetTestMonitorDelay overrides the effective monitor delay used in pickup timeout calculations during tests.
+func (c *Client) SetTestMonitorDelay(delay time.Duration) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.hasTestMonitorDelay = true
+	c.testMonitorDelay = delay
+	c.mu.Unlock()
+}
+
+func (c *Client) effectivePollInterval() time.Duration {
+	c.mu.RLock()
+	d := c.pollInterval
+	c.mu.RUnlock()
+	if d > 0 {
+		return d
+	}
+	return 2 * time.Second
+}
+
+func (c *Client) effectiveRTMPickupGrace() time.Duration {
+	c.mu.RLock()
+	d := c.rtmPickupGrace
+	c.mu.RUnlock()
+	if d > 0 {
+		return d
+	}
+	return 30 * time.Second
+}
+
+func (c *Client) effectiveStallWarnAfter() time.Duration {
+	c.mu.RLock()
+	d := c.stallWarnAfter
+	c.mu.RUnlock()
+	if d > 0 {
+		return d
+	}
+	return 15 * time.Minute
+}
+
+func (c *Client) effectiveMonitorDelay() time.Duration {
+	c.mu.RLock()
+	hasOverride := c.hasTestMonitorDelay
+	override := c.testMonitorDelay
+	c.mu.RUnlock()
+	if hasOverride {
+		return override
+	}
+	return c.GetMonitorDelay()
+}
+
+// IsDiscovered reports whether Emby library discovery has already succeeded.
+func (c *Client) IsDiscovered() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.discovered
+}
+
+// GetMonitorDelay returns Emby's configured LibraryMonitorDelaySeconds (default 90s).
+func (c *Client) GetMonitorDelay() time.Duration {
+	if c == nil {
+		return 90 * time.Second
+	}
+	c.mu.RLock()
+	sec := c.monitorDelaySeconds
+	cfgSec := 0
+	if c.cfg != nil {
+		cfgSec = c.cfg.EmbyMonitorDelaySeconds
+	}
+	c.mu.RUnlock()
+	if sec > 0 {
+		return time.Duration(sec) * time.Second
+	}
+	if cfgSec > 0 {
+		return time.Duration(cfgSec) * time.Second
+	}
+	return 90 * time.Second
+}
+
+// GetLibraryID returns the discovered Emby item ID for the given media type ("series" or "movie").
+func (c *Client) GetLibraryID(itemType string) string {
+	if c == nil {
+		return ""
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if itemType == "series" {
+		return c.tvLibraryID
+	}
+	return c.moviesLibraryID
+}
+
+// StatusSnapshot returns a lightweight, lock-safe Emby telemetry map for /status.
+func (c *Client) StatusSnapshot() map[string]any {
+	if c == nil {
+		return map[string]any{"configured": false}
+	}
+	configured := c.IsConfigured()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	snap := map[string]any{
+		"configured":              configured,
+		"discovered":              c.discovered,
+		"monitor_delay_seconds":   c.monitorDelaySeconds,
+		"movies_library_id":       c.moviesLibraryID,
+		"movies_realtime_monitor": c.moviesRealtimeMonitor,
+		"tv_library_id":           c.tvLibraryID,
+		"tv_realtime_monitor":     c.tvRealtimeMonitor,
+	}
+	if c.monitorDelaySeconds <= 0 {
+		if c.cfg != nil && c.cfg.EmbyMonitorDelaySeconds > 0 {
+			snap["monitor_delay_seconds"] = c.cfg.EmbyMonitorDelaySeconds
+		} else {
+			snap["monitor_delay_seconds"] = 90
+		}
+	}
+	if c.lastMoviesCount >= 0 {
+		snap["movies_indexed_count"] = c.lastMoviesCount
+	}
+	if c.lastTVCount >= 0 {
+		snap["tv_indexed_count"] = c.lastTVCount
+	}
+	if c.activeScanLibrary != "" {
+		snap["active_scan_library"] = c.activeScanLibrary
+		snap["active_scan_progress_pct"] = c.activeScanPct
+	}
+	return snap
+}
+
+func (c *Client) setActiveScanStatus(itemType string, pct float64, active bool) {
+	c.mu.Lock()
+	if active {
+		c.activeScanLibrary = itemType
+		c.activeScanPct = pct
+	} else {
+		c.activeScanLibrary = ""
+		c.activeScanPct = 0
+	}
+	c.mu.Unlock()
 }
 
 // IsConfigured returns true if EmbyURL and EmbyAPIKey are set.
@@ -59,44 +232,55 @@ func (c *Client) newRequest(ctx context.Context, method, fullURL string, body io
 	return req, nil
 }
 
-// DiscoverLibraries queries Emby's VirtualFolders API to detect TV and Movie libraries.
+type virtualFolderInfo struct {
+	Name            string   `json:"Name"`
+	CollectionType  string   `json:"CollectionType"`
+	ItemID          string   `json:"ItemId"`
+	Locations       []string `json:"Locations"`
+	RefreshProgress *float64 `json:"RefreshProgress"`
+	LibraryOptions  struct {
+		EnableRealtimeMonitor bool `json:"EnableRealtimeMonitor"`
+	} `json:"LibraryOptions"`
+}
+
+func (c *Client) fetchVirtualFolders(ctx context.Context) ([]virtualFolderInfo, error) {
+	reqURL := fmt.Sprintf("%s/Library/VirtualFolders", strings.TrimRight(c.cfg.EmbyURL, "/"))
+	req, err := c.newRequest(ctx, http.MethodGet, reqURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create VirtualFolders request: %w", err)
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("VirtualFolders API request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("VirtualFolders API returned status %d", resp.StatusCode)
+	}
+
+	var virtualFolders []virtualFolderInfo
+	if err := json.NewDecoder(resp.Body).Decode(&virtualFolders); err != nil {
+		return nil, fmt.Errorf("failed to decode VirtualFolders response: %w", err)
+	}
+	return virtualFolders, nil
+}
+
+// DiscoverLibraries queries Emby's VirtualFolders and System/Configuration APIs to detect
+// library IDs, Real-Time Monitoring status, LibraryMonitorDelaySeconds, and initial item counts.
 func (c *Client) DiscoverLibraries(ctx context.Context) error {
 	if !c.IsConfigured() {
 		return nil
 	}
 
+	virtualFolders, err := c.fetchVirtualFolders(ctx)
+	if err != nil {
+		return err
+	}
+
 	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	reqURL := fmt.Sprintf("%s/Library/VirtualFolders", strings.TrimRight(c.cfg.EmbyURL, "/"))
-	req, err := c.newRequest(ctx, http.MethodGet, reqURL, nil)
-	if err != nil {
-		return fmt.Errorf("failed to create VirtualFolders request: %w", err)
-	}
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("VirtualFolders API request failed: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("VirtualFolders API returned status %d", resp.StatusCode)
-	}
-
-	var virtualFolders []struct {
-		Name           string   `json:"Name"`
-		CollectionType string   `json:"CollectionType"`
-		ItemID         string   `json:"ItemId"`
-		Locations      []string `json:"Locations"`
-		LibraryOptions struct {
-			EnableRealtimeMonitor bool `json:"EnableRealtimeMonitor"`
-		} `json:"LibraryOptions"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&virtualFolders); err != nil {
-		return fmt.Errorf("failed to decode VirtualFolders response: %w", err)
-	}
-
+	seenTV := false
+	seenMovies := false
 	for _, folder := range virtualFolders {
 		loc := ""
 		if len(folder.Locations) > 0 {
@@ -107,7 +291,8 @@ func (c *Client) DiscoverLibraries(ctx context.Context) error {
 		if c.cfg.EmbyTVLibrary != "" && strings.EqualFold(folder.Name, c.cfg.EmbyTVLibrary) {
 			isTV = true
 		}
-		if isTV && (c.tvLibraryID == "" || strings.EqualFold(folder.Name, c.cfg.EmbyTVLibrary)) {
+		if isTV && (!seenTV || (c.cfg.EmbyTVLibrary != "" && strings.EqualFold(folder.Name, c.cfg.EmbyTVLibrary))) {
+			seenTV = true
 			c.tvLibraryID = folder.ItemID
 			c.tvLibraryPath = loc
 			c.tvRealtimeMonitor = folder.LibraryOptions.EnableRealtimeMonitor
@@ -118,7 +303,8 @@ func (c *Client) DiscoverLibraries(ctx context.Context) error {
 		if c.cfg.EmbyMoviesLibrary != "" && strings.EqualFold(folder.Name, c.cfg.EmbyMoviesLibrary) {
 			isMovies = true
 		}
-		if isMovies && (c.moviesLibraryID == "" || strings.EqualFold(folder.Name, c.cfg.EmbyMoviesLibrary)) {
+		if isMovies && (!seenMovies || (c.cfg.EmbyMoviesLibrary != "" && strings.EqualFold(folder.Name, c.cfg.EmbyMoviesLibrary))) {
+			seenMovies = true
 			c.moviesLibraryID = folder.ItemID
 			c.moviesLibraryPath = loc
 			c.moviesRealtimeMonitor = folder.LibraryOptions.EnableRealtimeMonitor
@@ -129,9 +315,265 @@ func (c *Client) DiscoverLibraries(ctx context.Context) error {
 	if c.cfg.EmbyMediaPath != "" {
 		log.Printf("[Emby] Using explicit EMBY_MEDIA_PATH override: %q", c.cfg.EmbyMediaPath)
 	}
-
+	moviesMode := "TargetedAPI"
+	if c.moviesRealtimeMonitor {
+		moviesMode = "RealTimeMonitor"
+	}
+	tvMode := "TargetedAPI"
+	if c.tvRealtimeMonitor {
+		tvMode = "RealTimeMonitor"
+	}
 	c.discovered = true
+	c.mu.Unlock()
+
+	if cfgErr := c.SyncSystemConfiguration(ctx); cfgErr != nil && c.cfg.EmbyMonitorDelaySeconds > 0 {
+		log.Printf("[Emby] Warning: Failed to update LibraryMonitorDelaySeconds via System/Configuration: %v", cfgErr)
+	}
+	_, _ = c.GetLibraryItemCount(ctx, "movie")
+	_, _ = c.GetLibraryItemCount(ctx, "series")
+
+	log.Printf("[Emby] Adaptive ingestion configured (Movies: %s, TV: %s, LibraryMonitorDelay: %ds)",
+		moviesMode, tvMode, int(c.GetMonitorDelay().Seconds()))
 	return nil
+}
+
+// SyncSystemConfiguration reads Emby's /System/Configuration using a raw map with json.Number
+// to preserve every existing field verbatim, reads LibraryMonitorDelaySeconds, and optionally
+// updates it if EMBY_MONITOR_DELAY_SECONDS > 0 differs from Emby's current setting.
+func (c *Client) SyncSystemConfiguration(ctx context.Context) error {
+	if !c.IsConfigured() {
+		return nil
+	}
+
+	cfgURL := fmt.Sprintf("%s/System/Configuration", strings.TrimRight(c.cfg.EmbyURL, "/"))
+	req, err := c.newRequest(ctx, http.MethodGet, cfgURL, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("System/Configuration returned status %d", resp.StatusCode)
+	}
+
+	dec := json.NewDecoder(resp.Body)
+	dec.UseNumber()
+	var rawCfg map[string]any
+	if err := dec.Decode(&rawCfg); err != nil {
+		return fmt.Errorf("failed to decode System/Configuration: %w", err)
+	}
+
+	currentDelay := 90
+	if rawVal, ok := rawCfg["LibraryMonitorDelaySeconds"]; ok && rawVal != nil {
+		switch v := rawVal.(type) {
+		case json.Number:
+			if n, nErr := v.Int64(); nErr == nil && n > 0 {
+				currentDelay = int(n)
+			} else if f, fErr := v.Float64(); fErr == nil && f > 0 {
+				currentDelay = int(f)
+			}
+		case float64:
+			if v > 0 {
+				currentDelay = int(v)
+			}
+		}
+	}
+
+	c.mu.Lock()
+	c.monitorDelaySeconds = currentDelay
+	desiredDelay := 0
+	if c.cfg != nil {
+		desiredDelay = c.cfg.EmbyMonitorDelaySeconds
+	}
+	c.mu.Unlock()
+
+	if desiredDelay > 0 && currentDelay != desiredDelay {
+		rawCfg["LibraryMonitorDelaySeconds"] = desiredDelay
+		payload, mErr := json.Marshal(rawCfg)
+		if mErr != nil {
+			return fmt.Errorf("failed to marshal updated System/Configuration: %w", mErr)
+		}
+		postReq, pErr := c.newRequest(ctx, http.MethodPost, cfgURL, bytes.NewReader(payload))
+		if pErr != nil {
+			return fmt.Errorf("failed to create System/Configuration POST request: %w", pErr)
+		}
+		postReq.Header.Set("Content-Type", "application/json")
+		postResp, pErr := c.httpClient.Do(postReq)
+		if pErr != nil {
+			return fmt.Errorf("System/Configuration POST failed: %w", pErr)
+		}
+		postResp.Body.Close()
+		if postResp.StatusCode < 200 || postResp.StatusCode >= 300 {
+			return fmt.Errorf("System/Configuration POST returned status %d", postResp.StatusCode)
+		}
+
+		c.mu.Lock()
+		c.monitorDelaySeconds = desiredDelay
+		c.mu.Unlock()
+		log.Printf("[Emby] Updated Emby LibraryMonitorDelaySeconds: %ds -> %ds (persisted to system.xml; restart Emby once if active file watchers continue using the previous delay).",
+			currentDelay, desiredDelay)
+	}
+	return nil
+}
+
+// GetLibraryItemCount queries Emby for the indexed Movie or Series TotalRecordCount in the target library.
+func (c *Client) GetLibraryItemCount(ctx context.Context, itemType string) (int, error) {
+	if !c.IsConfigured() {
+		return 0, nil
+	}
+	libID := c.GetLibraryID(itemType)
+	includeType := "Movie"
+	if itemType == "series" {
+		includeType = "Series"
+	}
+
+	reqURL := fmt.Sprintf("%s/Items?Recursive=true&IncludeItemTypes=%s&Limit=0",
+		strings.TrimRight(c.cfg.EmbyURL, "/"), includeType)
+	if libID != "" {
+		reqURL += "&ParentId=" + url.QueryEscape(libID)
+	}
+
+	req, err := c.newRequest(ctx, http.MethodGet, reqURL, nil)
+	if err != nil {
+		return 0, err
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return 0, fmt.Errorf("Emby /Items count returned status %d", resp.StatusCode)
+	}
+
+	var res struct {
+		TotalRecordCount int `json:"TotalRecordCount"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+		return 0, err
+	}
+
+	c.mu.Lock()
+	if itemType == "series" {
+		c.lastTVCount = res.TotalRecordCount
+	} else {
+		c.lastMoviesCount = res.TotalRecordCount
+	}
+	c.mu.Unlock()
+	return res.TotalRecordCount, nil
+}
+
+// TriggerLibraryRefresh starts a single-library Default scan when its Emby library ID is known,
+// falling back to TriggerGlobalRefresh otherwise.
+func (c *Client) TriggerLibraryRefresh(ctx context.Context, itemType string) error {
+	if !c.IsConfigured() {
+		return nil
+	}
+	if libID := c.GetLibraryID(itemType); libID != "" {
+		return c.ScanItemByID(ctx, libID)
+	}
+	return c.TriggerGlobalRefresh(ctx)
+}
+
+func (c *Client) matchVirtualFolder(vf virtualFolderInfo, itemType string) bool {
+	c.mu.RLock()
+	targetID := c.moviesLibraryID
+	targetCol := "movies"
+	targetName := ""
+	if c.cfg != nil {
+		targetName = c.cfg.EmbyMoviesLibrary
+	}
+	if itemType == "series" {
+		targetID = c.tvLibraryID
+		targetCol = "tvshows"
+		if c.cfg != nil {
+			targetName = c.cfg.EmbyTVLibrary
+		}
+	}
+	c.mu.RUnlock()
+
+	if targetID != "" {
+		return vf.ItemID == targetID
+	}
+	if targetName != "" && strings.EqualFold(vf.Name, targetName) {
+		return true
+	}
+	return vf.CollectionType == targetCol
+}
+
+// GetLibraryRefreshProgress checks Emby's VirtualFolders API for an active
+// library refresh on the TV or Movies library.
+func (c *Client) GetLibraryRefreshProgress(ctx context.Context, itemType string) (float64, bool) {
+	if !c.IsConfigured() {
+		return 0, false
+	}
+	virtualFolders, err := c.fetchVirtualFolders(ctx)
+	if err != nil {
+		return 0, false
+	}
+	for _, vf := range virtualFolders {
+		if c.matchVirtualFolder(vf, itemType) && vf.RefreshProgress != nil && *vf.RefreshProgress >= 0 && *vf.RefreshProgress < 100 {
+			return *vf.RefreshProgress, true
+		}
+	}
+	return 0, false
+}
+
+// GetAnyLibraryRefreshProgress checks Emby's VirtualFolders API for any active library refresh
+// across TV, Movies, or other libraries.
+func (c *Client) GetAnyLibraryRefreshProgress(ctx context.Context) (libLabel, itemType string, pct float64, active bool) {
+	if !c.IsConfigured() {
+		return "", "", 0, false
+	}
+	virtualFolders, err := c.fetchVirtualFolders(ctx)
+	if err != nil {
+		return "", "", 0, false
+	}
+	for _, vf := range virtualFolders {
+		if vf.RefreshProgress == nil || *vf.RefreshProgress < 0 || *vf.RefreshProgress >= 100 {
+			continue
+		}
+		if c.matchVirtualFolder(vf, "series") {
+			return vf.Name, "series", *vf.RefreshProgress, true
+		}
+		if c.matchVirtualFolder(vf, "movie") {
+			return vf.Name, "movie", *vf.RefreshProgress, true
+		}
+	}
+	for _, vf := range virtualFolders {
+		if vf.RefreshProgress != nil && *vf.RefreshProgress >= 0 && *vf.RefreshProgress < 100 {
+			return vf.Name, vf.CollectionType, *vf.RefreshProgress, true
+		}
+	}
+	return "", "", 0, false
+}
+
+// WaitForAnyRefreshIdle waits until no VirtualFolders library refresh is active.
+func (c *Client) WaitForAnyRefreshIdle(ctx context.Context) bool {
+	if !c.IsConfigured() {
+		return true
+	}
+	poll := c.effectivePollInterval()
+	for {
+		if ctx.Err() != nil {
+			return false
+		}
+		if _, _, _, active := c.GetAnyLibraryRefreshProgress(ctx); !active {
+			return true
+		}
+		t := time.NewTimer(poll)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return false
+		case <-t.C:
+		}
+	}
 }
 
 // GetTVLibraryPath returns the active TV library path in Emby.
@@ -365,16 +807,16 @@ func (c *Client) FindEpisodeItemID(ctx context.Context, embySeriesID string, sea
 	return "", nil
 }
 
-// RefreshItemByID triggers a FullRefresh metadata refresh on a specific Emby item ID.
-func (c *Client) RefreshItemByID(ctx context.Context, itemID string) error {
+func (c *Client) refreshItem(ctx context.Context, itemID, query, actionLabel string) error {
 	if !c.IsConfigured() || itemID == "" {
 		return nil
 	}
 
 	refreshURL := fmt.Sprintf(
-		"%s/Items/%s/Refresh?Recursive=true&MetadataRefreshMode=FullRefresh&ImageRefreshMode=Default&ReplaceAllMetadata=true&ReplaceAllImages=false",
+		"%s/Items/%s/Refresh?%s",
 		strings.TrimRight(c.cfg.EmbyURL, "/"),
 		url.PathEscape(itemID),
+		query,
 	)
 	req, err := c.newRequest(ctx, http.MethodPost, refreshURL, nil)
 	if err != nil {
@@ -384,14 +826,35 @@ func (c *Client) RefreshItemByID(ctx context.Context, itemID string) error {
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("targeted item refresh request failed: %w", err)
+		return fmt.Errorf("%s request failed: %w", actionLabel, err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("targeted item refresh returned status %d", resp.StatusCode)
+		return fmt.Errorf("%s returned status %d", actionLabel, resp.StatusCode)
 	}
 	return nil
+}
+
+// ScanItemByID triggers a recursive Default-mode scan on an Emby item (e.g., a Series) to
+// discover newly added seasons/episode .strm files without replacing existing metadata.
+func (c *Client) ScanItemByID(ctx context.Context, itemID string) error {
+	return c.refreshItem(
+		ctx,
+		itemID,
+		"Recursive=true&MetadataRefreshMode=Default&ImageRefreshMode=Default&ReplaceAllMetadata=false&ReplaceAllImages=false",
+		"targeted item scan",
+	)
+}
+
+// RefreshItemByID triggers a non-recursive FullRefresh metadata replacement on a specific Emby item ID.
+func (c *Client) RefreshItemByID(ctx context.Context, itemID string) error {
+	return c.refreshItem(
+		ctx,
+		itemID,
+		"Recursive=false&MetadataRefreshMode=FullRefresh&ImageRefreshMode=Default&ReplaceAllMetadata=true&ReplaceAllImages=false",
+		"targeted item refresh",
+	)
 }
 
 // RefreshSeriesEpisodes triggers ReplaceAllMetadata on S01E01 and any placeholder episodes under a series.
@@ -532,6 +995,12 @@ func (c *Client) HasActivePlayback(ctx context.Context) bool {
 
 // IsSeriesPlaying checks if a specific series is currently playing in Emby.
 func (c *Client) IsSeriesPlaying(ctx context.Context, tmdbID, imdbID, title string) bool {
+	return c.IsSeriesPlayingTarget(ctx, "", tmdbID, imdbID, title, "")
+}
+
+// IsSeriesPlayingTarget checks if a specific series is currently playing in Emby,
+// matching by Emby SeriesId, folder path, provider IDs, or exact/year-stripped title.
+func (c *Client) IsSeriesPlayingTarget(ctx context.Context, embySeriesID, tmdbID, imdbID, title, folderName string) bool {
 	sessions, err := c.GetSessions(ctx)
 	if err != nil {
 		return false
@@ -540,18 +1009,29 @@ func (c *Client) IsSeriesPlaying(ctx context.Context, tmdbID, imdbID, title stri
 	if cleanIMDb != "" && !strings.HasPrefix(strings.ToLower(cleanIMDb), "tt") {
 		cleanIMDb = "tt" + cleanIMDb
 	}
-	cleanTitle := strings.ToLower(strings.TrimSpace(title))
+	cleanTitle := strings.TrimSpace(title)
+	strippedTitle := strings.TrimSpace(sanitizer.StripYearFromTitle(cleanTitle, 0))
 
 	for _, s := range sessions {
 		if s.NowPlayingItem == nil {
 			continue
 		}
 		item := s.NowPlayingItem
+		if embySeriesID != "" && item.SeriesID == embySeriesID {
+			return true
+		}
+		if folderName != "" && item.Path != "" && strings.Contains(item.Path, folderName) {
+			return true
+		}
 		if matchesProviderIDs(item.ProviderIDs, tmdbID, cleanIMDb) {
 			return true
 		}
-		if cleanTitle != "" && strings.EqualFold(strings.TrimSpace(item.SeriesName), cleanTitle) {
-			return true
+		itemSeriesName := strings.TrimSpace(item.SeriesName)
+		if itemSeriesName != "" && cleanTitle != "" {
+			if strings.EqualFold(itemSeriesName, cleanTitle) ||
+				(strippedTitle != "" && strings.EqualFold(itemSeriesName, strippedTitle)) {
+				return true
+			}
 		}
 	}
 	return false
@@ -582,6 +1062,11 @@ func matchesProviderIDs(ids map[string]string, tmdbID, cleanIMDb string) bool {
 
 // WaitForPlaybackSession polls GET /Sessions until the specified series is actively playing or maxWait elapses.
 func (c *Client) WaitForPlaybackSession(ctx context.Context, tmdbID, imdbID, title string, maxWait time.Duration) bool {
+	return c.WaitForPlaybackSessionTarget(ctx, "", tmdbID, imdbID, title, "", maxWait)
+}
+
+// WaitForPlaybackSessionTarget polls GET /Sessions until the targeted series is actively playing or maxWait elapses.
+func (c *Client) WaitForPlaybackSessionTarget(ctx context.Context, embySeriesID, tmdbID, imdbID, title, folderName string, maxWait time.Duration) bool {
 	if !c.IsConfigured() || maxWait <= 0 {
 		return false
 	}
@@ -597,7 +1082,7 @@ func (c *Client) WaitForPlaybackSession(ctx context.Context, tmdbID, imdbID, tit
 		case <-timeout:
 			return false
 		case <-ticker.C:
-			if c.IsSeriesPlaying(ctx, tmdbID, imdbID, title) {
+			if c.IsSeriesPlayingTarget(ctx, embySeriesID, tmdbID, imdbID, title, folderName) {
 				return true
 			}
 		}
@@ -605,25 +1090,55 @@ func (c *Client) WaitForPlaybackSession(ctx context.Context, tmdbID, imdbID, tit
 }
 
 // WaitForSeriesEpisodesIndexed polls GET /Shows/{seriesID}/Episodes until Emby has indexed
-// at least minEpisodes or updated the S01E01 placeholder title.
+// at least minEpisodes (or cleared the S01E01 placeholder title when minEpisodes <= 1).
+// If an existing library refresh is active in VirtualFolders, it keeps holding the VIP lock
+// until that blocking refresh clears (bounded by 4x maxWait, or at least 20m for minute+ waits),
+// then nudges the series scan once and gives Emby a fresh post-scan indexing window.
 func (c *Client) WaitForSeriesEpisodesIndexed(ctx context.Context, embySeriesID string, minEpisodes int, maxWait time.Duration) (int, bool) {
 	if !c.IsConfigured() || embySeriesID == "" {
 		return 0, true
 	}
-	if minEpisodes <= 0 {
+	if minEpisodes < 1 {
 		minEpisodes = 2
 	}
 	if maxWait <= 0 {
 		maxWait = 25 * time.Second
 	}
 
-	ticker := time.NewTicker(1 * time.Second)
-	defer ticker.Stop()
-	timeout := time.After(maxWait)
+	pollEvery := 1 * time.Second
+	if pi := c.effectivePollInterval(); pi > 0 && pi < pollEvery {
+		pollEvery = pi
+	}
+
+	startTime := time.Now()
+	idleDeadline := startTime.Add(maxWait)
+	hardMaxWait := maxWait * 4
+	if maxWait >= time.Minute && hardMaxWait < 20*time.Minute {
+		hardMaxWait = 20 * time.Minute
+	}
+	hardDeadline := startTime.Add(hardMaxWait)
+
+	bgCheckEvery := 10 * time.Second
+	if pollEvery < 500*time.Millisecond {
+		bgCheckEvery = pollEvery
+	}
+	cancelEvery := 5 * time.Second
+	if pollEvery < 500*time.Millisecond {
+		cancelEvery = pollEvery
+	}
+
+	var lastCancelCheck time.Time
+	var lastBgCheck time.Time
+	var lastBgLog time.Time
+	wasBlockedByBg := false
+	nudgedAfterBg := false
 	lastCount := 0
 
 	for {
-		_, _ = c.CancelRunningLibraryScan(ctx)
+		if lastCancelCheck.IsZero() || time.Since(lastCancelCheck) >= cancelEvery {
+			lastCancelCheck = time.Now()
+			_, _ = c.CancelRunningLibraryScan(ctx)
+		}
 
 		epURL := fmt.Sprintf("%s/Shows/%s/Episodes", strings.TrimRight(c.cfg.EmbyURL, "/"), url.PathEscape(embySeriesID))
 		if req, err := c.newRequest(ctx, http.MethodGet, epURL, nil); err == nil {
@@ -642,10 +1157,12 @@ func (c *Client) WaitForSeriesEpisodesIndexed(ctx context.Context, embySeriesID 
 						resp.Body.Close()
 						return count, true
 					}
-					for _, ep := range epRes.Items {
-						if ep.ParentIndexNumber == 1 && ep.IndexNumber == 1 && ep.Name != "" && !nfo.IsActivationPlaceholderTitle(ep.Name) {
-							resp.Body.Close()
-							return count, true
+					if minEpisodes <= 1 {
+						for _, ep := range epRes.Items {
+							if ep.ParentIndexNumber == 1 && ep.IndexNumber == 1 && ep.Name != "" && !nfo.IsActivationPlaceholderTitle(ep.Name) {
+								resp.Body.Close()
+								return count, true
+							}
 						}
 					}
 				}
@@ -653,20 +1170,67 @@ func (c *Client) WaitForSeriesEpisodesIndexed(ctx context.Context, embySeriesID 
 			}
 		}
 
+		if lastBgCheck.IsZero() || time.Since(lastBgCheck) >= bgCheckEvery {
+			lastBgCheck = time.Now()
+			if libName, _, pct, active := c.GetAnyLibraryRefreshProgress(ctx); active {
+				wasBlockedByBg = true
+				nudgedAfterBg = false
+				if lastBgLog.IsZero() || time.Since(lastBgLog) >= 30*time.Second {
+					log.Printf("[Emby] VIP refresh for series %s waiting behind active Emby %s library refresh (%.1f%%); holding background worker...",
+						embySeriesID, libName, pct)
+					lastBgLog = time.Now()
+				}
+				postScanWindow := c.effectiveMonitorDelay() + 90*time.Second
+				if postScanWindow < 2*time.Minute {
+					postScanWindow = 2 * time.Minute
+				}
+				if postScanWindow > maxWait {
+					postScanWindow = maxWait
+				}
+				newDeadline := time.Now().Add(postScanWindow)
+				if newDeadline.After(hardDeadline) {
+					newDeadline = hardDeadline
+				}
+				if newDeadline.After(idleDeadline) {
+					idleDeadline = newDeadline
+				}
+			} else if wasBlockedByBg && !nudgedAfterBg {
+				nudgedAfterBg = true
+				log.Printf("[Emby] Active Emby library refresh cleared; nudging VIP series %s refresh...", embySeriesID)
+				_ = c.ScanItemByID(ctx, embySeriesID)
+			}
+		}
+
+		now := time.Now()
+		if !now.Before(idleDeadline) || !now.Before(hardDeadline) {
+			return lastCount, false
+		}
+
+		waitStep := pollEvery
+		if rem := idleDeadline.Sub(now); rem < waitStep {
+			waitStep = rem
+		}
+		if rem := hardDeadline.Sub(now); rem < waitStep {
+			waitStep = rem
+		}
+		if waitStep <= 0 {
+			return lastCount, false
+		}
+
+		timer := time.NewTimer(waitStep)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return lastCount, false
-		case <-timeout:
-			return lastCount, false
-		case <-ticker.C:
+		case <-timer.C:
 		}
 	}
 }
 
-// NotifyMediaUpdated sends POST /Library/Media/Updated to Emby for a specific item folder.
+// NotifyPathsUpdated sends a single batched POST /Library/Media/Updated for one or more Emby paths.
 // updateType defaults to "Created" when omitted ("Created", "Modified", or "Deleted").
-func (c *Client) NotifyMediaUpdated(ctx context.Context, itemType, folderName string, updateTypes ...string) error {
-	if !c.IsConfigured() || folderName == "" {
+func (c *Client) NotifyPathsUpdated(ctx context.Context, paths []string, updateTypes ...string) error {
+	if !c.IsConfigured() || len(paths) == 0 {
 		return nil
 	}
 
@@ -675,34 +1239,25 @@ func (c *Client) NotifyMediaUpdated(ctx context.Context, itemType, folderName st
 		updateType = strings.TrimSpace(updateTypes[0])
 	}
 
-	c.mu.RLock()
-	basePath := c.moviesLibraryPath
-	if itemType == "series" {
-		basePath = c.tvLibraryPath
-	}
-	if c.cfg.EmbyMediaPath != "" {
-		if itemType == "series" {
-			basePath = filepath.Join(c.cfg.EmbyMediaPath, "TV Shows")
-		} else {
-			basePath = filepath.Join(c.cfg.EmbyMediaPath, "Movies")
+	seen := make(map[string]bool, len(paths))
+	updates := make([]map[string]string, 0, len(paths))
+	for _, p := range paths {
+		cleaned := strings.TrimSpace(p)
+		if cleaned == "" || seen[cleaned] {
+			continue
 		}
+		seen[cleaned] = true
+		updates = append(updates, map[string]string{
+			"Path":       cleaned,
+			"UpdateType": updateType,
+		})
 	}
-	c.mu.RUnlock()
-
-	if basePath == "" {
+	if len(updates) == 0 {
 		return nil
 	}
 
-	embyItemPath := filepath.Join(basePath, folderName)
 	updateURL := fmt.Sprintf("%s/Library/Media/Updated", strings.TrimRight(c.cfg.EmbyURL, "/"))
-	body := map[string]any{
-		"Updates": []map[string]string{
-			{
-				"Path":       embyItemPath,
-				"UpdateType": updateType,
-			},
-		},
-	}
+	body := map[string]any{"Updates": updates}
 	jsonBytes, err := json.Marshal(body)
 	if err != nil {
 		return err
@@ -724,6 +1279,307 @@ func (c *Client) NotifyMediaUpdated(ctx context.Context, itemType, folderName st
 		return fmt.Errorf("media updated notification returned status %d", resp.StatusCode)
 	}
 	return nil
+}
+
+// NotifyMediaUpdated sends POST /Library/Media/Updated to Emby for a specific item folder.
+// updateType defaults to "Created" when omitted ("Created", "Modified", or "Deleted").
+func (c *Client) NotifyMediaUpdated(ctx context.Context, itemType, folderName string, updateTypes ...string) error {
+	if !c.IsConfigured() || folderName == "" {
+		return nil
+	}
+	basePath := c.GetMoviesLibraryPath()
+	if itemType == "series" {
+		basePath = c.GetTVLibraryPath()
+	}
+	if basePath == "" {
+		return nil
+	}
+	return c.NotifyPathsUpdated(ctx, []string{filepath.Join(basePath, folderName)}, updateTypes...)
+}
+
+// NotifySeriesSubpathsUpdated sends POST /Library/Media/Updated scoped to specific newly added
+// episode relative paths (coalescing to Season folders if more than 50 paths).
+func (c *Client) NotifySeriesSubpathsUpdated(ctx context.Context, folderName string, relSubpaths []string, updateTypes ...string) error {
+	if !c.IsConfigured() || folderName == "" {
+		return nil
+	}
+	basePath := c.GetTVLibraryPath()
+	if basePath == "" {
+		return nil
+	}
+	seriesDir := filepath.Join(basePath, folderName)
+	if len(relSubpaths) == 0 {
+		return c.NotifyPathsUpdated(ctx, []string{seriesDir}, updateTypes...)
+	}
+
+	var paths []string
+	if len(relSubpaths) > 50 {
+		seasonSeen := make(map[string]bool)
+		for _, rel := range relSubpaths {
+			dir := filepath.Dir(rel)
+			target := seriesDir
+			if dir != "" && dir != "." {
+				target = filepath.Join(seriesDir, dir)
+			}
+			if !seasonSeen[target] {
+				seasonSeen[target] = true
+				paths = append(paths, target)
+			}
+		}
+	} else {
+		for _, rel := range relSubpaths {
+			cleaned := strings.TrimSpace(rel)
+			if cleaned == "" {
+				continue
+			}
+			paths = append(paths, filepath.Join(seriesDir, cleaned))
+		}
+	}
+	if len(paths) == 0 {
+		paths = []string{seriesDir}
+	}
+	return c.NotifyPathsUpdated(ctx, paths, updateTypes...)
+}
+
+// BatchSyncResult summarizes closed-loop Emby ingestion observation for a single-library batch.
+type BatchSyncResult struct {
+	Duration         time.Duration
+	UsedRealtime     bool
+	FallbackScan     bool
+	InterruptedByVIP bool
+	BeforeCount      int
+	AfterCount       int
+	HasAfterCount    bool
+	Verified         bool
+}
+
+func (c *Client) getRefreshLibraryState(ctx context.Context) (running bool, pct float64) {
+	req, err := c.newRequest(ctx, http.MethodGet, fmt.Sprintf("%s/ScheduledTasks", strings.TrimRight(c.cfg.EmbyURL, "/")), nil)
+	if err != nil {
+		return false, 0
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil || resp == nil {
+		return false, 0
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false, 0
+	}
+
+	var tasks []struct {
+		Key                       string  `json:"Key"`
+		State                     string  `json:"State"`
+		CurrentProgressPercentage float64 `json:"CurrentProgressPercentage"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&tasks); err != nil {
+		return false, 0
+	}
+	for _, t := range tasks {
+		if t.Key == "RefreshLibrary" && t.State == "Running" {
+			return true, t.CurrentProgressPercentage
+		}
+	}
+	return false, 0
+}
+
+// WaitForLibraryBatchSync adapts batch synchronization to the target library's Real-Time
+// Monitoring configuration, waits for Emby pickup and completion with progress/stall telemetry,
+// falls back automatically if RTM does not pick up files, and verifies indexed library growth.
+func (c *Client) WaitForLibraryBatchSync(
+	ctx context.Context,
+	itemType string,
+	beforeCount int,
+	expectedNew int,
+	sampleCheckFn func(context.Context) bool,
+	isVIPActive func() bool,
+) BatchSyncResult {
+	res := BatchSyncResult{BeforeCount: beforeCount}
+	if !c.IsConfigured() {
+		res.Verified = true
+		return res
+	}
+
+	defer c.setActiveScanStatus("", 0, false)
+	scanStart := time.Now()
+	pollInterval := c.effectivePollInterval()
+	sawScan := false
+
+	sleepOrCancel := func(d time.Duration) bool {
+		if d <= 0 {
+			return ctx.Err() == nil
+		}
+		t := time.NewTimer(d)
+		defer t.Stop()
+		select {
+		case <-ctx.Done():
+			return false
+		case <-t.C:
+			return true
+		}
+	}
+
+	if c.HasRealtimeMonitor(itemType) {
+		res.UsedRealtime = true
+		pickupWindow := c.effectiveMonitorDelay() + c.effectiveRTMPickupGrace()
+		pickupDeadline := time.Now().Add(pickupWindow)
+		pollNum := 0
+
+		for {
+			if ctx.Err() != nil {
+				res.Duration = time.Since(scanStart)
+				return res
+			}
+			if isVIPActive != nil && isVIPActive() {
+				res.InterruptedByVIP = true
+				res.Duration = time.Since(scanStart)
+				return res
+			}
+
+			vfPct, vfActive := c.GetLibraryRefreshProgress(ctx, itemType)
+			schedRunning, schedPct := c.getRefreshLibraryState(ctx)
+			if vfActive || schedRunning {
+				sawScan = true
+				if vfActive {
+					c.setActiveScanStatus(itemType, vfPct, true)
+				} else {
+					c.setActiveScanStatus("global", schedPct, true)
+				}
+				break
+			}
+
+			if expectedNew > 0 && (pollNum%5 == 0 || pollInterval < 500*time.Millisecond) {
+				if after, err := c.GetLibraryItemCount(ctx, itemType); err == nil && beforeCount >= 0 && after >= beforeCount+expectedNew {
+					res.AfterCount = after
+					res.HasAfterCount = true
+					res.Verified = true
+					res.Duration = time.Since(scanStart)
+					return res
+				}
+				if sampleCheckFn != nil && sampleCheckFn(ctx) {
+					if after, err := c.GetLibraryItemCount(ctx, itemType); err == nil {
+						res.AfterCount = after
+						res.HasAfterCount = true
+					}
+					res.Verified = true
+					res.Duration = time.Since(scanStart)
+					return res
+				}
+			}
+
+			if time.Now().After(pickupDeadline) {
+				log.Printf("[Emby] Real-Time Monitoring did not pick up %s batch within %s (possible network mount or inotify watch limit); falling back to targeted library refresh...",
+					itemType, pickupWindow.Round(time.Second))
+				res.FallbackScan = true
+				_ = c.TriggerLibraryRefresh(ctx, itemType)
+				settle := 2 * time.Second
+				if 2*pollInterval < settle {
+					settle = 2 * pollInterval
+				}
+				if !sleepOrCancel(settle) {
+					res.Duration = time.Since(scanStart)
+					return res
+				}
+				break
+			}
+
+			pollNum++
+			if !sleepOrCancel(pollInterval) {
+				res.Duration = time.Since(scanStart)
+				return res
+			}
+		}
+	} else {
+		res.UsedRealtime = false
+		_ = c.TriggerLibraryRefresh(ctx, itemType)
+		settle := 2 * time.Second
+		if 2*pollInterval < settle {
+			settle = 2 * pollInterval
+		}
+		if !sleepOrCancel(settle) {
+			res.Duration = time.Since(scanStart)
+			return res
+		}
+	}
+
+	// Phase 2: Wait for active refresh completion with milestone and stall telemetry.
+	lastLoggedPct := -1
+	lastProgressVal := -1.0
+	lastProgressAt := time.Now()
+	stalledLogged := false
+	stallWarnAfter := c.effectiveStallWarnAfter()
+	initialIdleChecks := 0
+
+	for {
+		if ctx.Err() != nil {
+			res.Duration = time.Since(scanStart)
+			return res
+		}
+		if isVIPActive != nil && isVIPActive() {
+			res.InterruptedByVIP = true
+			res.Duration = time.Since(scanStart)
+			return res
+		}
+
+		vfPct, vfActive := c.GetLibraryRefreshProgress(ctx, itemType)
+		schedRunning, schedPct := c.getRefreshLibraryState(ctx)
+
+		if vfActive || schedRunning {
+			sawScan = true
+			pct := vfPct
+			scanLabel := itemType
+			if !vfActive && schedRunning {
+				pct = schedPct
+				scanLabel = "global"
+			}
+			c.setActiveScanStatus(scanLabel, pct, true)
+
+			bucket := int(pct) / 20 * 20
+			if bucket > 100 {
+				bucket = 100
+			}
+			if lastLoggedPct == -1 || bucket > lastLoggedPct {
+				log.Printf("[Emby] Active %s library refresh progress: %.1f%%", itemType, pct)
+				lastLoggedPct = bucket
+			}
+
+			if lastProgressVal < 0 || pct-lastProgressVal > 0.01 || lastProgressVal-pct > 0.01 {
+				lastProgressVal = pct
+				lastProgressAt = time.Now()
+				stalledLogged = false
+			} else if !stalledLogged && stallWarnAfter > 0 && time.Since(lastProgressAt) >= stallWarnAfter {
+				log.Printf("[Emby] WARNING: %s library refresh progress stalled at %.1f%% for %s (possible upstream metadata provider throttling).",
+					itemType, pct, stallWarnAfter.Round(time.Second))
+				stalledLogged = true
+			}
+		} else {
+			if sawScan || initialIdleChecks >= 1 {
+				break
+			}
+			initialIdleChecks++
+		}
+
+		if !sleepOrCancel(pollInterval) {
+			res.Duration = time.Since(scanStart)
+			return res
+		}
+	}
+
+	if isVIPActive != nil && isVIPActive() {
+		res.InterruptedByVIP = true
+	}
+	res.Duration = time.Since(scanStart)
+
+	if after, err := c.GetLibraryItemCount(ctx, itemType); err == nil {
+		res.AfterCount = after
+		res.HasAfterCount = true
+	}
+	if expectedNew <= 0 ||
+		(beforeCount >= 0 && res.HasAfterCount && res.AfterCount > beforeCount) ||
+		(sampleCheckFn != nil && sampleCheckFn(ctx)) {
+		res.Verified = true
+	}
+	return res
 }
 
 // TriggerGlobalRefresh sends POST /Library/Refresh to Emby.

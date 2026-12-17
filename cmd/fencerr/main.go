@@ -57,7 +57,7 @@ func main() {
 	// Series VIP Activation Callback (runs immediately when an unactivated series is played)
 	onActivation := func(seriesID int) error {
 		log.Printf("[Activation] Fast stream resolution triggered for Series ID %d...", seriesID)
-		actCtx, actCancel := context.WithTimeout(context.Background(), 7*time.Minute)
+		actCtx, actCancel := context.WithTimeout(context.Background(), 25*time.Minute)
 
 		unlock := syncEngine.BeginVIPActivation(actCtx, seriesID)
 		episodes, changedEpKeys, st, err := syncEngine.ResolveSeriesStreamVariants(actCtx, seriesID, false)
@@ -105,6 +105,9 @@ func main() {
 	proxyServer.SetSyncCallback(func() error {
 		return syncEngine.StageCatalog(context.Background())
 	})
+	if embyClient := syncEngine.EmbyClient(); embyClient != nil {
+		proxyServer.SetEmbyStatusCallback(embyClient.StatusSnapshot)
+	}
 	proxyServer.Start()
 
 	ctx, cancel := context.WithCancel(context.Background())

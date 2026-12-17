@@ -167,18 +167,46 @@ func (s *Syncer) ResolveSeriesStreamVariants(
 	return episodes, changedEpKeys, st, nil
 }
 
-// PopulateActivatedSeries resolves episodes and writes all episode .strm files for a series.
-func (s *Syncer) PopulateActivatedSeries(ctx context.Context, seriesID int, isUpdate bool) (newEpisodes int, err error) {
+// PopulateActivatedSeriesDetailed resolves episodes and writes all episode .strm files for a series,
+// returning both the created count and relative Season/episode paths for targeted RTM notification.
+func (s *Syncer) PopulateActivatedSeriesDetailed(ctx context.Context, seriesID int, isUpdate bool) (newEpisodes int, createdRelPaths []string, err error) {
 	episodes, changedKeys, st, err := s.ResolveSeriesStreamVariants(ctx, seriesID, isUpdate)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
-	return s.WriteActivatedSeriesFiles(st, episodes, changedKeys)
+	return s.WriteActivatedSeriesFilesDetailed(st, episodes, changedKeys)
+}
+
+// PopulateActivatedSeries resolves episodes and writes all episode .strm files for a series.
+func (s *Syncer) PopulateActivatedSeries(ctx context.Context, seriesID int, isUpdate bool) (newEpisodes int, err error) {
+	newEpisodes, _, err = s.PopulateActivatedSeriesDetailed(ctx, seriesID, isUpdate)
+	return newEpisodes, err
+}
+
+func (s *Syncer) loadSeriesEmbyLookup(ctx context.Context, seriesID int) (tmdbID, imdbID, title, folderName, embyItemID string, lastEpisodeCount int) {
+	if s.database != nil {
+		if st, _ := s.database.GetSeriesState(seriesID); st != nil {
+			tmdbID = st.TMDBID
+			imdbID = st.IMDBID
+			title = st.Title
+			folderName = st.FolderName
+			lastEpisodeCount = st.LastEpisodeCount
+		}
+	}
+	if s.embyClient != nil && s.embyClient.IsConfigured() {
+		var err error
+		embyItemID, err = s.embyClient.FindSeriesItemID(ctx, tmdbID, imdbID, title, folderName)
+		if err != nil {
+			log.Printf("[Emby] Error finding series Item ID for %q: %v", title, err)
+		}
+	}
+	return tmdbID, imdbID, title, folderName, embyItemID, lastEpisodeCount
 }
 
 // TriggerTargetedEmbySeriesRefresh pauses background scans, waits briefly for Emby playback session,
-// notifies Emby, triggers targeted series refresh, waits for episode indexing, refreshes S01E01 metadata,
-// and verifies no residual placeholder/bumper metadata remains.
+// notifies Emby via /Library/Media/Updated (required for RTM episode discovery), scans the targeted
+// series folder and refreshes S01E01 placeholder metadata, waits for episode indexing (holding the VIP
+// lock behind any active blocking library scan), and verifies no residual placeholder metadata remains.
 func (s *Syncer) TriggerTargetedEmbySeriesRefresh(ctx context.Context, seriesID int) {
 	if s.embyClient == nil || !s.embyClient.IsConfigured() {
 		return
@@ -186,34 +214,27 @@ func (s *Syncer) TriggerTargetedEmbySeriesRefresh(ctx context.Context, seriesID 
 
 	_, _ = s.embyClient.CancelRunningLibraryScan(ctx)
 
-	var tmdbID, imdbID, title, folderName string
-	if s.database != nil {
-		if st, _ := s.database.GetSeriesState(seriesID); st != nil {
-			tmdbID = st.TMDBID
-			imdbID = st.IMDBID
-			title = st.Title
-			folderName = st.FolderName
-		}
-	}
+	tmdbID, imdbID, title, folderName, embyItemID, lastEpCount := s.loadSeriesEmbyLookup(ctx, seriesID)
 
 	if s.cfg.ActivationRefreshDelay > 0 {
-		s.embyClient.WaitForPlaybackSession(ctx, tmdbID, imdbID, title, s.cfg.ActivationRefreshDelay)
+		s.embyClient.WaitForPlaybackSessionTarget(ctx, embyItemID, tmdbID, imdbID, title, folderName, s.cfg.ActivationRefreshDelay)
 	}
+
 	if folderName != "" {
 		_ = s.embyClient.NotifyMediaUpdated(ctx, "series", folderName, "Created")
 	}
 
-	embyItemID, err := s.embyClient.FindSeriesItemID(ctx, tmdbID, imdbID, title, folderName)
-	if err != nil {
-		log.Printf("[Emby] Error finding series Item ID for %q: %v", title, err)
-	}
-
 	if embyItemID != "" {
 		startTime := time.Now()
-		_ = s.embyClient.RefreshItemByID(ctx, embyItemID)
+		_ = s.embyClient.ScanItemByID(ctx, embyItemID)
+		_ = s.embyClient.RefreshSeriesEpisodes(ctx, embyItemID)
 		log.Printf("[Emby] Triggered targeted series refresh for %q (Emby ID: %s, Folder: %q)", title, embyItemID, folderName)
 
-		epCount, confirmed := s.embyClient.WaitForSeriesEpisodesIndexed(ctx, embyItemID, 2, 5*time.Minute)
+		minEpisodes := 2
+		if lastEpCount == 1 {
+			minEpisodes = 1
+		}
+		epCount, confirmed := s.embyClient.WaitForSeriesEpisodesIndexed(ctx, embyItemID, minEpisodes, 5*time.Minute)
 		elapsed := time.Since(startTime).Round(100 * time.Millisecond)
 		if confirmed {
 			log.Printf("[Emby] Verified series %q indexed in Emby (%d episodes in %s).", title, epCount, elapsed)
@@ -221,14 +242,37 @@ func (s *Syncer) TriggerTargetedEmbySeriesRefresh(ctx context.Context, seriesID 
 			log.Printf("[Emby] Timed out waiting for Emby episode index on %q after %s (%d visible).", title, elapsed, epCount)
 		}
 
-		_ = s.embyClient.RefreshSeriesEpisodes(ctx, embyItemID)
 		if s.healer != nil {
 			s.healer.VerifyActivationMetadata(ctx, embyItemID)
 		}
 		return
 	}
 
-	s.triggerEmbyRefresh(ctx)
+	if !s.embyClient.HasRealtimeMonitor("series") {
+		_ = s.embyClient.TriggerLibraryRefresh(ctx, "series")
+	}
+}
+
+// TriggerEmbyEpisodeUpdateRefresh notifies or scans Emby for newly added episode .strm files
+// on an already-activated series without triggering ActivationRefreshDelay or FullRefresh metadata replacement.
+func (s *Syncer) TriggerEmbyEpisodeUpdateRefresh(ctx context.Context, seriesID int, createdRelPaths []string) bool {
+	if s.embyClient == nil || !s.embyClient.IsConfigured() {
+		return false
+	}
+
+	_, _, title, folderName, embyItemID, _ := s.loadSeriesEmbyLookup(ctx, seriesID)
+	if s.embyClient.HasRealtimeMonitor("series") && folderName != "" && len(createdRelPaths) > 0 {
+		_ = s.embyClient.NotifySeriesSubpathsUpdated(ctx, folderName, createdRelPaths, "Created")
+		log.Printf("[Emby] Notified Emby of %d new episode file(s) for %q (Folder: %q; RTM active)", len(createdRelPaths), title, folderName)
+		return true
+	}
+	if embyItemID == "" {
+		return false
+	}
+
+	_ = s.embyClient.ScanItemByID(ctx, embyItemID)
+	log.Printf("[Emby] Triggered lightweight episode scan for %q (Emby ID: %s, Folder: %q)", title, embyItemID, folderName)
+	return true
 }
 
 // dripActivatorLoop periodically enqueues batches of unactivated series for gradual library growth.
@@ -481,15 +525,12 @@ func (s *Syncer) refreshUpstreamOnPlaybackHeal(ctx context.Context, ev emby.Play
 		return false, nil
 	}
 	if ev.ItemType == "series" && ev.ItemID > 0 {
-		_, changed, st, err := s.ResolveSeriesStreamVariants(ctx, ev.ItemID, true)
+		episodes, changed, st, err := s.ResolveSeriesStreamVariants(ctx, ev.ItemID, true)
 		if err != nil {
 			return false, err
 		}
-		if st != nil {
-			episodes, _ := s.source.GetSeriesInfo(ctx, ev.ItemID)
-			if episodes != nil && len(episodes.Episodes) > 0 {
-				_, _ = s.WriteActivatedSeriesFiles(st, episodes.Episodes, changed)
-			}
+		if st != nil && len(episodes) > 0 {
+			_, _ = s.WriteActivatedSeriesFiles(st, episodes, changed)
 		}
 		return len(changed) > 0, nil
 	}

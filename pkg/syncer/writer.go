@@ -192,11 +192,12 @@ func (s *Syncer) WriteSeriesShell(st *db.SeriesState) (newFiles int, err error) 
 	return newFiles, nil
 }
 
-// WriteActivatedSeriesFiles writes real episode .strm files for an activated series,
-// cleans temporary activation NFOs and obsolete episode files, and bumps mtimes for changed streams.
-func (s *Syncer) WriteActivatedSeriesFiles(st *db.SeriesState, episodes []models.Episode, changedEpKeys map[string]bool) (newEpisodes int, err error) {
+// WriteActivatedSeriesFilesDetailed writes real episode .strm files for an activated series,
+// cleans temporary activation NFOs and obsolete episode files, bumps mtimes for changed streams,
+// and returns both the count and relative Season/episode paths of newly created files.
+func (s *Syncer) WriteActivatedSeriesFilesDetailed(st *db.SeriesState, episodes []models.Episode, changedEpKeys map[string]bool) (newEpisodes int, createdRelPaths []string, err error) {
 	if st == nil || len(episodes) == 0 {
-		return 0, nil
+		return 0, nil, nil
 	}
 	tvRoot := filepath.Join(s.cfg.OutputDir, "TV Shows")
 	cleanTitle := sanitizer.CleanTitle(st.Title)
@@ -255,6 +256,7 @@ func (s *Syncer) WriteActivatedSeriesFiles(st *db.SeriesState, episodes []models
 		}
 		if status == strm.STRMCreated {
 			newEpisodes++
+			createdRelPaths = append(createdRelPaths, filepath.Join(seasonFolder, fname))
 		} else if changedEpKeys != nil && changedEpKeys[fmt.Sprintf("%d:%d", ep.SeasonNumber, ep.EpisodeNumber)] {
 			_ = os.Chtimes(strmPath, now, now)
 		}
@@ -306,7 +308,14 @@ func (s *Syncer) WriteActivatedSeriesFiles(st *db.SeriesState, episodes []models
 		}
 	}
 
-	return newEpisodes, nil
+	return newEpisodes, createdRelPaths, nil
+}
+
+// WriteActivatedSeriesFiles writes real episode .strm files for an activated series,
+// cleans temporary activation NFOs and obsolete episode files, and bumps mtimes for changed streams.
+func (s *Syncer) WriteActivatedSeriesFiles(st *db.SeriesState, episodes []models.Episode, changedEpKeys map[string]bool) (newEpisodes int, err error) {
+	newEpisodes, _, err = s.WriteActivatedSeriesFilesDetailed(st, episodes, changedEpKeys)
+	return newEpisodes, err
 }
 
 func cleanLegacySpecialsPlaceholder(seriesDir string) {

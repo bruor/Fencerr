@@ -2,17 +2,147 @@ package syncer
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"strings"
 	"time"
 
+	"dp2strm/pkg/emby"
 	"dp2strm/pkg/models"
 )
+
+type batchSample struct {
+	itemType   string
+	tmdbID     string
+	imdbID     string
+	title      string
+	folderName string
+}
 
 type taskSummary struct {
 	Pass1Files     int
 	EpisodeFiles   int
 	IsAutoActivate bool
+	Sample         *batchSample
+}
+
+type ingestBatch struct {
+	itemType       string
+	tasks          []*models.QueueItem
+	pass1Count     int
+	episodeCount   int
+	beforeCount    int
+	hasBeforeCount bool
+	hadAuto        bool
+	samples        []batchSample
+}
+
+func newIngestBatch() *ingestBatch {
+	return &ingestBatch{beforeCount: -1}
+}
+
+func (b *ingestBatch) isEmpty() bool {
+	return len(b.tasks) == 0
+}
+
+func (b *ingestBatch) reset() {
+	b.itemType = ""
+	b.tasks = nil
+	b.pass1Count = 0
+	b.episodeCount = 0
+	b.beforeCount = -1
+	b.hasBeforeCount = false
+	b.hadAuto = false
+	b.samples = nil
+}
+
+func (b *ingestBatch) popPreference(fallbackType string) string {
+	if b.itemType != "" {
+		return b.itemType
+	}
+	return fallbackType
+}
+
+func (b *ingestBatch) conflictsWith(itemType string) bool {
+	return b.itemType != "" && itemType != b.itemType && (b.pass1Count > 0 || b.episodeCount > 0)
+}
+
+func (b *ingestBatch) shouldFlush(itemLimit, epLimit int) bool {
+	return b.pass1Count >= itemLimit || b.episodeCount >= epLimit
+}
+
+func (b *ingestBatch) addSuccess(task *models.QueueItem, sum *taskSummary) {
+	b.tasks = append(b.tasks, task)
+	if sum == nil {
+		return
+	}
+	b.pass1Count += sum.Pass1Files
+	b.episodeCount += sum.EpisodeFiles
+	if sum.IsAutoActivate {
+		b.hadAuto = true
+	}
+	if (sum.Pass1Files > 0 || sum.EpisodeFiles > 0) && b.itemType == "" {
+		b.itemType = task.ItemType
+	}
+	if sum.Sample != nil {
+		b.samples = append(b.samples, *sum.Sample)
+		if len(b.samples) > 3 {
+			b.samples = b.samples[len(b.samples)-3:]
+		}
+	}
+}
+
+func isLibraryCountAction(action string) bool {
+	switch action {
+	case "write_movie", "write_series_shell", "reconcile_movie", "reconcile_series", "activate":
+		return true
+	default:
+		return false
+	}
+}
+
+func (b *ingestBatch) maybeSnapshotBeforeCount(ctx context.Context, client *emby.Client, task *models.QueueItem) {
+	if b.hasBeforeCount || client == nil || !client.IsConfigured() || task == nil || !isLibraryCountAction(task.Action) {
+		return
+	}
+	if b.itemType != "" && b.itemType != task.ItemType {
+		return
+	}
+	if cnt, err := client.GetLibraryItemCount(ctx, task.ItemType); err == nil {
+		b.beforeCount = cnt
+		b.hasBeforeCount = true
+	}
+}
+
+func oppositeItemType(t string) string {
+	if t == "series" {
+		return "movie"
+	}
+	return "series"
+}
+
+func (b *ingestBatch) flush(ctx context.Context, s *Syncer, preferredType *string, lastMaintenanceFlush *time.Time, waitCooldown bool) {
+	if len(b.tasks) == 0 {
+		return
+	}
+	if b.pass1Count > 0 || b.episodeCount > 0 {
+		targetType := b.itemType
+		if targetType == "" {
+			targetType = b.tasks[0].ItemType
+		}
+		beforeCnt := -1
+		if b.hasBeforeCount {
+			beforeCnt = b.beforeCount
+		}
+		s.flushEmbyBatch(ctx, targetType, b.tasks, b.pass1Count, b.episodeCount, beforeCnt, b.samples, b.hadAuto, waitCooldown)
+		if preferredType != nil {
+			*preferredType = oppositeItemType(targetType)
+		}
+	} else {
+		s.flushMaintenanceBatch(ctx, b.tasks, time.Since(*lastMaintenanceFlush))
+	}
+	b.reset()
+	*lastMaintenanceFlush = time.Now()
 }
 
 func (s *Syncer) embyWorkerLoop(ctx context.Context) {
@@ -20,10 +150,7 @@ func (s *Syncer) embyWorkerLoop(ctx context.Context) {
 	log.Println("[Queue] Coordinated Emby ingestion worker online.")
 
 	preferredType := "series"
-	var batchTasks []*models.QueueItem
-	var batchPass1 int
-	var batchEpisodes int
-	var batchHadAutoActivate bool
+	batch := newIngestBatch()
 	lastMaintenanceFlush := time.Now()
 	loggedEmpty := false
 
@@ -46,23 +173,27 @@ func (s *Syncer) embyWorkerLoop(ctx context.Context) {
 
 		s.WaitForVIPActivations(ctx)
 
-		if s.embyClient != nil && s.embyClient.IsConfigured() && time.Since(lastScanCheck) >= 5*time.Second {
+		if batch.isEmpty() && s.embyClient != nil && s.embyClient.IsConfigured() && time.Since(lastScanCheck) >= 5*time.Second {
 			lastScanCheck = time.Now()
 			if s.embyClient.IsLibraryScanRunning(ctx) {
 				log.Println("[Ingest] Emby library scan running; pausing worker until Idle...")
 				scanStart := time.Now()
-				if s.embyClient.WaitForScanCompletion(ctx, 24*time.Hour) {
+				if s.embyClient.WaitForScanCompletion(ctx, 24*time.Hour) && !s.IsVIPActivationInProgress() {
 					dur := time.Since(scanStart)
 					s.recordEmbyScanDuration(dur)
 					log.Printf("[Ingest] Emby library scan completed in %s. Resuming worker.", formatDuration(dur))
 				}
+				lastScanCheck = time.Now()
+			} else if libName, _, pct, active := s.embyClient.GetAnyLibraryRefreshProgress(ctx); active {
+				log.Printf("[Ingest] Emby %s library refresh active (%.1f%%); waiting before starting next batch...", libName, pct)
+				_ = s.embyClient.WaitForAnyRefreshIdle(ctx)
 				lastScanCheck = time.Now()
 			}
 		}
 
 		s.WaitForVIPActivations(ctx)
 
-		task, err := s.database.PopNextTask(preferredType)
+		task, err := s.database.PopNextTask(batch.popPreference(preferredType))
 		if err != nil {
 			log.Printf("[Queue] Error polling queue: %v", err)
 			time.Sleep(1 * time.Second)
@@ -70,17 +201,8 @@ func (s *Syncer) embyWorkerLoop(ctx context.Context) {
 		}
 
 		if task == nil {
-			if len(batchTasks) > 0 {
-				if batchPass1 > 0 || batchEpisodes > 0 {
-					s.flushEmbyBatch(ctx, batchTasks, batchPass1, batchEpisodes, batchHadAutoActivate)
-				} else {
-					s.flushMaintenanceBatch(ctx, batchTasks, time.Since(lastMaintenanceFlush))
-				}
-				batchTasks = nil
-				batchPass1 = 0
-				batchEpisodes = 0
-				batchHadAutoActivate = false
-				lastMaintenanceFlush = time.Now()
+			if !batch.isEmpty() {
+				batch.flush(ctx, s, &preferredType, &lastMaintenanceFlush, false)
 			}
 			if !loggedEmpty {
 				summary := s.GetQueueProgressSummary()
@@ -94,10 +216,10 @@ func (s *Syncer) embyWorkerLoop(ctx context.Context) {
 		}
 
 		loggedEmpty = false
-		if task.ItemType == "series" {
-			preferredType = "movie"
-		} else {
-			preferredType = "series"
+		if batch.conflictsWith(task.ItemType) {
+			_ = s.database.RequeueTask(task.ID)
+			batch.flush(ctx, s, &preferredType, &lastMaintenanceFlush, true)
+			continue
 		}
 
 		// Background drip activation guards (disabled check + active viewer yield + daily cap + pace delay)
@@ -128,32 +250,19 @@ func (s *Syncer) embyWorkerLoop(ctx context.Context) {
 			s.waitAutoActivatePace(ctx)
 		}
 
+		batch.maybeSnapshotBeforeCount(ctx, s.embyClient, task)
 		pErr, sum := s.processQueueTask(ctx, task)
 		if pErr != nil {
 			log.Printf("[Queue] Task %d failed (%s %d: %s): %v", task.ID, task.ItemType, task.ItemID, task.Action, pErr)
 			_ = s.database.MarkTaskFailed(task.ID, pErr.Error())
 		} else {
-			batchTasks = append(batchTasks, task)
-			if sum != nil {
-				batchPass1 += sum.Pass1Files
-				batchEpisodes += sum.EpisodeFiles
-				if sum.IsAutoActivate {
-					batchHadAutoActivate = true
-				}
-			}
+			batch.addSuccess(task, sum)
 		}
 
-		if batchPass1 >= itemBatchLimit || batchEpisodes >= epBatchLimit {
-			s.flushEmbyBatch(ctx, batchTasks, batchPass1, batchEpisodes, batchHadAutoActivate)
-			batchTasks = nil
-			batchPass1 = 0
-			batchEpisodes = 0
-			batchHadAutoActivate = false
-			lastMaintenanceFlush = time.Now()
-		} else if batchPass1 == 0 && batchEpisodes == 0 && (time.Since(lastMaintenanceFlush) >= 10*time.Second || len(batchTasks) >= 1000) {
-			s.flushMaintenanceBatch(ctx, batchTasks, time.Since(lastMaintenanceFlush))
-			batchTasks = nil
-			lastMaintenanceFlush = time.Now()
+		if batch.shouldFlush(itemBatchLimit, epBatchLimit) {
+			batch.flush(ctx, s, &preferredType, &lastMaintenanceFlush, true)
+		} else if batch.pass1Count == 0 && batch.episodeCount == 0 && (time.Since(lastMaintenanceFlush) >= 10*time.Second || len(batch.tasks) >= 1000) {
+			batch.flush(ctx, s, &preferredType, &lastMaintenanceFlush, false)
 		}
 	}
 }
@@ -200,6 +309,13 @@ func (s *Syncer) processQueueTask(ctx context.Context, task *models.QueueItem) (
 		}
 		if created > 0 {
 			sum.Pass1Files = 1
+			sum.Sample = &batchSample{
+				itemType:   "movie",
+				tmdbID:     mst.TMDBID,
+				imdbID:     mst.IMDBID,
+				title:      mst.Title,
+				folderName: mst.FolderName,
+			}
 		}
 		return nil, sum
 
@@ -214,6 +330,15 @@ func (s *Syncer) processQueueTask(ctx context.Context, task *models.QueueItem) (
 				return pErr, nil
 			}
 			sum.EpisodeFiles = created
+			if created > 0 {
+				sum.Sample = &batchSample{
+					itemType:   "series",
+					tmdbID:     st.TMDBID,
+					imdbID:     st.IMDBID,
+					title:      st.Title,
+					folderName: st.FolderName,
+				}
+			}
 			return nil, sum
 		}
 		created, wErr := s.WriteSeriesShell(st)
@@ -222,6 +347,13 @@ func (s *Syncer) processQueueTask(ctx context.Context, task *models.QueueItem) (
 		}
 		if created > 0 {
 			sum.Pass1Files = 1
+			sum.Sample = &batchSample{
+				itemType:   "series",
+				tmdbID:     st.TMDBID,
+				imdbID:     st.IMDBID,
+				title:      st.Title,
+				folderName: st.FolderName,
+			}
 		}
 		return nil, sum
 
@@ -248,17 +380,17 @@ func (s *Syncer) processQueueTask(ctx context.Context, task *models.QueueItem) (
 		if task.ItemType != "series" {
 			return nil, sum
 		}
-		newEps, err := s.PopulateActivatedSeries(ctx, task.ItemID, true)
+		newEps, createdPaths, err := s.PopulateActivatedSeriesDetailed(ctx, task.ItemID, true)
 		if err != nil {
 			return err, nil
 		}
 		sum.EpisodeFiles = newEps
 		if newEps > 0 {
 			log.Printf("[Worker] Series ID %d updated with %d new episode .strm file(s).", task.ItemID, newEps)
-			// Targeted single-show refresh is fast for normal episode drops
 			if newEps < s.embyEpisodeBatchSize() {
-				s.TriggerTargetedEmbySeriesRefresh(ctx, task.ItemID)
-				sum.EpisodeFiles = 0 // Already refreshed targeted show
+				if s.TriggerEmbyEpisodeUpdateRefresh(ctx, task.ItemID, createdPaths) {
+					sum.EpisodeFiles = 0 // Already notified/scanned targeted show
+				}
 			}
 		}
 		return nil, sum
@@ -275,8 +407,12 @@ func (s *Syncer) processQueueTask(ctx context.Context, task *models.QueueItem) (
 		}
 		if created > 0 {
 			sum.Pass1Files = 1
-			if s.embyClient != nil && s.embyClient.IsConfigured() {
-				_ = s.embyClient.NotifyMediaUpdated(ctx, "movie", mst.FolderName, "Created")
+			sum.Sample = &batchSample{
+				itemType:   "movie",
+				tmdbID:     mst.TMDBID,
+				imdbID:     mst.IMDBID,
+				title:      mst.Title,
+				folderName: mst.FolderName,
 			}
 		}
 		return nil, sum
@@ -293,6 +429,13 @@ func (s *Syncer) processQueueTask(ctx context.Context, task *models.QueueItem) (
 			}
 			if created > 0 {
 				sum.Pass1Files = 1
+				sum.Sample = &batchSample{
+					itemType:   "series",
+					tmdbID:     st.TMDBID,
+					imdbID:     st.IMDBID,
+					title:      st.Title,
+					folderName: st.FolderName,
+				}
 			}
 		} else {
 			newEps, pErr := s.PopulateActivatedSeries(ctx, st.SeriesID, false)
@@ -300,9 +443,6 @@ func (s *Syncer) processQueueTask(ctx context.Context, task *models.QueueItem) (
 				return pErr, nil
 			}
 			sum.EpisodeFiles = newEps
-		}
-		if (sum.Pass1Files > 0 || sum.EpisodeFiles > 0) && s.embyClient != nil && s.embyClient.IsConfigured() {
-			_ = s.embyClient.NotifyMediaUpdated(ctx, "series", st.FolderName, "Created")
 		}
 		return nil, sum
 	}
@@ -332,7 +472,16 @@ func (s *Syncer) flushMaintenanceBatch(ctx context.Context, tasks []*models.Queu
 		len(tasks), formatDuration(elapsed), summary.ProgressString(), rate, summary.RemainingTasks)
 }
 
-func (s *Syncer) flushEmbyBatch(ctx context.Context, tasks []*models.QueueItem, pass1Count, episodeCount int, hadAutoActivate bool) {
+func (s *Syncer) flushEmbyBatch(
+	ctx context.Context,
+	batchType string,
+	tasks []*models.QueueItem,
+	pass1Count, episodeCount int,
+	beforeCount int,
+	samples []batchSample,
+	hadAutoActivate bool,
+	waitCooldown bool,
+) {
 	if len(tasks) == 0 {
 		return
 	}
@@ -378,6 +527,28 @@ func (s *Syncer) flushEmbyBatch(ctx context.Context, tasks []*models.QueueItem, 
 
 	s.WaitForVIPActivations(ctx)
 
+	targetType := batchType
+	if targetType == "" {
+		if sAdds+sUpd+sRec+sAct+sDel > mAdds+mRec+mDel {
+			targetType = "series"
+		} else {
+			targetType = "movie"
+		}
+	}
+
+	var sampleCheckFn func(context.Context) bool
+	if len(samples) > 0 {
+		lastSample := samples[len(samples)-1]
+		sampleCheckFn = func(cctx context.Context) bool {
+			if lastSample.itemType == "series" {
+				id, _ := s.embyClient.FindSeriesItemID(cctx, lastSample.tmdbID, lastSample.imdbID, lastSample.title, lastSample.folderName)
+				return id != ""
+			}
+			id, _ := s.embyClient.FindMovieItemID(cctx, lastSample.tmdbID, lastSample.imdbID, lastSample.title, lastSample.folderName)
+			return id != ""
+		}
+	}
+
 	var sections []string
 	if mStr := formatActionBreakdown(mAdds+mRec+mDel, "Movies", mAdds, 0, mRec, 0, mDel); mStr != "" {
 		sections = append(sections, mStr)
@@ -385,31 +556,82 @@ func (s *Syncer) flushEmbyBatch(ctx context.Context, tasks []*models.QueueItem, 
 	if sStr := formatActionBreakdown(sAdds+sUpd+sRec+sAct+sDel, "Series", sAdds, sUpd, sRec, sAct, sDel); sStr != "" {
 		sections = append(sections, sStr)
 	}
+
+	modeAction := "Triggering targeted Emby library refresh..."
+	if s.embyClient.HasRealtimeMonitor(targetType) {
+		modeAction = "Waiting for Emby Real-Time Monitor..."
+	}
+
 	summaryBefore := s.GetQueueProgressSummary()
-	log.Printf("[Ingest] Batch ready (%d item(s), %d episode file(s) [%s]). Triggering Emby library scan... | %s | %s",
-		pass1Count, episodeCount, strings.Join(sections, " | "), summaryBefore.ProgressString(), summaryBefore.EstimateString())
+	log.Printf("[Ingest] Batch ready (%d item(s), %d episode file(s) [%s]). %s | %s | %s",
+		pass1Count, episodeCount, strings.Join(sections, " | "), modeAction, summaryBefore.ProgressString(), summaryBefore.EstimateString())
 
-	scanStart := time.Now()
-	_ = s.embyClient.TriggerGlobalRefresh(ctx)
-	time.Sleep(2 * time.Second)
-
-	if s.embyClient.WaitForScanCompletion(ctx, 24*time.Hour) {
-		dur := time.Since(scanStart)
-		s.recordEmbyScanDuration(dur)
+	res := s.embyClient.WaitForLibraryBatchSync(ctx, targetType, beforeCount, pass1Count, sampleCheckFn, s.IsVIPActivationInProgress)
+	if res.InterruptedByVIP {
 		after := s.GetQueueProgressSummary()
-		log.Printf("[Ingest] Emby scan completed in %s (avg %s/batch). | %s | %s",
-			formatDuration(dur), formatDuration(after.AvgScanDuration), after.ProgressString(), after.RemainingString())
+		log.Printf("[Ingest] Emby %s scan paused for VIP activation after %s. | %s | %s",
+			targetType, formatDuration(res.Duration), after.ProgressString(), after.RemainingString())
+	} else {
+		s.recordEmbyScanDuration(res.Duration)
+		after := s.GetQueueProgressSummary()
+		libLabel := "Movies"
+		if targetType == "series" {
+			libLabel = "TV"
+		}
+		countDelta := ""
+		if res.HasAfterCount {
+			if beforeCount >= 0 {
+				diff := res.AfterCount - beforeCount
+				sign := ""
+				if diff >= 0 {
+					sign = "+"
+				}
+				countDelta = fmt.Sprintf(" | Emby %s: %d -> %d (%s%d)", libLabel, beforeCount, res.AfterCount, sign, diff)
+			} else {
+				countDelta = fmt.Sprintf(" | Emby %s: %d", libLabel, res.AfterCount)
+			}
+		}
+		log.Printf("[Ingest] Emby %s sync completed in %s (avg %s/batch)%s. | %s | %s",
+			targetType, formatDuration(res.Duration), formatDuration(after.AvgScanDuration), countDelta, after.ProgressString(), after.RemainingString())
 	}
 
-	s.WaitForVIPActivations(ctx)
-	if s.embyClient.IsLibraryScanRunning(ctx) {
-		_ = s.embyClient.WaitForScanCompletion(ctx, 24*time.Hour)
+	for {
+		s.WaitForVIPActivations(ctx)
+		if ctx.Err() != nil {
+			return
+		}
+		schedRunning := s.embyClient.IsLibraryScanRunning(ctx)
+		_, _, _, vfActive := s.embyClient.GetAnyLibraryRefreshProgress(ctx)
+		if !schedRunning && !vfActive {
+			break
+		}
+		recallStart := time.Now()
+		if schedRunning {
+			if s.embyClient.WaitForScanCompletion(ctx, 24*time.Hour) && !s.IsVIPActivationInProgress() {
+				s.recordEmbyScanDuration(time.Since(recallStart))
+			}
+		} else {
+			_ = s.embyClient.WaitForAnyRefreshIdle(ctx)
+		}
 	}
 
-	if hadAutoActivate && s.cfg.AutoActivateCooldown > 0 {
-		select {
-		case <-ctx.Done():
-		case <-time.After(s.cfg.AutoActivateCooldown):
+	if waitCooldown {
+		cooldown := s.cfg.EmbyBatchCooldown
+		if hadAutoActivate && s.cfg.AutoActivateCooldown > cooldown {
+			cooldown = s.cfg.AutoActivateCooldown
+		}
+		if cooldown > 0 {
+			if cooldown >= 5*time.Second {
+				log.Printf("[Ingest] Resting %s before next batch...", formatDuration(cooldown))
+			}
+			t := time.NewTimer(cooldown)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return
+			case <-t.C:
+			}
+			s.WaitForVIPActivations(ctx)
 		}
 	}
 }

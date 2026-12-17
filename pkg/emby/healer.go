@@ -12,6 +12,7 @@ import (
 
 	"dp2strm/pkg/models"
 	"dp2strm/pkg/nfo"
+	"dp2strm/pkg/sanitizer"
 )
 
 const healthyPlaybackTicks = 30_000_000  // 3 seconds in Emby ticks (1s = 10,000,000 ticks)
@@ -49,10 +50,21 @@ type Healer struct {
 	refreshUpstreamFn func(ctx context.Context, ev PlaybackEvent) (bool, error)
 
 	mu            sync.Mutex
+	skipHealFn    func(ev PlaybackEvent) bool
 	items         map[string]*healRecord
 	watchWindow   time.Duration
 	pollInterval  time.Duration
 	hardPurgeWait time.Duration
+}
+
+// SetSkipHealFunc registers an optional predicate to suppress healing during active operations (such as VIP activation).
+func (h *Healer) SetSkipHealFunc(fn func(ev PlaybackEvent) bool) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.skipHealFn = fn
+	h.mu.Unlock()
 }
 
 // NewHealer constructs a new Emby metadata & playback healer.
@@ -87,10 +99,6 @@ func (h *Healer) InvalidateItem(ctx context.Context, itemType, tmdbID, imdbID, t
 		return nil
 	}
 
-	if folderName != "" {
-		_ = h.emby.NotifyMediaUpdated(ctx, itemType, folderName, "Modified")
-	}
-
 	var embyItemID string
 	if itemType == "movie" {
 		embyItemID, _ = h.emby.FindMovieItemID(ctx, tmdbID, imdbID, title, folderName)
@@ -111,6 +119,9 @@ func (h *Healer) InvalidateItem(ctx context.Context, itemType, tmdbID, imdbID, t
 	}
 
 	if embyItemID != "" {
+		if folderName != "" {
+			_ = h.emby.NotifyMediaUpdated(ctx, itemType, folderName, "Modified")
+		}
 		return h.emby.RefreshItemByID(ctx, embyItemID)
 	}
 	return nil
@@ -226,6 +237,7 @@ evaluate:
 
 func (h *Healer) evaluateAndHeal(ctx context.Context, key string, ev PlaybackEvent, startedAt time.Time) {
 	h.mu.Lock()
+	skipFn := h.skipHealFn
 	rec := h.items[key]
 	if rec == nil {
 		h.mu.Unlock()
@@ -244,6 +256,10 @@ func (h *Healer) evaluateAndHeal(ctx context.Context, key string, ev PlaybackEve
 	}
 	softHeals := rec.softHealsSinceSuccess
 	h.mu.Unlock()
+
+	if skipFn != nil && skipFn(ev) {
+		return
+	}
 
 	embyItemID := h.resolveEmbyItemID(ctx, ev)
 	if embyItemID == "" {
@@ -384,14 +400,21 @@ func matchPlaybackSession(sessions []Session, ev PlaybackEvent) (bool, int64) {
 		matched := false
 		if ev.STRMPath != "" && item.Path != "" && filepath.Base(item.Path) == filepath.Base(ev.STRMPath) {
 			matched = true
+		} else if ev.FolderName != "" && item.Path != "" && strings.Contains(item.Path, ev.FolderName) &&
+			(ev.ItemType == "movie" || (item.ParentIndexNumber == ev.Season && item.IndexNumber == ev.Episode)) {
+			matched = true
 		} else if matchesProviderIDs(item.ProviderIDs, ev.TMDBID, cleanIMDB) {
 			if ev.ItemType == "movie" || (item.ParentIndexNumber == ev.Season && item.IndexNumber == ev.Episode) {
 				matched = true
 			}
 		} else if ev.Title != "" {
-			if ev.ItemType == "movie" && strings.EqualFold(strings.TrimSpace(item.Name), strings.TrimSpace(ev.Title)) {
+			cleanTitle := strings.TrimSpace(ev.Title)
+			strippedTitle := strings.TrimSpace(sanitizer.StripYearFromTitle(cleanTitle, 0))
+			if ev.ItemType == "movie" && (strings.EqualFold(strings.TrimSpace(item.Name), cleanTitle) ||
+				(strippedTitle != "" && strings.EqualFold(strings.TrimSpace(item.Name), strippedTitle))) {
 				matched = true
-			} else if ev.ItemType == "series" && strings.EqualFold(strings.TrimSpace(item.SeriesName), strings.TrimSpace(ev.Title)) &&
+			} else if ev.ItemType == "series" && (strings.EqualFold(strings.TrimSpace(item.SeriesName), cleanTitle) ||
+				(strippedTitle != "" && strings.EqualFold(strings.TrimSpace(item.SeriesName), strippedTitle))) &&
 				item.ParentIndexNumber == ev.Season && item.IndexNumber == ev.Episode {
 				matched = true
 			}

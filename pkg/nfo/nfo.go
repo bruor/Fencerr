@@ -69,14 +69,10 @@ func writeNFOData(filePath string, nfoStruct any) (bool, error) {
 		return false, fmt.Errorf("failed to create NFO directory %s: %w", dir, err)
 	}
 
-	// Preserve existing mtime if content is identical
-	if existingInfo, err := os.Stat(filePath); err == nil {
-		if existingBytes, readErr := os.ReadFile(filePath); readErr == nil {
-			if strings.TrimSpace(string(existingBytes)) == strings.TrimSpace(string(xmlHeader)) {
-				mtime := existingInfo.ModTime()
-				_ = os.Chtimes(filePath, mtime, mtime)
-				return false, nil
-			}
+	// Skip rewriting if content is identical so mtime stays preserved without triggering IN_ATTRIB
+	if existingBytes, readErr := os.ReadFile(filePath); readErr == nil {
+		if strings.TrimSpace(string(existingBytes)) == strings.TrimSpace(string(xmlHeader)) {
+			return false, nil
 		}
 	}
 

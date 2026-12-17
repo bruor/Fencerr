@@ -46,6 +46,8 @@ type Config struct {
 	EmbyMoviesLibrary      string        `json:"emby_movies_library"`
 	EmbyBatchSize          int           `json:"emby_batch_size"`
 	EmbyEpisodeBatchSize   int           `json:"emby_episode_batch_size"`
+	EmbyBatchCooldown      time.Duration `json:"emby_batch_cooldown"`
+	EmbyMonitorDelaySeconds int          `json:"emby_monitor_delay_seconds"`
 	ActivationRefreshDelay time.Duration `json:"activation_refresh_delay"`
 	RetentionGraceDays     int           `json:"retention_grace_days"`
 	MassDeleteGuardrailPct float64       `json:"mass_delete_guardrail_pct"`

@@ -23,7 +23,10 @@ func TestLoadV2ConfigFromEnvironment(t *testing.T) {
 	t.Setenv("RECONCILE_CRON", "0 3 * * *")
 	t.Setenv("EMBY_URL", "http://emby.example.com/")
 	t.Setenv("EMBY_API_KEY", "emby-token-456")
+	t.Setenv("EMBY_BATCH_SIZE", "75")
 	t.Setenv("EMBY_EPISODE_BATCH_SIZE", "200")
+	t.Setenv("EMBY_BATCH_COOLDOWN", "45s")
+	t.Setenv("EMBY_MONITOR_DELAY_SECONDS", "10")
 	t.Setenv("AUTO_ACTIVATE_DAILY_LIMIT", "25")
 	t.Setenv("AUTO_ACTIVATE_BATCH_SIZE", "3")
 	t.Setenv("AUTO_ACTIVATE_INTERVAL", "30m")
@@ -60,8 +63,10 @@ func TestLoadV2ConfigFromEnvironment(t *testing.T) {
 	if cfg.SyncInterval != 2*time.Hour || cfg.ReconcileCron != "0 3 * * *" {
 		t.Errorf("Unexpected schedules: sync=%v reconcileCron=%q", cfg.SyncInterval, cfg.ReconcileCron)
 	}
-	if cfg.EmbyURL != "http://emby.example.com" || cfg.EmbyEpisodeBatchSize != 200 {
-		t.Errorf("Unexpected Emby config: url=%q epBatch=%d", cfg.EmbyURL, cfg.EmbyEpisodeBatchSize)
+	if cfg.EmbyURL != "http://emby.example.com" || cfg.EmbyBatchSize != 75 || cfg.EmbyEpisodeBatchSize != 200 ||
+		cfg.EmbyBatchCooldown != 45*time.Second || cfg.EmbyMonitorDelaySeconds != 10 {
+		t.Errorf("Unexpected Emby config: url=%q batch=%d epBatch=%d cooldown=%v monitorDelay=%d",
+			cfg.EmbyURL, cfg.EmbyBatchSize, cfg.EmbyEpisodeBatchSize, cfg.EmbyBatchCooldown, cfg.EmbyMonitorDelaySeconds)
 	}
 	if cfg.AutoActivateDailyLimit != 25 || cfg.AutoActivateBatchSize != 3 ||
 		cfg.AutoActivateInterval != 30*time.Minute || cfg.AutoActivateOrder != "rating" ||
@@ -126,6 +131,10 @@ func TestAdultContentDefaultsAndParsing(t *testing.T) {
 	cfgDefault := DefaultConfig()
 	if !cfgDefault.IsAdultContentDisabled() {
 		t.Fatalf("Default IsAdultContentDisabled() should be true")
+	}
+	if cfgDefault.EmbyBatchSize != 50 || cfgDefault.EmbyBatchCooldown != 30*time.Second || cfgDefault.EmbyMonitorDelaySeconds != 0 {
+		t.Fatalf("Unexpected Emby defaults: batch=%d cooldown=%v monitorDelay=%d",
+			cfgDefault.EmbyBatchSize, cfgDefault.EmbyBatchCooldown, cfgDefault.EmbyMonitorDelaySeconds)
 	}
 
 	t.Setenv("ADULT_CONTENT", "enabled")

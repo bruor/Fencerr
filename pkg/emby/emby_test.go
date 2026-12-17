@@ -3,9 +3,12 @@ package emby
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -259,5 +262,505 @@ func TestWaitForSeriesEpisodesIndexed(t *testing.T) {
 	count, confirmed := client.WaitForSeriesEpisodesIndexed(context.Background(), "41244834", 2, 5*time.Second)
 	if !confirmed || count != 10 {
 		t.Fatalf("Expected confirmed=true and count=10, got confirmed=%v count=%d", confirmed, count)
+	}
+}
+
+func TestScanVsRefreshQueryParamsAndLibraryRefreshProgress(t *testing.T) {
+	var scanQuery, refreshQuery string
+	var tvProgress *float64
+
+	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/Library/VirtualFolders":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"Name":            "TV shows",
+					"CollectionType":  "tvshows",
+					"ItemId":          "70525",
+					"Locations":       []string{"/media/strm/TV Shows"},
+					"RefreshProgress": tvProgress,
+				},
+			})
+		case "/Items/1213552/Refresh":
+			q := r.URL.RawQuery
+			if r.URL.Query().Get("MetadataRefreshMode") == "Default" {
+				scanQuery = q
+			} else {
+				refreshQuery = q
+			}
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockServer.Close()
+
+	client := NewClient(&models.Config{EmbyURL: mockServer.URL, EmbyAPIKey: "test_key"})
+	ctx := context.Background()
+
+	if err := client.ScanItemByID(ctx, "1213552"); err != nil {
+		t.Fatalf("ScanItemByID failed: %v", err)
+	}
+	if !strings.Contains(scanQuery, "Recursive=true") ||
+		!strings.Contains(scanQuery, "MetadataRefreshMode=Default") ||
+		!strings.Contains(scanQuery, "ReplaceAllMetadata=false") {
+		t.Fatalf("unexpected ScanItemByID query: %q", scanQuery)
+	}
+
+	if err := client.RefreshItemByID(ctx, "1213552"); err != nil {
+		t.Fatalf("RefreshItemByID failed: %v", err)
+	}
+	if !strings.Contains(refreshQuery, "Recursive=false") ||
+		!strings.Contains(refreshQuery, "MetadataRefreshMode=FullRefresh") ||
+		!strings.Contains(refreshQuery, "ReplaceAllMetadata=true") {
+		t.Fatalf("unexpected RefreshItemByID query: %q", refreshQuery)
+	}
+
+	if pct, active := client.GetLibraryRefreshProgress(ctx, "series"); active || pct != 0 {
+		t.Fatalf("expected inactive refresh when nil, got active=%v pct=%v", active, pct)
+	}
+
+	p := 91.78
+	tvProgress = &p
+	if pct, active := client.GetLibraryRefreshProgress(ctx, "series"); !active || pct != 91.78 {
+		t.Fatalf("expected active=true pct=91.78, got active=%v pct=%v", active, pct)
+	}
+
+	done := 100.0
+	tvProgress = &done
+	if pct, active := client.GetLibraryRefreshProgress(ctx, "series"); active || pct != 0 {
+		t.Fatalf("expected inactive refresh at 100%%, got active=%v pct=%v", active, pct)
+	}
+
+	zero := 0.0
+	tvProgress = &zero
+	if pct, active := client.GetLibraryRefreshProgress(ctx, "series"); !active || pct != 0 {
+		t.Fatalf("expected active=true at 0%%, got active=%v pct=%v", active, pct)
+	}
+}
+
+func TestSyncSystemConfigurationPreservesUnknownFields(t *testing.T) {
+	var postCount atomic.Int32
+	var postedBody map[string]any
+	var mu sync.Mutex
+	currentDelay := 90
+
+	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path != "/System/Configuration" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Method == http.MethodGet {
+			_, _ = w.Write([]byte(`{
+				"LibraryMonitorDelaySeconds": ` + map[bool]string{true: "10", false: "90"}[currentDelay == 10] + `,
+				"EnableHttps": true,
+				"MaxLibraryDatabaseConnections": 5,
+				"LargePrecisionNumber": 9007199254740993,
+				"CustomNested": {"Keep": "exact"}
+			}`))
+			return
+		}
+		if r.Method == http.MethodPost {
+			postCount.Add(1)
+			raw, _ := io.ReadAll(r.Body)
+			dec := json.NewDecoder(strings.NewReader(string(raw)))
+			dec.UseNumber()
+			var parsed map[string]any
+			if err := dec.Decode(&parsed); err != nil {
+				t.Fatalf("failed to decode POST body: %v", err)
+			}
+			mu.Lock()
+			postedBody = parsed
+			if v, ok := parsed["LibraryMonitorDelaySeconds"].(json.Number); ok {
+				if n, err := v.Int64(); err == nil {
+					currentDelay = int(n)
+				}
+			}
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+	}))
+	defer mockServer.Close()
+
+	ctx := context.Background()
+	// 1. Default EmbyMonitorDelaySeconds=0 -> read-only, 0 POSTs
+	cfgRead := &models.Config{EmbyURL: mockServer.URL, EmbyAPIKey: "k", EmbyMonitorDelaySeconds: 0}
+	clientRead := NewClient(cfgRead)
+	if err := clientRead.SyncSystemConfiguration(ctx); err != nil {
+		t.Fatalf("SyncSystemConfiguration read-only failed: %v", err)
+	}
+	if postCount.Load() != 0 || clientRead.GetMonitorDelay() != 90*time.Second {
+		t.Fatalf("expected 0 POSTs and 90s delay, got posts=%d delay=%v", postCount.Load(), clientRead.GetMonitorDelay())
+	}
+
+	// 2. Opt-in EmbyMonitorDelaySeconds=10 -> updates LibraryMonitorDelaySeconds while preserving unknown fields & large numbers
+	cfgWrite := &models.Config{EmbyURL: mockServer.URL, EmbyAPIKey: "k", EmbyMonitorDelaySeconds: 10}
+	clientWrite := NewClient(cfgWrite)
+	if err := clientWrite.SyncSystemConfiguration(ctx); err != nil {
+		t.Fatalf("SyncSystemConfiguration write failed: %v", err)
+	}
+	if postCount.Load() != 1 || clientWrite.GetMonitorDelay() != 10*time.Second {
+		t.Fatalf("expected 1 POST and 10s delay, got posts=%d delay=%v", postCount.Load(), clientWrite.GetMonitorDelay())
+	}
+	mu.Lock()
+	if postedBody["EnableHttps"] != true {
+		t.Errorf("lost EnableHttps field in POST payload: %+v", postedBody)
+	}
+	if num, ok := postedBody["LargePrecisionNumber"].(json.Number); !ok || num.String() != "9007199254740993" {
+		t.Errorf("expected exact json.Number 9007199254740993 preserved, got %v (%T)", postedBody["LargePrecisionNumber"], postedBody["LargePrecisionNumber"])
+	}
+	mu.Unlock()
+
+	// 3. Idempotent re-run when already 10 -> 0 additional POSTs
+	if err := clientWrite.SyncSystemConfiguration(ctx); err != nil {
+		t.Fatalf("SyncSystemConfiguration second call failed: %v", err)
+	}
+	if postCount.Load() != 1 {
+		t.Fatalf("expected idempotent re-run to make 0 extra POSTs, got total=%d", postCount.Load())
+	}
+}
+
+func TestGetLibraryItemCountAndTriggerLibraryRefresh(t *testing.T) {
+	var globalRefreshCalls, movieLibRefreshCalls, tvLibRefreshCalls atomic.Int32
+
+	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/Library/VirtualFolders":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"Name": "Movies", "CollectionType": "movies", "ItemId": "45715",
+					"Locations":      []string{"/media/strm/Movies"},
+					"LibraryOptions": map[string]any{"EnableRealtimeMonitor": true},
+				},
+				{
+					"Name": "TV shows", "CollectionType": "tvshows", "ItemId": "70525",
+					"Locations":      []string{"/media/strm/TV Shows"},
+					"LibraryOptions": map[string]any{"EnableRealtimeMonitor": true},
+				},
+			})
+		case r.URL.Path == "/System/Configuration":
+			_, _ = w.Write([]byte(`{"LibraryMonitorDelaySeconds": 10}`))
+		case r.URL.Path == "/Items":
+			if r.URL.Query().Get("ParentId") == "45715" && r.URL.Query().Get("IncludeItemTypes") == "Movie" {
+				_ = json.NewEncoder(w).Encode(map[string]any{"TotalRecordCount": 82109})
+				return
+			}
+			if r.URL.Query().Get("ParentId") == "70525" && r.URL.Query().Get("IncludeItemTypes") == "Series" {
+				_ = json.NewEncoder(w).Encode(map[string]any{"TotalRecordCount": 27119})
+				return
+			}
+			http.NotFound(w, r)
+		case r.URL.Path == "/Items/45715/Refresh":
+			movieLibRefreshCalls.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		case r.URL.Path == "/Items/70525/Refresh":
+			tvLibRefreshCalls.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		case r.URL.Path == "/Library/Refresh":
+			globalRefreshCalls.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockServer.Close()
+
+	ctx := context.Background()
+	client := NewClient(&models.Config{EmbyURL: mockServer.URL, EmbyAPIKey: "k"})
+	if err := client.DiscoverLibraries(ctx); err != nil {
+		t.Fatalf("DiscoverLibraries failed: %v", err)
+	}
+	if snap := client.StatusSnapshot(); snap["movies_indexed_count"] != 82109 || snap["tv_indexed_count"] != 27119 || snap["monitor_delay_seconds"] != 10 {
+		t.Fatalf("unexpected StatusSnapshot: %+v", snap)
+	}
+	if err := client.TriggerLibraryRefresh(ctx, "movie"); err != nil {
+		t.Fatalf("TriggerLibraryRefresh movie failed: %v", err)
+	}
+	if err := client.TriggerLibraryRefresh(ctx, "series"); err != nil {
+		t.Fatalf("TriggerLibraryRefresh series failed: %v", err)
+	}
+	if movieLibRefreshCalls.Load() != 1 || tvLibRefreshCalls.Load() != 1 || globalRefreshCalls.Load() != 0 {
+		t.Fatalf("expected single-library refreshes only (m=%d tv=%d global=%d)",
+			movieLibRefreshCalls.Load(), tvLibRefreshCalls.Load(), globalRefreshCalls.Load())
+	}
+
+	// Undiscovered client with empty library ID falls back to TriggerGlobalRefresh
+	undiscovered := NewClient(&models.Config{EmbyURL: mockServer.URL, EmbyAPIKey: "k"})
+	if err := undiscovered.TriggerLibraryRefresh(ctx, "movie"); err != nil {
+		t.Fatalf("undiscovered fallback TriggerLibraryRefresh failed: %v", err)
+	}
+	if globalRefreshCalls.Load() != 1 {
+		t.Fatalf("expected 1 global fallback call when library ID unknown, got %d", globalRefreshCalls.Load())
+	}
+}
+
+func TestWaitForLibraryBatchSyncModes(t *testing.T) {
+	var rtmEnabled atomic.Bool
+	var moviesCount atomic.Int32
+	var tvCount atomic.Int32
+	var movieRefreshPct atomic.Int64 // stored as pct*100; -1 means null
+	var movieRefreshCalls, tvRefreshCalls, globalRefreshCalls atomic.Int32
+	var simulateSilentRTM atomic.Bool
+
+	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/Library/VirtualFolders":
+			var mProg any = nil
+			if p := movieRefreshPct.Load(); p >= 0 {
+				mProg = float64(p) / 100.0
+			}
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"Name": "Movies", "CollectionType": "movies", "ItemId": "45715",
+					"Locations":       []string{"/media/strm/Movies"},
+					"LibraryOptions":  map[string]any{"EnableRealtimeMonitor": rtmEnabled.Load()},
+					"RefreshProgress": mProg,
+				},
+				{
+					"Name": "TV shows", "CollectionType": "tvshows", "ItemId": "70525",
+					"Locations":      []string{"/media/strm/TV Shows"},
+					"LibraryOptions": map[string]any{"EnableRealtimeMonitor": rtmEnabled.Load()},
+				},
+			})
+		case r.URL.Path == "/System/Configuration":
+			_, _ = w.Write([]byte(`{"LibraryMonitorDelaySeconds": 10}`))
+		case r.URL.Path == "/ScheduledTasks":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"Key": "RefreshLibrary", "State": "Idle"}})
+		case r.URL.Path == "/Items":
+			if r.URL.Query().Get("ParentId") == "45715" {
+				_ = json.NewEncoder(w).Encode(map[string]any{"TotalRecordCount": moviesCount.Load()})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"TotalRecordCount": tvCount.Load()})
+		case r.URL.Path == "/Items/45715/Refresh":
+			movieRefreshCalls.Add(1)
+			moviesCount.Store(150)
+			w.WriteHeader(http.StatusNoContent)
+		case r.URL.Path == "/Items/70525/Refresh":
+			tvRefreshCalls.Add(1)
+			tvCount.Store(75)
+			w.WriteHeader(http.StatusNoContent)
+		case r.URL.Path == "/Library/Refresh":
+			globalRefreshCalls.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+		if simulateSilentRTM.Load() && movieRefreshCalls.Load() == 0 {
+			movieRefreshPct.Store(-1)
+		}
+	}))
+	defer mockServer.Close()
+
+	ctx := context.Background()
+
+	// 1. RTM ON: normal pickup & completion without TriggerLibraryRefresh
+	rtmEnabled.Store(true)
+	simulateSilentRTM.Store(false)
+	moviesCount.Store(100)
+	movieRefreshPct.Store(2500) // 25.00%
+	c1 := NewClient(&models.Config{EmbyURL: mockServer.URL, EmbyAPIKey: "k"})
+	c1.SetTestTimings(10*time.Millisecond, 35*time.Millisecond, 200*time.Millisecond)
+	c1.SetTestMonitorDelay(0)
+	_ = c1.DiscoverLibraries(ctx)
+	go func() {
+		time.Sleep(35 * time.Millisecond)
+		moviesCount.Store(150)
+		movieRefreshPct.Store(-1)
+	}()
+	res1 := c1.WaitForLibraryBatchSync(ctx, "movie", 100, 50, nil, nil)
+	if !res1.UsedRealtime || res1.FallbackScan || !res1.Verified || res1.AfterCount != 150 {
+		t.Fatalf("expected RTM mode verified without fallback, got %+v", res1)
+	}
+	if movieRefreshCalls.Load() != 0 || globalRefreshCalls.Load() != 0 {
+		t.Fatalf("expected 0 explicit refresh calls during normal RTM pickup, got movie=%d global=%d",
+			movieRefreshCalls.Load(), globalRefreshCalls.Load())
+	}
+
+	// 2. RTM ON with silent inotify -> auto-falls back to targeted library refresh
+	moviesCount.Store(100)
+	movieRefreshPct.Store(-1)
+	simulateSilentRTM.Store(true)
+	c2 := NewClient(&models.Config{EmbyURL: mockServer.URL, EmbyAPIKey: "k"})
+	c2.SetTestTimings(10*time.Millisecond, 35*time.Millisecond, 200*time.Millisecond)
+	c2.SetTestMonitorDelay(0)
+	_ = c2.DiscoverLibraries(ctx)
+	res2 := c2.WaitForLibraryBatchSync(ctx, "movie", 100, 50, nil, nil)
+	if !res2.UsedRealtime || !res2.FallbackScan || !res2.Verified || res2.AfterCount != 150 {
+		t.Fatalf("expected RTM silent fallback to targeted refresh, got %+v", res2)
+	}
+	if movieRefreshCalls.Load() != 1 || globalRefreshCalls.Load() != 0 {
+		t.Fatalf("expected 1 targeted movie library fallback call and 0 global calls, got movie=%d global=%d",
+			movieRefreshCalls.Load(), globalRefreshCalls.Load())
+	}
+
+	// 3. RTM OFF -> immediately triggers single-library refresh
+	rtmEnabled.Store(false)
+	simulateSilentRTM.Store(false)
+	tvCount.Store(50)
+	c3 := NewClient(&models.Config{EmbyURL: mockServer.URL, EmbyAPIKey: "k"})
+	c3.SetTestTimings(10*time.Millisecond, 35*time.Millisecond, 200*time.Millisecond)
+	_ = c3.DiscoverLibraries(ctx)
+	res3 := c3.WaitForLibraryBatchSync(ctx, "series", 50, 25, nil, nil)
+	if res3.UsedRealtime || !res3.Verified || res3.AfterCount != 75 || tvRefreshCalls.Load() != 1 || globalRefreshCalls.Load() != 0 {
+		t.Fatalf("expected RTM-off targeted TV refresh verified, got res=%+v tvCalls=%d globalCalls=%d",
+			res3, tvRefreshCalls.Load(), globalRefreshCalls.Load())
+	}
+}
+
+func TestWaitForSeriesEpisodesIndexedHoldsBehindActiveLibraryRefresh(t *testing.T) {
+	var bgActive atomic.Bool
+	bgActive.Store(true)
+	var nudged atomic.Bool
+	var epsReady atomic.Bool
+
+	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/ScheduledTasks":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"Key": "RefreshLibrary", "State": "Idle"}})
+		case r.URL.Path == "/Library/VirtualFolders":
+			var prog *float64
+			if bgActive.Load() {
+				p := 65.0
+				prog = &p
+			}
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"Name": "TV shows", "CollectionType": "tvshows", "ItemId": "70525",
+					"Locations":       []string{"/media/strm/TV Shows"},
+					"RefreshProgress": prog,
+				},
+			})
+		case r.URL.Path == "/Items/1213552/Refresh":
+			nudged.Store(true)
+			epsReady.Store(true)
+			w.WriteHeader(http.StatusNoContent)
+		case r.URL.Path == "/Shows/1213552/Episodes":
+			if epsReady.Load() {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"TotalRecordCount": 13,
+					"Items": []map[string]any{
+						{"IndexNumber": 1, "ParentIndexNumber": 1, "Name": "Episode 1"},
+						{"IndexNumber": 2, "ParentIndexNumber": 1, "Name": "Episode 2"},
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"TotalRecordCount": 1,
+				"Items": []map[string]any{
+					{"IndexNumber": 1, "ParentIndexNumber": 1, "Name": "▶ Play Episode 1 to Load Full Series"},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockServer.Close()
+
+	client := NewClient(&models.Config{EmbyURL: mockServer.URL, EmbyAPIKey: "k"})
+	client.SetTestTimings(15*time.Millisecond, 20*time.Millisecond, 200*time.Millisecond)
+	client.SetTestMonitorDelay(0)
+
+	go func() {
+		// Clear the blocking TV scan AFTER the base maxWait (80ms) has already elapsed!
+		time.Sleep(130 * time.Millisecond)
+		bgActive.Store(false)
+	}()
+
+	count, confirmed := client.WaitForSeriesEpisodesIndexed(context.Background(), "1213552", 2, 80*time.Millisecond)
+	if !confirmed || count != 13 || !nudged.Load() {
+		t.Fatalf("expected WaitForSeriesEpisodesIndexed to extend past base maxWait, nudge after bg clear, and confirm 13 eps; got confirmed=%v count=%d nudged=%v",
+			confirmed, count, nudged.Load())
+	}
+}
+
+func TestIsSeriesPlayingTargetAndWaitMinEpisodesBehavior(t *testing.T) {
+	epPollCount := 0
+	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/Sessions":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"Id": "s1",
+					"NowPlayingItem": map[string]any{
+						"Id":                "1999550",
+						"Name":              "▶ Play Episode 1 to Load Full Series",
+						"SeriesId":          "1213552",
+						"SeriesName":        "Bad Monkey",
+						"Path":              "/media/strm/TV Shows/Bad Monkey (2024) [tmdbid=130853]/Season 01/Bad Monkey (2024) - S01E01.strm",
+						"IndexNumber":       1,
+						"ParentIndexNumber": 1,
+						"ProviderIds":       map[string]string{"Tvdb": "8604945"},
+					},
+				},
+			})
+		case "/ScheduledTasks":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"Key": "RefreshLibrary", "State": "Idle"}})
+		case "/Shows/1213552/Episodes":
+			epPollCount++
+			if epPollCount == 1 {
+				// S01E01 title already refreshed, but S01E02+ not yet indexed (count=1)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"TotalRecordCount": 1,
+					"Items": []map[string]any{
+						{"IndexNumber": 1, "ParentIndexNumber": 1, "Name": "The Floating-Human-Body-Parts Capital of America"},
+					},
+				})
+			} else {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"TotalRecordCount": 13,
+					"Items": []map[string]any{
+						{"IndexNumber": 1, "ParentIndexNumber": 1, "Name": "The Floating-Human-Body-Parts Capital of America"},
+						{"IndexNumber": 2, "ParentIndexNumber": 1, "Name": "A Hundred Bucks Says You Won’t"},
+					},
+				})
+			}
+		case "/Shows/single-ep/Episodes":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"TotalRecordCount": 1,
+				"Items": []map[string]any{
+					{"IndexNumber": 1, "ParentIndexNumber": 1, "Name": "Pilot"},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockServer.Close()
+
+	client := NewClient(&models.Config{EmbyURL: mockServer.URL, EmbyAPIKey: "test_key"})
+	ctx := context.Background()
+
+	// Matches by Emby SeriesId
+	if !client.IsSeriesPlayingTarget(ctx, "1213552", "", "", "", "") {
+		t.Errorf("expected IsSeriesPlayingTarget to match by SeriesId")
+	}
+	// Matches by folder name in Path
+	if !client.IsSeriesPlayingTarget(ctx, "", "", "", "", "Bad Monkey (2024) [tmdbid=130853]") {
+		t.Errorf("expected IsSeriesPlayingTarget to match by folderName in Path")
+	}
+	// Matches year-stripped title ("Bad Monkey (2024)" -> "Bad Monkey")
+	if !client.IsSeriesPlayingTarget(ctx, "", "130853", "", "Bad Monkey (2024)", "") {
+		t.Errorf("expected IsSeriesPlayingTarget to match year-stripped SeriesName")
+	}
+
+	// minEpisodes=2 must NOT return early on poll 1 even though S01E01 title is no longer placeholder
+	count, confirmed := client.WaitForSeriesEpisodesIndexed(ctx, "1213552", 2, 4*time.Second)
+	if !confirmed || count != 13 || epPollCount < 2 {
+		t.Fatalf("expected minEpisodes=2 to wait for 2+ episodes (polls>=2, count=13), got confirmed=%v count=%d polls=%d", confirmed, count, epPollCount)
+	}
+
+	// minEpisodes=1 CAN return immediately for single-episode series
+	count1, confirmed1 := client.WaitForSeriesEpisodesIndexed(ctx, "single-ep", 1, 2*time.Second)
+	if !confirmed1 || count1 != 1 {
+		t.Fatalf("expected minEpisodes=1 to confirm 1-episode show, got confirmed=%v count=%d", confirmed1, count1)
 	}
 }

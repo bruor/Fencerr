@@ -9,11 +9,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"dp2strm/pkg/db"
+	"dp2strm/pkg/emby"
 	"dp2strm/pkg/models"
 	"dp2strm/pkg/nfo"
 	"dp2strm/pkg/source/xc"
@@ -724,5 +726,433 @@ func TestDripActivationInheritsGlobalIngestOrder(t *testing.T) {
 	tk, err := database.PopNextTask("series")
 	if err != nil || tk == nil || tk.ItemID != 2 || tk.SortKey == 0 {
 		t.Fatalf("expected Series 2 (year 2026) inherited from IngestOrder='year,rating', got %+v err=%v", tk, err)
+	}
+}
+
+func TestVIPTargetedRefreshVsLightweightEpisodeUpdateAndSingleHealFetch(t *testing.T) {
+	tempDir := t.TempDir()
+	database, err := db.Open(filepath.Join(tempDir, "fencerr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	var getSeriesInfoCount atomic.Int32
+	var notifyUpdatedCount atomic.Int32
+	var lastNotifiedPath atomic.Value
+	var tvRealtime atomic.Bool
+	tvRealtime.Store(true)
+	var seriesScanCalls atomic.Int32
+	var seriesFullRefreshCalls atomic.Int32
+	var epPlaceholderRefreshCalls atomic.Int32
+	var indexedEps atomic.Int32
+	indexedEps.Store(1)
+
+	mockXC := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Query().Get("action") == "get_series_info" {
+			getSeriesInfoCount.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"info": map[string]any{"name": "Bad Monkey (2024)", "tmdb": "130853", "last_modified": "1700000100"},
+				"episodes": map[string]any{
+					"1": []map[string]any{
+						{"id": 934962, "season": 1, "episode_num": 1, "title": "Ep 1", "container_extension": "mkv"},
+						{"id": 934963, "season": 1, "episode_num": 2, "title": "Ep 2", "container_extension": "mkv"},
+					},
+				},
+			})
+		}
+	}))
+	defer mockXC.Close()
+
+	mockEmby := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/Library/VirtualFolders":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"Name": "TV shows", "CollectionType": "tvshows", "ItemId": "70525",
+					"Locations":      []string{"/media/strm/TV Shows"},
+					"LibraryOptions": map[string]any{"EnableRealtimeMonitor": tvRealtime.Load()},
+				},
+			})
+		case r.URL.Path == "/System/Configuration":
+			_, _ = w.Write([]byte(`{"LibraryMonitorDelaySeconds": 10}`))
+		case r.URL.Path == "/Items" && r.URL.Query().Get("AnyProviderIdEquals") == "tmdb.130853":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Items": []map[string]any{
+					{"Id": "1213552", "Name": "Bad Monkey", "Path": "/media/strm/TV Shows/Bad Monkey (2024) [tmdbid=130853]"},
+				},
+			})
+		case r.URL.Path == "/Items" && r.URL.Query().Get("IncludeItemTypes") == "Series":
+			_ = json.NewEncoder(w).Encode(map[string]any{"TotalRecordCount": 1})
+		case r.URL.Path == "/Items" && r.URL.Query().Get("IncludeItemTypes") == "Movie":
+			_ = json.NewEncoder(w).Encode(map[string]any{"TotalRecordCount": 0})
+		case r.URL.Path == "/Library/Media/Updated":
+			var body struct {
+				Updates []struct {
+					Path string `json:"Path"`
+				} `json:"Updates"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if len(body.Updates) > 0 {
+				lastNotifiedPath.Store(body.Updates[0].Path)
+			}
+			notifyUpdatedCount.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		case r.URL.Path == "/ScheduledTasks":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"Key": "RefreshLibrary", "State": "Idle"}})
+		case r.URL.Path == "/Sessions":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"Id": "sess-1",
+					"NowPlayingItem": map[string]any{
+						"Id":                "1999550",
+						"SeriesId":          "1213552",
+						"SeriesName":        "Bad Monkey",
+						"Path":              "/media/strm/TV Shows/Bad Monkey (2024) [tmdbid=130853]/Season 01/Bad Monkey (2024) - S01E01.strm",
+						"ParentIndexNumber": 1,
+						"IndexNumber":       1,
+					},
+				},
+			})
+		case r.URL.Path == "/Items/1213552/Refresh":
+			if r.URL.Query().Get("MetadataRefreshMode") == "Default" && r.URL.Query().Get("ReplaceAllMetadata") == "false" {
+				seriesScanCalls.Add(1)
+				indexedEps.Store(2)
+			} else {
+				seriesFullRefreshCalls.Add(1)
+			}
+			w.WriteHeader(http.StatusNoContent)
+		case r.URL.Path == "/Items/1999550/Refresh":
+			if r.URL.Query().Get("Recursive") == "false" && r.URL.Query().Get("ReplaceAllMetadata") == "true" {
+				epPlaceholderRefreshCalls.Add(1)
+			}
+			w.WriteHeader(http.StatusNoContent)
+		case r.URL.Path == "/Shows/1213552/Episodes":
+			if indexedEps.Load() == 1 {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"TotalRecordCount": 1,
+					"Items": []map[string]any{
+						{"Id": "1999550", "IndexNumber": 1, "ParentIndexNumber": 1, "Name": "▶ Play Episode 1 to Load Full Series"},
+					},
+				})
+			} else {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"TotalRecordCount": 2,
+					"Items": []map[string]any{
+						{"Id": "1999550", "IndexNumber": 1, "ParentIndexNumber": 1, "Name": "Pilot"},
+						{"Id": "1999551", "IndexNumber": 2, "ParentIndexNumber": 1, "Name": "Episode 2"},
+					},
+				})
+			}
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`[]`))
+		}
+	}))
+	defer mockEmby.Close()
+
+	cfg := &models.Config{
+		XCURL:                  mockXC.URL,
+		XCUser:                 "u",
+		XCPassword:             "p",
+		OutputDir:              tempDir,
+		URL:                    "http://fencerr:8080",
+		EmbyURL:                mockEmby.URL,
+		EmbyAPIKey:             "key",
+		ActivationRefreshDelay: 2 * time.Second,
+	}
+	now := time.Now()
+	_, _, _, _, _ = database.UpsertSeriesFromSync(db.SeriesState{
+		SeriesID:         62570,
+		TMDBID:           "130853",
+		Title:            "Bad Monkey (2024)",
+		Year:             2024,
+		FolderName:       "Bad Monkey (2024) [tmdbid=130853]",
+		LastEpisodeCount: 2,
+	}, now)
+
+	s := NewSyncer(cfg, xc.NewClient(cfg.XCURL, "u", "p", true), database)
+	ctx := context.Background()
+	s.EmbyClient().SetTestTimings(15*time.Millisecond, 20*time.Millisecond, 200*time.Millisecond)
+	if err := s.EmbyClient().DiscoverLibraries(ctx); err != nil {
+		t.Fatalf("DiscoverLibraries failed: %v", err)
+	}
+
+	// 1. Per-series VIP lock tracking
+	if s.IsSeriesVIPActivationInProgress(62570) {
+		t.Fatalf("expected VIP not active before BeginVIPActivation")
+	}
+	unlock := s.BeginVIPActivation(ctx, 62570)
+	if !s.IsSeriesVIPActivationInProgress(62570) {
+		t.Fatalf("expected IsSeriesVIPActivationInProgress(62570)=true while locked")
+	}
+	unlock()
+	if s.IsSeriesVIPActivationInProgress(62570) {
+		t.Fatalf("expected IsSeriesVIPActivationInProgress(62570)=false after unlock")
+	}
+
+	// 2. Targeted VIP refresh sends NotifyMediaUpdated + ScanItemByID + single-item S01E01 refresh, and returns quickly via WaitForPlaybackSessionTarget
+	start := time.Now()
+	s.TriggerTargetedEmbySeriesRefresh(ctx, 62570)
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("expected WaitForPlaybackSessionTarget to return immediately when session active, took %v", elapsed)
+	}
+	if notifyUpdatedCount.Load() != 1 {
+		t.Errorf("expected 1 NotifyMediaUpdated call for RTM-compatible VIP discovery, got %d", notifyUpdatedCount.Load())
+	}
+	if seriesScanCalls.Load() != 1 || seriesFullRefreshCalls.Load() != 0 || epPlaceholderRefreshCalls.Load() != 1 {
+		t.Errorf("expected scan=1 fullSeries=0 epRefresh=1, got scan=%d fullSeries=%d epRefresh=%d",
+			seriesScanCalls.Load(), seriesFullRefreshCalls.Load(), epPlaceholderRefreshCalls.Load())
+	}
+
+	// 3a. Lightweight episode update with RTM ON -> sends NotifySeriesSubpathsUpdated scoped to the new episode file (no FullRefresh, no ActivationRefreshDelay)
+	relPath := filepath.Join("Season 02", "Bad Monkey (2024) - S02E01.strm")
+	startUpd := time.Now()
+	if !s.TriggerEmbyEpisodeUpdateRefresh(ctx, 62570, []string{relPath}) {
+		t.Fatalf("expected TriggerEmbyEpisodeUpdateRefresh (RTM on) to return true")
+	}
+	if elapsed := time.Since(startUpd); elapsed > 500*time.Millisecond {
+		t.Fatalf("expected TriggerEmbyEpisodeUpdateRefresh to skip ActivationRefreshDelay, took %v", elapsed)
+	}
+	if notifyUpdatedCount.Load() != 2 {
+		t.Errorf("expected 2nd NotifyMediaUpdated for episode subpath, got %d", notifyUpdatedCount.Load())
+	}
+	if gotPath, _ := lastNotifiedPath.Load().(string); !strings.HasSuffix(gotPath, relPath) {
+		t.Errorf("expected subpath notification ending with %q, got %q", relPath, gotPath)
+	}
+	if seriesFullRefreshCalls.Load() != 0 || epPlaceholderRefreshCalls.Load() != 1 {
+		t.Errorf("expected fullSeries=0 epRefresh=1 after episode update, got fullSeries=%d epRefresh=%d",
+			seriesFullRefreshCalls.Load(), epPlaceholderRefreshCalls.Load())
+	}
+
+	// 3b. Lightweight episode update with RTM OFF -> uses ScanItemByID (Default) instead of NotifyMediaUpdated
+	tvRealtime.Store(false)
+	_ = s.EmbyClient().DiscoverLibraries(ctx)
+	if !s.TriggerEmbyEpisodeUpdateRefresh(ctx, 62570, []string{relPath}) {
+		t.Fatalf("expected TriggerEmbyEpisodeUpdateRefresh (RTM off) to return true")
+	}
+	if seriesScanCalls.Load() != 2 || notifyUpdatedCount.Load() != 2 {
+		t.Errorf("expected ScanItemByID when RTM off (scan=2, notify=2), got scan=%d notify=%d",
+			seriesScanCalls.Load(), notifyUpdatedCount.Load())
+	}
+
+	// 4. refreshUpstreamOnPlaybackHeal calls get_series_info only once and detects changed upstream stream
+	_, _ = database.SaveStreamVariant(&db.StreamVariant{
+		ItemID:             62570,
+		ItemType:           "series",
+		SeasonNum:          1,
+		EpisodeNum:         1,
+		VariantKey:         "base",
+		TargetURL:          mockXC.URL + "/series/u/p/900001.mkv",
+		Quality:            "1080p",
+		StreamID:           "900001",
+		ContainerExtension: "mkv",
+	})
+	getSeriesInfoCount.Store(0)
+	changed, err := s.refreshUpstreamOnPlaybackHeal(ctx, emby.PlaybackEvent{
+		ItemType:   "series",
+		ItemID:     62570,
+		TMDBID:     "130853",
+		Title:      "Bad Monkey (2024)",
+		FolderName: "Bad Monkey (2024) [tmdbid=130853]",
+		Season:     1,
+		Episode:    1,
+	})
+	if err != nil {
+		t.Fatalf("refreshUpstreamOnPlaybackHeal failed: %v", err)
+	}
+	if !changed {
+		t.Errorf("expected changed=true on initial stream variant save")
+	}
+	if getSeriesInfoCount.Load() != 1 {
+		t.Errorf("expected exactly 1 get_series_info call in refreshUpstreamOnPlaybackHeal, got %d", getSeriesInfoCount.Load())
+	}
+}
+
+func TestSingleLibraryAlternatingBatchesAndAdaptiveFlush(t *testing.T) {
+	tempDir := t.TempDir()
+	database, err := db.Open(filepath.Join(tempDir, "fencerr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	var globalRefreshCalls atomic.Int32
+	var tvRefreshCalls atomic.Int32
+	var movieRefreshCalls atomic.Int32
+	var moviesDiskCount func() int
+	var tvDiskCount func() int
+
+	moviesDiskCount = func() int {
+		entries, err := os.ReadDir(filepath.Join(tempDir, "Movies"))
+		if err != nil {
+			return 0
+		}
+		return len(entries)
+	}
+	tvDiskCount = func() int {
+		entries, err := os.ReadDir(filepath.Join(tempDir, "TV Shows"))
+		if err != nil {
+			return 0
+		}
+		return len(entries)
+	}
+
+	// Track library sync sequence and verify Movies & TV disk counts never both mutate inside the same batch!
+	var eventsMu sync.Mutex
+	var events []string
+	var activeBatchMoviesStart, activeBatchTVStart int
+	var lastMoviesRecorded, lastTVRecorded int
+
+	mockEmby := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/Library/VirtualFolders":
+			// Movies has RTM=true (auto-indexes immediately in mock); TV has RTM=false (targeted TV refresh)
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"Name": "Movies", "CollectionType": "movies", "ItemId": "45715",
+					"Locations":      []string{"/media/strm/Movies"},
+					"LibraryOptions": map[string]any{"EnableRealtimeMonitor": true},
+				},
+				{
+					"Name": "TV shows", "CollectionType": "tvshows", "ItemId": "70525",
+					"Locations":      []string{"/media/strm/TV Shows"},
+					"LibraryOptions": map[string]any{"EnableRealtimeMonitor": false},
+				},
+			})
+		case r.URL.Path == "/System/Configuration":
+			_, _ = w.Write([]byte(`{"LibraryMonitorDelaySeconds": 10}`))
+		case r.URL.Path == "/ScheduledTasks":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"Key": "RefreshLibrary", "State": "Idle"}})
+		case r.URL.Path == "/Items" && r.URL.Query().Get("Limit") == "0":
+			mCur := moviesDiskCount()
+			tCur := tvDiskCount()
+			eventsMu.Lock()
+			if r.URL.Query().Get("ParentId") == "45715" {
+				if mCur == lastMoviesRecorded {
+					// Pre-batch snapshot for a Movies batch: TV must not have mutated since its start
+					activeBatchTVStart = tCur
+				} else {
+					// Post-batch verification for a Movies batch: TV count must remain frozen
+					if tCur != activeBatchTVStart {
+						t.Errorf("TV Shows mutated (%d -> %d) during a Movies batch!", activeBatchTVStart, tCur)
+					}
+					lastMoviesRecorded = mCur
+					events = append(events, fmt.Sprintf("movie:%d", mCur))
+				}
+				eventsMu.Unlock()
+				_ = json.NewEncoder(w).Encode(map[string]any{"TotalRecordCount": mCur})
+				return
+			}
+			if tCur == lastTVRecorded {
+				activeBatchMoviesStart = mCur
+			}
+			eventsMu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"TotalRecordCount": tCur})
+		case r.URL.Path == "/Items/70525/Refresh":
+			eventsMu.Lock()
+			mCur := moviesDiskCount()
+			tCur := tvDiskCount()
+			if mCur != activeBatchMoviesStart {
+				t.Errorf("Movies mutated (%d -> %d) during a TV Shows batch!", activeBatchMoviesStart, mCur)
+			}
+			lastTVRecorded = tCur
+			events = append(events, fmt.Sprintf("tv:%d", tCur))
+			eventsMu.Unlock()
+			tvRefreshCalls.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		case r.URL.Path == "/Items/45715/Refresh":
+			movieRefreshCalls.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		case r.URL.Path == "/Library/Refresh":
+			globalRefreshCalls.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		case r.URL.Path == "/Items" && r.URL.Query().Get("AnyProviderIdEquals") != "":
+			_ = json.NewEncoder(w).Encode(map[string]any{"Items": []map[string]any{{"Id": "idx-1"}}})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"Items": []any{}})
+		}
+	}))
+	defer mockEmby.Close()
+
+	mockXC := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Query().Get("action") {
+		case "get_vod_categories":
+			_, _ = w.Write([]byte(`[{"category_id": "10", "category_name": "Movies"}]`))
+		case "get_series_categories":
+			_, _ = w.Write([]byte(`[{"category_id": "20", "category_name": "Shows"}]`))
+		case "get_vod_streams":
+			_, _ = w.Write([]byte(`[
+				{"stream_id": 101, "name": "Movie A", "year": 2025, "tmdb_id": "1001", "category_id": "10", "added": 5000, "container_extension": "mkv"},
+				{"stream_id": 102, "name": "Movie B", "year": 2025, "tmdb_id": "1002", "category_id": "10", "added": 4000, "container_extension": "mkv"},
+				{"stream_id": 103, "name": "Movie C", "year": 2025, "tmdb_id": "1003", "category_id": "10", "added": 3000, "container_extension": "mkv"},
+				{"stream_id": 104, "name": "Movie D", "year": 2025, "tmdb_id": "1004", "category_id": "10", "added": 2000, "container_extension": "mkv"},
+				{"stream_id": 105, "name": "Movie E", "year": 2025, "tmdb_id": "1005", "category_id": "10", "added": 1000, "container_extension": "mkv"}
+			]`))
+		case "get_series":
+			_, _ = w.Write([]byte(`[
+				{"series_id": 201, "name": "Show A", "year": 2025, "tmdb_id": "2001", "category_id": "20", "last_modified": 5000},
+				{"series_id": 202, "name": "Show B", "year": 2025, "tmdb_id": "2002", "category_id": "20", "last_modified": 4000},
+				{"series_id": 203, "name": "Show C", "year": 2025, "tmdb_id": "2003", "category_id": "20", "last_modified": 3000},
+				{"series_id": 204, "name": "Show D", "year": 2025, "tmdb_id": "2004", "category_id": "20", "last_modified": 2000},
+				{"series_id": 205, "name": "Show E", "year": 2025, "tmdb_id": "2005", "category_id": "20", "last_modified": 1000}
+			]`))
+		}
+	}))
+	defer mockXC.Close()
+
+	cfg := &models.Config{
+		XCURL:                  mockXC.URL,
+		XCUser:                 "u",
+		XCPassword:             "p",
+		OutputDir:              tempDir,
+		URL:                    "http://fencerr:8080",
+		AdultContent:           "disabled",
+		EmbyURL:                mockEmby.URL,
+		EmbyAPIKey:             "key",
+		EmbyBatchSize:          2,
+		EmbyEpisodeBatchSize:   150,
+		EmbyBatchCooldown:      25 * time.Millisecond,
+		MassDeleteGuardrailPct: 25.0,
+	}
+
+	s := NewSyncer(cfg, xc.NewClient(cfg.XCURL, "u", "p", true), database)
+	s.EmbyClient().SetTestTimings(10*time.Millisecond, 25*time.Millisecond, 200*time.Millisecond)
+	s.EmbyClient().SetTestMonitorDelay(0)
+
+	start := time.Now()
+	if err := s.RunOnce(context.Background(), false, 0); err != nil {
+		t.Fatalf("RunOnce failed: %v", err)
+	}
+	elapsed := time.Since(start)
+
+	if globalRefreshCalls.Load() != 0 {
+		t.Errorf("expected 0 global /Library/Refresh calls in adaptive mode, got %d", globalRefreshCalls.Load())
+	}
+	// Movies has RTM=true and item counts update cleanly, so 0 /Items/45715/Refresh calls are needed
+	if movieRefreshCalls.Load() != 0 {
+		t.Errorf("expected 0 movie library refresh calls when RTM active and counts update, got %d", movieRefreshCalls.Load())
+	}
+	// 5 series at batch size 2 -> 3 single-library TV flushes (2, 4, 5)
+	if tvRefreshCalls.Load() != 3 {
+		t.Errorf("expected 3 TV library refresh calls (5 shows / batch size 2), got %d (events=%v)", tvRefreshCalls.Load(), events)
+	}
+	eventsMu.Lock()
+	wantEvents := "[tv:2 movie:2 tv:4 movie:4 tv:5 movie:5]"
+	if fmt.Sprint(events) != wantEvents {
+		t.Errorf("expected strict alternating single-library counts %s, got %v", wantEvents, events)
+	}
+	eventsMu.Unlock()
+
+	if moviesDiskCount() != 5 || tvDiskCount() != 5 {
+		t.Errorf("expected all 5 movies & 5 shows on disk, got movies=%d tv=%d", moviesDiskCount(), tvDiskCount())
+	}
+	// 5 batches in loop (5*25ms) -> elapsed should reflect cooldown pacing cleanly
+	if elapsed < 100*time.Millisecond {
+		t.Errorf("expected cooldown windows between batches to take >=100ms, took %v", elapsed)
 	}
 }

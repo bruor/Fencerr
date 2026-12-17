@@ -37,6 +37,7 @@ type Server struct {
 	onSeriesRediscovery func(seriesID int) (int, error)
 	onPlaybackStarted   func(emby.PlaybackEvent)
 	onSync              func() error
+	embyStatusFn        func() map[string]any
 
 	httpServer *http.Server
 
@@ -68,6 +69,10 @@ func (s *Server) SetPlaybackCallback(cb func(emby.PlaybackEvent)) {
 
 func (s *Server) SetSyncCallback(cb func() error) {
 	s.onSync = cb
+}
+
+func (s *Server) SetEmbyStatusCallback(cb func() map[string]any) {
+	s.embyStatusFn = cb
 }
 
 // Handler builds and returns the HTTP mux with admin auth applied to management endpoints.
@@ -206,7 +211,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		skimmarrConfigured = true
 	}
 
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	payload := map[string]any{
 		"status":              "ok",
 		"movies_total":        len(movies),
 		"series_total":        len(series),
@@ -225,7 +230,11 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 			"series_activations": stats.SeriesActivations,
 			"series_deletes":     stats.SeriesDeletes,
 		},
-	})
+	}
+	if s.embyStatusFn != nil {
+		payload["emby"] = s.embyStatusFn()
+	}
+	_ = json.NewEncoder(w).Encode(payload)
 }
 
 func (s *Server) handleDebugQueue(w http.ResponseWriter, r *http.Request) {

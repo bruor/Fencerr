@@ -37,8 +37,10 @@ services:
       # Emby Integration & Gradual Drip Series Activation
       - EMBY_URL=http://emby:8096
       - EMBY_API_KEY=your_emby_api_key
-      - EMBY_BATCH_SIZE=25
+      - EMBY_BATCH_SIZE=50
       - EMBY_EPISODE_BATCH_SIZE=150
+      - EMBY_BATCH_COOLDOWN=30s
+      # - EMBY_MONITOR_DELAY_SECONDS=10 # Opt-in: set Emby LibraryMonitorDelaySeconds via /System/Configuration
       - INGEST_ORDER=recent,year,rating
       - AUTO_ACTIVATE_DAILY_LIMIT=0
       - AUTO_ACTIVATE_BATCH_SIZE=5

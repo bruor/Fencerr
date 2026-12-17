@@ -42,8 +42,10 @@ func DefaultConfig() *models.Config {
 		EmbyMediaPath:                 "",
 		EmbyTVLibrary:                 "",
 		EmbyMoviesLibrary:             "",
-		EmbyBatchSize:                 25,
+		EmbyBatchSize:                 50,
 		EmbyEpisodeBatchSize:          150,
+		EmbyBatchCooldown:             30 * time.Second,
+		EmbyMonitorDelaySeconds:       0,
 		ActivationRefreshDelay:        10 * time.Second,
 		RetentionGraceDays:            7,
 		MassDeleteGuardrailPct:        5.0,
@@ -182,6 +184,12 @@ func LoadConfig() *models.Config {
 	}
 	if n, ok := parseIntEnv("EMBY_EPISODE_BATCH_SIZE", 1); ok {
 		cfg.EmbyEpisodeBatchSize = n
+	}
+	if d, ok := parseDurationEnv("EMBY_BATCH_COOLDOWN", true); ok {
+		cfg.EmbyBatchCooldown = d
+	}
+	if n, ok := parseIntEnv("EMBY_MONITOR_DELAY_SECONDS", 0); ok {
+		cfg.EmbyMonitorDelaySeconds = n
 	}
 	if d, ok := parseDurationEnv("ACTIVATION_REFRESH_DELAY", true); ok {
 		cfg.ActivationRefreshDelay = d

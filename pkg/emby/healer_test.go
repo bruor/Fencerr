@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -278,5 +279,110 @@ func TestHealerHealthyPlaybackVsSoftHealVsCooldownVsHardPurge(t *testing.T) {
 	}
 	if _, err := os.Stat(strmPath); err != nil {
 		t.Errorf("expected STRM file restored after hard purge: %v", err)
+	}
+}
+
+func TestHealerSkipsNotifyForUnknownItemSuppressesVIPAndMatchesYearStrippedTitle(t *testing.T) {
+	tempDir := t.TempDir()
+	var notifyCalls atomic.Int32
+	var refreshCalls atomic.Int32
+
+	mockEmby := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/Items" && r.URL.Query().Get("AnyProviderIdEquals") != "":
+			_ = json.NewEncoder(w).Encode(map[string]any{"Items": []any{}})
+		case r.URL.Path == "/Items" && r.URL.Query().Get("searchTerm") != "":
+			_ = json.NewEncoder(w).Encode(map[string]any{"Items": []any{}})
+		case r.URL.Path == "/Library/Media/Updated":
+			notifyCalls.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		case r.URL.Path == "/Sessions":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"Id":        "s1",
+					"PlayState": map[string]any{"PositionTicks": 45_000_000},
+					"NowPlayingItem": map[string]any{
+						"Id":                "ep-1",
+						"Name":              "Pilot",
+						"SeriesName":        "Bad Monkey",
+						"Type":              "Episode",
+						"ParentIndexNumber": 1,
+						"IndexNumber":       1,
+						"Path":              "/media/strm/TV Shows/Bad Monkey (2024) [tmdbid=130853]/Season 01/Bad Monkey (2024) - S01E01.strm",
+					},
+				},
+			})
+		case strings.HasSuffix(r.URL.Path, "/Refresh"):
+			refreshCalls.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			_ = json.NewEncoder(w).Encode([]any{})
+		}
+	}))
+	defer mockEmby.Close()
+
+	cfg := &models.Config{
+		EmbyURL:          mockEmby.URL,
+		EmbyAPIKey:       "key",
+		EmbyMediaPath:    tempDir,
+		EmbyPlaybackHeal: true,
+		EmbyHealCooldown: 10 * time.Minute,
+	}
+	client := NewClient(cfg)
+	healer := NewHealer(client, cfg, nil, nil)
+	healer.watchWindow = 60 * time.Millisecond
+	healer.pollInterval = 15 * time.Millisecond
+
+	// 1. Unknown item in Emby must NOT trigger NotifyMediaUpdated (avoids root folder walk)
+	if err := healer.InvalidateItem(context.Background(), "movie", "999999", "", "Missing Movie", "Missing Movie (2025) [tmdbid=999999]", 0, 0, ""); err != nil {
+		t.Fatalf("InvalidateItem error: %v", err)
+	}
+	if notifyCalls.Load() != 0 {
+		t.Fatalf("expected 0 NotifyMediaUpdated calls when item is absent in Emby, got %d", notifyCalls.Load())
+	}
+
+	// 2. matchPlaybackSession matches year-stripped title and FolderName
+	sessions, _ := client.GetSessions(context.Background())
+	matched, ticks := matchPlaybackSession(sessions, PlaybackEvent{
+		ItemType: "series",
+		Title:    "Bad Monkey (2024)",
+		Season:   1,
+		Episode:  1,
+	})
+	if !matched || ticks != 45_000_000 {
+		t.Fatalf("expected year-stripped title match with 45M ticks, got matched=%v ticks=%d", matched, ticks)
+	}
+	matchedFolder, _ := matchPlaybackSession(sessions, PlaybackEvent{
+		ItemType:   "series",
+		FolderName: "Bad Monkey (2024) [tmdbid=130853]",
+		Season:     1,
+		Episode:    1,
+	})
+	if !matchedFolder {
+		t.Fatalf("expected FolderName path match in matchPlaybackSession")
+	}
+
+	// 3. VIP activation skip predicate suppresses evaluateAndHeal completely
+	var vipActive atomic.Bool
+	vipActive.Store(true)
+	var upstreamCalled atomic.Int32
+	healerWithSkip := NewHealer(client, cfg, nil, func(ctx context.Context, ev PlaybackEvent) (bool, error) {
+		upstreamCalled.Add(1)
+		return true, nil
+	})
+	healerWithSkip.SetSkipHealFunc(func(ev PlaybackEvent) bool {
+		return vipActive.Load()
+	})
+	healerWithSkip.ObservePlayback(PlaybackEvent{
+		ItemType: "series",
+		ItemID:   62570,
+		Title:    "Bad Monkey (2024)",
+		Season:   1,
+		Episode:  1,
+	})
+	time.Sleep(100 * time.Millisecond)
+	if upstreamCalled.Load() != 0 || refreshCalls.Load() != 0 {
+		t.Fatalf("expected VIP skip func to suppress healing, got upstream=%d refresh=%d", upstreamCalled.Load(), refreshCalls.Load())
 	}
 }

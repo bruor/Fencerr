@@ -97,8 +97,6 @@ func WriteSTRMFileDetailed(filePath string, content string) (STRMWriteStatus, er
 	if err == nil {
 		existingBytes, readErr := os.ReadFile(filePath)
 		if readErr == nil && strings.TrimSpace(string(existingBytes)) == strings.TrimSpace(content) {
-			mtime := existingInfo.ModTime()
-			_ = os.Chtimes(filePath, mtime, mtime)
 			return STRMPreserved, nil // Identical content preserved
 		}
 

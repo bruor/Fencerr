@@ -198,6 +198,14 @@ func TestAdminAuthEnforcementAndPublicHealthz(t *testing.T) {
 		synced.Store(true)
 		return nil
 	})
+	srv.SetEmbyStatusCallback(func() map[string]any {
+		return map[string]any{
+			"configured":            true,
+			"movies_indexed_count":  82109,
+			"tv_indexed_count":      27119,
+			"monitor_delay_seconds": 10,
+		}
+	})
 	h := srv.Handler()
 
 	// /healthz remains public
@@ -236,6 +244,10 @@ func TestAdminAuthEnforcementAndPublicHealthz(t *testing.T) {
 	var payload map[string]any
 	if err := json.Unmarshal(rBearer.Body.Bytes(), &payload); err != nil || payload["status"] != "ok" {
 		t.Fatalf("unexpected /status payload: %s (%v)", rBearer.Body.String(), err)
+	}
+	embyMap, ok := payload["emby"].(map[string]any)
+	if !ok || embyMap["monitor_delay_seconds"] != float64(10) || embyMap["movies_indexed_count"] != float64(82109) {
+		t.Fatalf("expected emby status telemetry in /status payload, got %+v", payload["emby"])
 	}
 
 	// Valid X-Admin-Token works on /stage

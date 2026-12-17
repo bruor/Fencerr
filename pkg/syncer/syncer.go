@@ -33,6 +33,7 @@ type Syncer struct {
 	activationMu      sync.Mutex
 	activationCond    *sync.Cond
 	activeActivations int64
+	activeSeriesVIP   map[int]int
 	interruptedScan   bool
 
 	// Pending upstream last_modified stamps captured by StageCatalog for activated series
@@ -55,11 +56,12 @@ type Syncer struct {
 func NewSyncer(cfg *models.Config, source *xc.Client, database *db.DB) *Syncer {
 	embyClient := emby.NewClient(cfg)
 	s := &Syncer{
-		cfg:        cfg,
-		source:     source,
-		embyClient: embyClient,
-		database:   database,
-		pendingMod: make(map[int]int64),
+		cfg:             cfg,
+		source:          source,
+		embyClient:      embyClient,
+		database:        database,
+		activeSeriesVIP: make(map[int]int),
+		pendingMod:      make(map[int]int64),
 	}
 	s.activationCond = sync.NewCond(&s.activationMu)
 	var probeFn func(context.Context, string) (int, error)
@@ -67,6 +69,9 @@ func NewSyncer(cfg *models.Config, source *xc.Client, database *db.DB) *Syncer {
 		probeFn = source.ProbeStreamURL
 	}
 	s.healer = emby.NewHealer(embyClient, cfg, probeFn, s.refreshUpstreamOnPlaybackHeal)
+	s.healer.SetSkipHealFunc(func(ev emby.PlaybackEvent) bool {
+		return ev.ItemType == "series" && s.IsSeriesVIPActivationInProgress(ev.ItemID)
+	})
 	return s
 }
 
@@ -125,6 +130,10 @@ func (s *Syncer) consumePendingSeriesLastMod(seriesID int) int64 {
 func (s *Syncer) BeginVIPActivation(ctx context.Context, seriesID int) func() {
 	s.activationMu.Lock()
 	s.activeActivations++
+	if s.activeSeriesVIP == nil {
+		s.activeSeriesVIP = make(map[int]int)
+	}
+	s.activeSeriesVIP[seriesID]++
 	activeCount := s.activeActivations
 	s.activationMu.Unlock()
 
@@ -140,6 +149,12 @@ func (s *Syncer) BeginVIPActivation(ctx context.Context, seriesID int) func() {
 		s.activeActivations--
 		if s.activeActivations < 0 {
 			s.activeActivations = 0
+		}
+		if s.activeSeriesVIP != nil {
+			s.activeSeriesVIP[seriesID]--
+			if s.activeSeriesVIP[seriesID] <= 0 {
+				delete(s.activeSeriesVIP, seriesID)
+			}
 		}
 		remaining := s.activeActivations
 		shouldRecallScan := false
@@ -184,6 +199,13 @@ func (s *Syncer) IsVIPActivationInProgress() bool {
 	s.activationMu.Lock()
 	defer s.activationMu.Unlock()
 	return s.activeActivations > 0
+}
+
+// IsSeriesVIPActivationInProgress returns true if a VIP activation for seriesID is currently active.
+func (s *Syncer) IsSeriesVIPActivationInProgress(seriesID int) bool {
+	s.activationMu.Lock()
+	defer s.activationMu.Unlock()
+	return s.activeSeriesVIP[seriesID] > 0
 }
 
 // IsStagingInProgress returns true while StageCatalog is running.
@@ -237,8 +259,8 @@ func (s *Syncer) StartWorkers(ctx context.Context) {
 		orderLabel = "provider"
 	}
 	summary := s.GetQueueProgressSummary()
-	log.Printf("[Queue] Starting coordinated Emby ingestion worker (Item Batch: %d, Episode Batch: %d, Order: %s) | Initial Queue: %s | %s",
-		s.embyItemBatchSize(), s.embyEpisodeBatchSize(), orderLabel, summary.RemainingString(), summary.EstimateString())
+	log.Printf("[Queue] Starting coordinated Emby ingestion worker (Item Batch: %d, Episode Batch: %d, Cooldown: %v, Order: %s) | Initial Queue: %s | %s",
+		s.embyItemBatchSize(), s.embyEpisodeBatchSize(), s.cfg.EmbyBatchCooldown, orderLabel, summary.RemainingString(), summary.EstimateString())
 
 	s.workerWg.Add(1)
 	go s.embyWorkerLoop(workerCtx)
@@ -277,43 +299,37 @@ func (s *Syncer) RunOnce(ctx context.Context, dryRun bool, limit int) error {
 		return err
 	}
 
+	if s.embyClient != nil && s.embyClient.IsConfigured() && !s.embyClient.IsDiscovered() {
+		if err := s.embyClient.DiscoverLibraries(ctx); err != nil {
+			log.Printf("[Emby] Library auto-discovery notice: %v", err)
+		}
+	}
+
 	preferredType := "series"
 	processedNew := 0
-	var batchTasks []*models.QueueItem
-	var batchPass1 int
-	var batchEpisodes int
-
-	flush := func() {
-		if len(batchTasks) == 0 {
-			return
-		}
-		if batchPass1 > 0 || batchEpisodes > 0 {
-			s.flushEmbyBatch(ctx, batchTasks, batchPass1, batchEpisodes, false)
-		} else {
-			s.flushMaintenanceBatch(ctx, batchTasks, 0)
-		}
-		batchTasks = nil
-		batchPass1 = 0
-		batchEpisodes = 0
-	}
+	itemBatchLimit := s.embyItemBatchSize()
+	epBatchLimit := s.embyEpisodeBatchSize()
+	lastMaintenanceFlush := time.Now()
+	batch := newIngestBatch()
 
 	for {
 		if limit > 0 && processedNew >= limit {
 			break
 		}
-		task, err := s.database.PopNextTask(preferredType)
+		task, err := s.database.PopNextTask(batch.popPreference(preferredType))
 		if err != nil {
 			return fmt.Errorf("queue pop failed: %w", err)
 		}
 		if task == nil {
 			break
 		}
-		if task.ItemType == "series" {
-			preferredType = "movie"
-		} else {
-			preferredType = "series"
+		if batch.conflictsWith(task.ItemType) {
+			_ = s.database.RequeueTask(task.ID)
+			batch.flush(ctx, s, &preferredType, &lastMaintenanceFlush, true)
+			continue
 		}
 
+		batch.maybeSnapshotBeforeCount(ctx, s.embyClient, task)
 		pErr, summary := s.processQueueTask(ctx, task)
 		if pErr != nil {
 			log.Printf("[Queue] Task %d failed (%s %d: %s): %v", task.ID, task.ItemType, task.ItemID, task.Action, pErr)
@@ -321,20 +337,16 @@ func (s *Syncer) RunOnce(ctx context.Context, dryRun bool, limit int) error {
 			continue
 		}
 
-		batchTasks = append(batchTasks, task)
-		if summary != nil {
-			if summary.Pass1Files > 0 {
-				batchPass1++
-				processedNew++
-			}
-			batchEpisodes += summary.EpisodeFiles
+		batch.addSuccess(task, summary)
+		if summary != nil && summary.Pass1Files > 0 {
+			processedNew++
 		}
 
-		if batchPass1 >= s.embyItemBatchSize() || batchEpisodes >= s.embyEpisodeBatchSize() {
-			flush()
+		if batch.shouldFlush(itemBatchLimit, epBatchLimit) {
+			batch.flush(ctx, s, &preferredType, &lastMaintenanceFlush, true)
 		}
 	}
-	flush()
+	batch.flush(ctx, s, &preferredType, &lastMaintenanceFlush, false)
 
 	return nil
 }
@@ -343,7 +355,7 @@ func (s *Syncer) embyItemBatchSize() int {
 	if s.cfg != nil && s.cfg.EmbyBatchSize > 0 {
 		return s.cfg.EmbyBatchSize
 	}
-	return 25
+	return 50
 }
 
 func (s *Syncer) embyEpisodeBatchSize() int {
@@ -351,19 +363,4 @@ func (s *Syncer) embyEpisodeBatchSize() int {
 		return s.cfg.EmbyEpisodeBatchSize
 	}
 	return 150
-}
-
-func (s *Syncer) triggerEmbyRefresh(ctx context.Context) {
-	if s.embyClient == nil || !s.embyClient.IsConfigured() {
-		return
-	}
-	log.Println("[Emby] Triggering Emby library rescan and waiting for Idle...")
-	scanStart := time.Now()
-	_ = s.embyClient.TriggerGlobalRefresh(ctx)
-	time.Sleep(2 * time.Second)
-	if s.embyClient.WaitForScanCompletion(ctx, 24*time.Hour) {
-		scanDur := time.Since(scanStart)
-		s.recordEmbyScanDuration(scanDur)
-		log.Printf("[Emby] Library scan complete in %s.", formatDuration(scanDur))
-	}
 }
