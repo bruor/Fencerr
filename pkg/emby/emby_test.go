@@ -1148,3 +1148,237 @@ func TestEnsureShardLocationsAndHasItemAtShardPath(t *testing.T) {
 	}
 	mu.Unlock()
 }
+
+func TestEnsureShardLocationsNASBackoffAndMultiLibraryProbe(t *testing.T) {
+	ctx := context.Background()
+	shards := []string{"00", "01", "02", "03"}
+	probeFile := "fencerr_shard_probe_test.tmp"
+
+	// Scenario 1: NAS cache lag backoff via /Environment/DirectoryContents (2 misses, visible on 3rd attempt)
+	t.Run("NASCacheLagProbeBackoff", func(t *testing.T) {
+		var mu sync.Mutex
+		var probeAttempts atomic.Int32
+		movieLocs := []string{"/nas/strm/Movies"}
+		mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.URL.Path == "/Library/VirtualFolders":
+				mu.Lock()
+				ml := append([]string(nil), movieLocs...)
+				mu.Unlock()
+				_ = json.NewEncoder(w).Encode([]map[string]any{{
+					"Name": "Movies", "CollectionType": "movies", "ItemId": "lib-m", "Guid": "g-m",
+					"Locations": ml, "LibraryOptions": map[string]any{"EnableRealtimeMonitor": true},
+				}})
+			case r.URL.Path == "/System/Configuration":
+				_, _ = w.Write([]byte(`{"LibraryMonitorDelaySeconds": 10}`))
+			case r.URL.Path == "/Environment/DirectoryContents":
+				p := r.URL.Query().Get("Path")
+				switch p {
+				case "/nas/strm":
+					att := probeAttempts.Add(1)
+					if att < 3 {
+						// NAS cache still stale: only old Movies directory visible
+						_ = json.NewEncoder(w).Encode([]DirectoryEntry{
+							{Name: "Movies", Path: "/nas/strm/Movies", Type: "Directory"},
+						})
+						return
+					}
+					_ = json.NewEncoder(w).Encode([]DirectoryEntry{
+						{Name: "Movies", Path: "/nas/strm/Movies", Type: "Directory"},
+						{Name: "Movie Shards", Path: "/nas/strm/Movie Shards", Type: "Directory"},
+						{Name: probeFile, Path: "/nas/strm/" + probeFile, Type: "File"},
+					})
+				case "/nas/strm/Movie Shards":
+					_ = json.NewEncoder(w).Encode([]DirectoryEntry{
+						{Name: "00", Path: "/nas/strm/Movie Shards/00", Type: "Directory"},
+						{Name: "01", Path: "/nas/strm/Movie Shards/01", Type: "Directory"},
+						{Name: "02", Path: "/nas/strm/Movie Shards/02", Type: "Directory"},
+						{Name: "03", Path: "/nas/strm/Movie Shards/03", Type: "Directory"},
+					})
+				default:
+					http.Error(w, "not found", http.StatusNotFound)
+				}
+			case r.URL.Path == "/Library/VirtualFolders/Paths" && r.Method == http.MethodPost:
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				p, _ := body["Path"].(string)
+				mu.Lock()
+				movieLocs = append(movieLocs, p)
+				mu.Unlock()
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				_ = json.NewEncoder(w).Encode(map[string]any{"TotalRecordCount": 0, "Items": []any{}})
+			}
+		}))
+		defer mockServer.Close()
+
+		client := NewClient(&models.Config{EmbyURL: mockServer.URL, EmbyAPIKey: "k"})
+		client.SetTestShardRetryDelays([]time.Duration{5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond})
+		if err := client.DiscoverLibraries(ctx); err != nil {
+			t.Fatalf("DiscoverLibraries failed: %v", err)
+		}
+		added, err := client.EnsureShardLocationsWithProbe(ctx, "movie", shards, probeFile)
+		if err != nil || added != 4 {
+			t.Fatalf("EnsureShardLocationsWithProbe = added %d err=%v; want 4", added, err)
+		}
+		if probeAttempts.Load() != 3 {
+			t.Fatalf("expected 3 DirectoryContents attempts before NAS visibility settled, got %d", probeAttempts.Load())
+		}
+	})
+
+	// Scenario 2: Multi-library + multi-location auto-selection without EMBY_MOVIES_LIBRARY or EMBY_MEDIA_PATH
+	t.Run("MultiLibraryAndLocationAutoSelection", func(t *testing.T) {
+		var mu sync.Mutex
+		localLocs := []string{"/share/Plex/Movies"}
+		fencerrLocs := []string{"/share/Other/Movies", "/share/strm/Movies"}
+		var addedIDs []string
+		var addedPaths []string
+
+		mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.URL.Path == "/Library/VirtualFolders":
+				mu.Lock()
+				l1 := append([]string(nil), localLocs...)
+				l2 := append([]string(nil), fencerrLocs...)
+				mu.Unlock()
+				_ = json.NewEncoder(w).Encode([]map[string]any{
+					{
+						"Name": "Local Movies", "CollectionType": "movies", "ItemId": "lib-local", "Guid": "g-local",
+						"Locations": l1, "LibraryOptions": map[string]any{"EnableRealtimeMonitor": true},
+					},
+					{
+						"Name": "Fencerr Movies", "CollectionType": "movies", "ItemId": "lib-fencerr", "Guid": "g-fencerr",
+						"Locations": l2, "LibraryOptions": map[string]any{"EnableRealtimeMonitor": true},
+					},
+				})
+			case r.URL.Path == "/System/Configuration":
+				_, _ = w.Write([]byte(`{"LibraryMonitorDelaySeconds": 10}`))
+			case r.URL.Path == "/Environment/DirectoryContents":
+				switch r.URL.Query().Get("Path") {
+				case "/share/Plex":
+					_ = json.NewEncoder(w).Encode([]DirectoryEntry{
+						{Name: "Movies", Path: "/share/Plex/Movies", Type: "Directory"},
+					})
+				case "/share/Other":
+					_ = json.NewEncoder(w).Encode([]DirectoryEntry{
+						{Name: "Movies", Path: "/share/Other/Movies", Type: "Directory"},
+					})
+				case "/share/strm":
+					_ = json.NewEncoder(w).Encode([]DirectoryEntry{
+						{Name: "Movies", Path: "/share/strm/Movies", Type: "Directory"},
+						{Name: "Movie Shards", Path: "/share/strm/Movie Shards", Type: "Directory"},
+						{Name: probeFile, Path: "/share/strm/" + probeFile, Type: "File"},
+					})
+				case "/share/strm/Movie Shards":
+					_ = json.NewEncoder(w).Encode([]DirectoryEntry{
+						{Name: "00", Path: "/share/strm/Movie Shards/00", Type: "Directory"},
+						{Name: "01", Path: "/share/strm/Movie Shards/01", Type: "Directory"},
+						{Name: "02", Path: "/share/strm/Movie Shards/02", Type: "Directory"},
+						{Name: "03", Path: "/share/strm/Movie Shards/03", Type: "Directory"},
+					})
+				default:
+					http.Error(w, "not found", http.StatusNotFound)
+				}
+			case r.URL.Path == "/Library/VirtualFolders/Paths" && r.Method == http.MethodPost:
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				id, _ := body["Id"].(string)
+				p, _ := body["Path"].(string)
+				mu.Lock()
+				addedIDs = append(addedIDs, id)
+				addedPaths = append(addedPaths, p)
+				if id == "lib-local" {
+					localLocs = append(localLocs, p)
+				} else if id == "lib-fencerr" {
+					fencerrLocs = append(fencerrLocs, p)
+				}
+				mu.Unlock()
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				_ = json.NewEncoder(w).Encode(map[string]any{"TotalRecordCount": 0, "Items": []any{}})
+			}
+		}))
+		defer mockServer.Close()
+
+		client := NewClient(&models.Config{EmbyURL: mockServer.URL, EmbyAPIKey: "k"})
+		client.SetTestShardRetryDelays([]time.Duration{5 * time.Millisecond})
+		if err := client.DiscoverLibraries(ctx); err != nil {
+			t.Fatalf("DiscoverLibraries failed: %v", err)
+		}
+		added, err := client.EnsureShardLocationsWithProbe(ctx, "movie", shards, probeFile)
+		if err != nil || added != 4 {
+			t.Fatalf("EnsureShardLocationsWithProbe = added %d err=%v; want 4", added, err)
+		}
+		if client.GetLibraryID("movie") != "lib-fencerr" {
+			t.Fatalf("expected active movie library switched to lib-fencerr, got %q", client.GetLibraryID("movie"))
+		}
+		if gotRoot := client.GetItemEmbyRootPath("movie", "02"); gotRoot != "/share/strm/Movie Shards/02" {
+			t.Fatalf("expected Emby root path /share/strm/Movie Shards/02, got %q", gotRoot)
+		}
+		mu.Lock()
+		for i, id := range addedIDs {
+			if id != "lib-fencerr" || !strings.HasPrefix(addedPaths[i], "/share/strm/Movie Shards/") {
+				t.Fatalf("unexpected AddLibraryPath target id=%q path=%q", id, addedPaths[i])
+			}
+		}
+		if len(localLocs) != 1 {
+			t.Fatalf("did not expect Local Movies touched, locations=%v", localLocs)
+		}
+		mu.Unlock()
+	})
+
+	// Scenario 3: AddLibraryPath 404 retry fallback when DirectoryContents returns 403 Forbidden
+	t.Run("AddLibraryPath404RetryFallbackWhenProbeUnsupported", func(t *testing.T) {
+		var mu sync.Mutex
+		var addCallsFor00 atomic.Int32
+		movieLocs := []string{"/media/strm/Movies"}
+
+		mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.URL.Path == "/Library/VirtualFolders":
+				mu.Lock()
+				ml := append([]string(nil), movieLocs...)
+				mu.Unlock()
+				_ = json.NewEncoder(w).Encode([]map[string]any{{
+					"Name": "Movies", "CollectionType": "movies", "ItemId": "lib-m", "Guid": "g-m",
+					"Locations": ml, "LibraryOptions": map[string]any{"EnableRealtimeMonitor": true},
+				}})
+			case r.URL.Path == "/System/Configuration":
+				_, _ = w.Write([]byte(`{"LibraryMonitorDelaySeconds": 10}`))
+			case r.URL.Path == "/Environment/DirectoryContents":
+				http.Error(w, "Forbidden", http.StatusForbidden)
+			case r.URL.Path == "/Library/VirtualFolders/Paths" && r.Method == http.MethodPost:
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				p, _ := body["Path"].(string)
+				if strings.HasSuffix(p, "/00") && addCallsFor00.Add(1) < 3 {
+					http.Error(w, "The file '"+p+"' could not be found.", http.StatusNotFound)
+					return
+				}
+				mu.Lock()
+				movieLocs = append(movieLocs, p)
+				mu.Unlock()
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				_ = json.NewEncoder(w).Encode(map[string]any{"TotalRecordCount": 0, "Items": []any{}})
+			}
+		}))
+		defer mockServer.Close()
+
+		client := NewClient(&models.Config{EmbyURL: mockServer.URL, EmbyAPIKey: "k"})
+		client.SetTestShardRetryDelays([]time.Duration{5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond})
+		if err := client.DiscoverLibraries(ctx); err != nil {
+			t.Fatalf("DiscoverLibraries failed: %v", err)
+		}
+		added, err := client.EnsureShardLocationsWithProbe(ctx, "movie", shards, probeFile)
+		if err != nil || added != 4 {
+			t.Fatalf("EnsureShardLocationsWithProbe fallback retry = added %d err=%v; want 4", added, err)
+		}
+		if addCallsFor00.Load() != 3 {
+			t.Fatalf("expected 3 AddLibraryPath attempts on shard 00 before succeeding, got %d", addCallsFor00.Load())
+		}
+	})
+}

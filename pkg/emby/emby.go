@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -11,6 +12,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -43,6 +45,14 @@ type Client struct {
 	moviesRealtimeMonitor bool
 	moviesShardsReady     bool
 	discovered            bool
+
+	allMovieLibraries   []discoveredLibrary
+	allTVLibraries      []discoveredLibrary
+	verifiedMoviesLibID string
+	verifiedMoviesRoot  string
+	verifiedTVLibID     string
+	verifiedTVRoot      string
+	shardRetryDelays    []time.Duration
 
 	monitorDelaySeconds int
 	hasTestMonitorDelay bool
@@ -81,6 +91,37 @@ func (c *Client) SetTestTimings(pollInterval, rtmPickupGrace, stallWarnAfter tim
 	c.mu.Unlock()
 }
 
+// DirectoryEntry represents a filesystem entry returned by Emby's GET /Environment/DirectoryContents.
+type DirectoryEntry struct {
+	Name string `json:"Name"`
+	Path string `json:"Path"`
+	Type string `json:"Type"`
+}
+
+type discoveredLibrary struct {
+	ID              string
+	Name            string
+	GUID            string
+	Locations       []string
+	RealtimeMonitor bool
+}
+
+type httpStatusError struct {
+	Op         string
+	Path       string
+	StatusCode int
+	Body       string
+}
+
+func (e *httpStatusError) Error() string {
+	return fmt.Sprintf("%s(%q) returned status %d: %s", e.Op, e.Path, e.StatusCode, e.Body)
+}
+
+func isHTTPStatus(err error, code int) bool {
+	var se *httpStatusError
+	return errors.As(err, &se) && se.StatusCode == code
+}
+
 // SetTestMonitorDelay overrides the effective monitor delay used in pickup timeout calculations during tests.
 func (c *Client) SetTestMonitorDelay(delay time.Duration) {
 	if c == nil {
@@ -90,6 +131,30 @@ func (c *Client) SetTestMonitorDelay(delay time.Duration) {
 	c.hasTestMonitorDelay = true
 	c.testMonitorDelay = delay
 	c.mu.Unlock()
+}
+
+// SetTestShardRetryDelays overrides the NAS visibility / 404 retry backoff schedule during tests.
+func (c *Client) SetTestShardRetryDelays(delays []time.Duration) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.shardRetryDelays = append([]time.Duration(nil), delays...)
+	c.mu.Unlock()
+}
+
+func (c *Client) effectiveShardRetryDelays() []time.Duration {
+	c.mu.RLock()
+	custom := append([]time.Duration(nil), c.shardRetryDelays...)
+	pollInt := c.pollInterval
+	c.mu.RUnlock()
+	if len(custom) > 0 {
+		return custom
+	}
+	if pollInt > 0 {
+		return []time.Duration{5 * time.Millisecond, 5 * time.Millisecond}
+	}
+	return []time.Duration{2 * time.Second, 5 * time.Second, 10 * time.Second, 15 * time.Second}
 }
 
 func (c *Client) effectivePollInterval() time.Duration {
@@ -299,83 +364,167 @@ func pickPrimaryLibraryLocation(locations []string, itemType string) string {
 	return ""
 }
 
-func deriveMediaRoot(cfgEmbyMediaPath string, locations []string, itemType string) string {
+func candidateMediaRoots(cfgEmbyMediaPath string, locations []string, itemType string) []string {
 	if trimmed := strings.TrimSpace(cfgEmbyMediaPath); trimmed != "" {
-		return filepath.Clean(trimmed)
+		return []string{filepath.Clean(trimmed)}
 	}
 	wantLegacy := models.LegacyDirName(itemType)
 	wantShardedBase := models.ShardedBaseDirName(itemType)
-	for _, loc := range locations {
-		cleaned := filepath.Clean(loc)
-		if strings.EqualFold(filepath.Base(cleaned), wantLegacy) {
-			return filepath.Dir(cleaned)
-		}
-	}
+
+	var raw []string
+	// 1. Prioritize parents of existing shard folders (e.g., <root>/Movie Shards/00 -> <root>)
 	for _, loc := range locations {
 		cleaned := filepath.Clean(loc)
 		parent := filepath.Dir(cleaned)
 		if strings.EqualFold(filepath.Base(parent), wantShardedBase) {
-			return filepath.Dir(parent)
+			if r := filepath.Dir(parent); r != "" && r != "." {
+				raw = append(raw, r)
+			}
 		}
 	}
-	if len(locations) > 0 {
-		return filepath.Dir(filepath.Clean(locations[0]))
+	// 2. Parents of legacy Movies/ or TV Shows/ folders
+	for _, loc := range locations {
+		cleaned := filepath.Clean(loc)
+		if strings.EqualFold(filepath.Base(cleaned), wantLegacy) {
+			if r := filepath.Dir(cleaned); r != "" && r != "." {
+				raw = append(raw, r)
+			}
+		}
+	}
+	// 3. Parents of any remaining library locations
+	for _, loc := range locations {
+		cleaned := filepath.Clean(loc)
+		parent := filepath.Dir(cleaned)
+		if strings.EqualFold(filepath.Base(parent), wantShardedBase) || strings.EqualFold(filepath.Base(cleaned), wantLegacy) {
+			continue
+		}
+		if parent != "" && parent != "." {
+			raw = append(raw, parent)
+		}
+	}
+	return dedupeCleanPaths(raw)
+}
+
+func deriveMediaRoot(cfgEmbyMediaPath string, locations []string, itemType string) string {
+	roots := candidateMediaRoots(cfgEmbyMediaPath, locations, itemType)
+	if len(roots) > 0 {
+		return roots[0]
 	}
 	return ""
 }
 
+func pickActiveLibrary(libs []discoveredLibrary, verifiedID, preferredName string) (discoveredLibrary, bool) {
+	if len(libs) == 0 {
+		return discoveredLibrary{}, false
+	}
+	if preferredName != "" {
+		for _, lib := range libs {
+			if strings.EqualFold(lib.Name, preferredName) {
+				return lib, true
+			}
+		}
+	}
+	if verifiedID != "" {
+		for _, lib := range libs {
+			if lib.ID == verifiedID {
+				return lib, true
+			}
+		}
+	}
+	return libs[0], true
+}
+
+func (c *Client) selectVerifiedLibraryLocked(itemType string, lib discoveredLibrary, root string) {
+	cleanedRoot := filepath.Clean(root)
+	if itemType == "series" {
+		c.tvLibraryID = lib.ID
+		c.tvLibraryName = lib.Name
+		c.tvLibraryGUID = lib.GUID
+		c.tvLocations = append([]string(nil), lib.Locations...)
+		c.tvLibraryPath = pickPrimaryLibraryLocation(lib.Locations, "series")
+		c.tvMediaRoot = cleanedRoot
+		c.tvRealtimeMonitor = lib.RealtimeMonitor
+		c.verifiedTVLibID = lib.ID
+		c.verifiedTVRoot = cleanedRoot
+	} else {
+		c.moviesLibraryID = lib.ID
+		c.moviesLibraryName = lib.Name
+		c.moviesLibraryGUID = lib.GUID
+		c.moviesLocations = append([]string(nil), lib.Locations...)
+		c.moviesLibraryPath = pickPrimaryLibraryLocation(lib.Locations, "movie")
+		c.moviesMediaRoot = cleanedRoot
+		c.moviesRealtimeMonitor = lib.RealtimeMonitor
+		c.verifiedMoviesLibID = lib.ID
+		c.verifiedMoviesRoot = cleanedRoot
+	}
+}
+
 func (c *Client) applyVirtualFoldersLocked(virtualFolders []virtualFolderInfo, logDiscovery bool) {
-	seenTV := false
-	seenMovies := false
+	var movieLibs, tvLibs []discoveredLibrary
+	prefTV := ""
+	prefMovies := ""
+	mediaPathOverride := ""
+	if c.cfg != nil {
+		prefTV = strings.TrimSpace(c.cfg.EmbyTVLibrary)
+		prefMovies = strings.TrimSpace(c.cfg.EmbyMoviesLibrary)
+		mediaPathOverride = c.cfg.EmbyMediaPath
+	}
+
 	for _, folder := range virtualFolders {
 		locs := append([]string(nil), folder.Locations...)
-		primaryLoc := pickPrimaryLibraryLocation(locs, "movie")
+		dl := discoveredLibrary{
+			ID:              folder.ItemID,
+			Name:            folder.Name,
+			GUID:            folder.GUID,
+			Locations:       locs,
+			RealtimeMonitor: folder.LibraryOptions.EnableRealtimeMonitor,
+		}
+		if folder.CollectionType == "tvshows" || (prefTV != "" && strings.EqualFold(folder.Name, prefTV)) {
+			tvLibs = append(tvLibs, dl)
+		}
+		if folder.CollectionType == "movies" || (prefMovies != "" && strings.EqualFold(folder.Name, prefMovies)) {
+			movieLibs = append(movieLibs, dl)
+		}
+	}
 
-		isTV := folder.CollectionType == "tvshows"
-		if c.cfg != nil && c.cfg.EmbyTVLibrary != "" && strings.EqualFold(folder.Name, c.cfg.EmbyTVLibrary) {
-			isTV = true
-		}
-		if isTV && (!seenTV || (c.cfg != nil && c.cfg.EmbyTVLibrary != "" && strings.EqualFold(folder.Name, c.cfg.EmbyTVLibrary))) {
-			seenTV = true
-			primaryTV := pickPrimaryLibraryLocation(locs, "series")
-			c.tvLibraryID = folder.ItemID
-			c.tvLibraryName = folder.Name
-			c.tvLibraryGUID = folder.GUID
-			c.tvLocations = locs
-			c.tvLibraryPath = primaryTV
-			mediaPathOverride := ""
-			if c.cfg != nil {
-				mediaPathOverride = c.cfg.EmbyMediaPath
-			}
-			c.tvMediaRoot = deriveMediaRoot(mediaPathOverride, locs, "series")
-			c.tvRealtimeMonitor = folder.LibraryOptions.EnableRealtimeMonitor
-			if logDiscovery {
-				log.Printf("[Emby] Auto-discovered TV library %q (ID: %s, Mount: %q, Locations: %d, RealtimeMonitor: %v)",
-					folder.Name, folder.ItemID, primaryTV, len(locs), c.tvRealtimeMonitor)
-			}
-		}
+	c.allTVLibraries = tvLibs
+	c.allMovieLibraries = movieLibs
 
-		isMovies := folder.CollectionType == "movies"
-		if c.cfg != nil && c.cfg.EmbyMoviesLibrary != "" && strings.EqualFold(folder.Name, c.cfg.EmbyMoviesLibrary) {
-			isMovies = true
+	if tvLib, ok := pickActiveLibrary(tvLibs, c.verifiedTVLibID, prefTV); ok {
+		primaryTV := pickPrimaryLibraryLocation(tvLib.Locations, "series")
+		c.tvLibraryID = tvLib.ID
+		c.tvLibraryName = tvLib.Name
+		c.tvLibraryGUID = tvLib.GUID
+		c.tvLocations = append([]string(nil), tvLib.Locations...)
+		c.tvLibraryPath = primaryTV
+		if mediaPathOverride == "" && c.verifiedTVRoot != "" && tvLib.ID == c.verifiedTVLibID {
+			c.tvMediaRoot = c.verifiedTVRoot
+		} else {
+			c.tvMediaRoot = deriveMediaRoot(mediaPathOverride, tvLib.Locations, "series")
 		}
-		if isMovies && (!seenMovies || (c.cfg != nil && c.cfg.EmbyMoviesLibrary != "" && strings.EqualFold(folder.Name, c.cfg.EmbyMoviesLibrary))) {
-			seenMovies = true
-			c.moviesLibraryID = folder.ItemID
-			c.moviesLibraryName = folder.Name
-			c.moviesLibraryGUID = folder.GUID
-			c.moviesLocations = locs
-			c.moviesLibraryPath = primaryLoc
-			mediaPathOverride := ""
-			if c.cfg != nil {
-				mediaPathOverride = c.cfg.EmbyMediaPath
-			}
-			c.moviesMediaRoot = deriveMediaRoot(mediaPathOverride, locs, "movie")
-			c.moviesRealtimeMonitor = folder.LibraryOptions.EnableRealtimeMonitor
-			if logDiscovery {
-				log.Printf("[Emby] Auto-discovered Movies library %q (ID: %s, Mount: %q, Locations: %d, RealtimeMonitor: %v)",
-					folder.Name, folder.ItemID, primaryLoc, len(locs), c.moviesRealtimeMonitor)
-			}
+		c.tvRealtimeMonitor = tvLib.RealtimeMonitor
+		if logDiscovery {
+			log.Printf("[Emby] Auto-discovered TV library %q (ID: %s, Mount: %q, Locations: %d, RealtimeMonitor: %v)",
+				tvLib.Name, tvLib.ID, primaryTV, len(tvLib.Locations), c.tvRealtimeMonitor)
+		}
+	}
+
+	if mvLib, ok := pickActiveLibrary(movieLibs, c.verifiedMoviesLibID, prefMovies); ok {
+		primaryLoc := pickPrimaryLibraryLocation(mvLib.Locations, "movie")
+		c.moviesLibraryID = mvLib.ID
+		c.moviesLibraryName = mvLib.Name
+		c.moviesLibraryGUID = mvLib.GUID
+		c.moviesLocations = append([]string(nil), mvLib.Locations...)
+		c.moviesLibraryPath = primaryLoc
+		if mediaPathOverride == "" && c.verifiedMoviesRoot != "" && mvLib.ID == c.verifiedMoviesLibID {
+			c.moviesMediaRoot = c.verifiedMoviesRoot
+		} else {
+			c.moviesMediaRoot = deriveMediaRoot(mediaPathOverride, mvLib.Locations, "movie")
+		}
+		c.moviesRealtimeMonitor = mvLib.RealtimeMonitor
+		if logDiscovery {
+			log.Printf("[Emby] Auto-discovered Movies library %q (ID: %s, Mount: %q, Locations: %d, RealtimeMonitor: %v)",
+				mvLib.Name, mvLib.ID, primaryLoc, len(mvLib.Locations), c.moviesRealtimeMonitor)
 		}
 	}
 }
@@ -828,9 +977,92 @@ func (c *Client) AddLibraryPath(ctx context.Context, itemType, path string) erro
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		errSnippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return fmt.Errorf("AddLibraryPath(%q) returned status %d: %s", cleanedPath, resp.StatusCode, strings.TrimSpace(string(errSnippet)))
+		return &httpStatusError{
+			Op:         "AddLibraryPath",
+			Path:       cleanedPath,
+			StatusCode: resp.StatusCode,
+			Body:       strings.TrimSpace(string(errSnippet)),
+		}
 	}
 	return nil
+}
+
+// GetDirectoryContents queries Emby's GET /Environment/DirectoryContents endpoint to inspect
+// directory/file visibility from Emby's own host/container perspective.
+func (c *Client) GetDirectoryContents(ctx context.Context, dirPath string, includeFiles, includeDirs bool) (entries []DirectoryEntry, statusCode int, supported bool, err error) {
+	if !c.IsConfigured() {
+		return nil, 0, false, nil
+	}
+	cleaned := strings.TrimSpace(dirPath)
+	if cleaned == "" {
+		return nil, 0, false, fmt.Errorf("empty directory path")
+	}
+	reqURL := fmt.Sprintf("%s/Environment/DirectoryContents?Path=%s&IncludeFiles=%s&IncludeDirectories=%s",
+		strings.TrimRight(c.cfg.EmbyURL, "/"),
+		url.QueryEscape(cleaned),
+		strconv.FormatBool(includeFiles),
+		strconv.FormatBool(includeDirs),
+	)
+	req, err := c.newRequest(ctx, http.MethodGet, reqURL, nil)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, 0, false, fmt.Errorf("DirectoryContents(%q) request failed: %w", cleaned, err)
+	}
+	defer resp.Body.Close()
+
+	switch resp.StatusCode {
+	case http.StatusOK:
+		body, rErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		if rErr != nil {
+			return nil, resp.StatusCode, true, fmt.Errorf("DirectoryContents(%q) read failed: %w", cleaned, rErr)
+		}
+		trimmed := bytes.TrimSpace(body)
+		if len(trimmed) == 0 || trimmed[0] != '[' {
+			return nil, resp.StatusCode, false, nil
+		}
+		if uErr := json.Unmarshal(trimmed, &entries); uErr != nil {
+			return nil, resp.StatusCode, true, fmt.Errorf("DirectoryContents(%q) decode failed: %w", cleaned, uErr)
+		}
+		return entries, resp.StatusCode, true, nil
+	case http.StatusNotFound:
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return nil, resp.StatusCode, true, nil
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusMethodNotAllowed, http.StatusNotImplemented:
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return nil, resp.StatusCode, false, nil
+	default:
+		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return nil, resp.StatusCode, true, fmt.Errorf("DirectoryContents(%q) returned status %d: %s", cleaned, resp.StatusCode, strings.TrimSpace(string(snippet)))
+	}
+}
+
+func (c *Client) addLibraryPathWithRetry(ctx context.Context, itemType, path string) error {
+	err := c.AddLibraryPath(ctx, itemType, path)
+	if err == nil || !isHTTPStatus(err, http.StatusNotFound) {
+		return err
+	}
+	delays := c.effectiveShardRetryDelays()
+	for i, delay := range delays {
+		log.Printf("[Shard] Emby returned 404 for %q (possible NAS cache lag); retrying (%d/%d) in %s...",
+			path, i+1, len(delays), delay)
+		if delay > 0 {
+			t := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return ctx.Err()
+			case <-t.C:
+			}
+		}
+		err = c.AddLibraryPath(ctx, itemType, path)
+		if err == nil || !isHTTPStatus(err, http.StatusNotFound) {
+			return err
+		}
+	}
+	return err
 }
 
 // RemoveLibraryPath removes a media location from the discovered TV or Movies library via
@@ -881,6 +1113,125 @@ func (c *Client) RemoveLibraryPath(ctx context.Context, itemType, path string) e
 // EnsureShardLocations ensures every shard folder for itemType is registered as a Location
 // on its Emby VirtualFolder (with RefreshLibrary=false).
 func (c *Client) EnsureShardLocations(ctx context.Context, itemType string, shardNames []string) (int, error) {
+	return c.EnsureShardLocationsWithProbe(ctx, itemType, shardNames, "")
+}
+
+type shardProbeCandidate struct {
+	lib  discoveredLibrary
+	root string
+}
+
+func uniqueCandidateRoots(cands []shardProbeCandidate) []string {
+	raw := make([]string, 0, len(cands))
+	for _, cand := range cands {
+		raw = append(raw, cand.root)
+	}
+	return dedupeCleanPaths(raw)
+}
+
+func computeMissingShardPaths(mediaRoot, itemType string, shardNames, existing []string) (expected, missing []string) {
+	existingSet := make(map[string]bool, len(existing))
+	for _, loc := range existing {
+		existingSet[filepath.Clean(loc)] = true
+	}
+	expected = make([]string, 0, len(shardNames))
+	for _, sh := range shardNames {
+		p := filepath.Clean(models.ItemRootDir(mediaRoot, itemType, sh))
+		expected = append(expected, p)
+		if !existingSet[p] {
+			missing = append(missing, p)
+		}
+	}
+	return expected, missing
+}
+
+func (c *Client) buildShardProbeCandidatesLocked(itemType string) (initialLibID, initialRoot string, candidates []shardProbeCandidate) {
+	var libs []discoveredLibrary
+	prefName := ""
+	cfgMediaPath := ""
+	if c.cfg != nil {
+		cfgMediaPath = strings.TrimSpace(c.cfg.EmbyMediaPath)
+	}
+	if itemType == "series" {
+		initialLibID = c.tvLibraryID
+		initialRoot = c.tvMediaRoot
+		libs = append(libs, c.allTVLibraries...)
+		if len(libs) == 0 && c.tvLibraryID != "" {
+			libs = append(libs, discoveredLibrary{
+				ID:              c.tvLibraryID,
+				Name:            c.tvLibraryName,
+				GUID:            c.tvLibraryGUID,
+				Locations:       append([]string(nil), c.tvLocations...),
+				RealtimeMonitor: c.tvRealtimeMonitor,
+			})
+		}
+		if c.cfg != nil {
+			prefName = strings.TrimSpace(c.cfg.EmbyTVLibrary)
+		}
+	} else {
+		initialLibID = c.moviesLibraryID
+		initialRoot = c.moviesMediaRoot
+		libs = append(libs, c.allMovieLibraries...)
+		if len(libs) == 0 && c.moviesLibraryID != "" {
+			libs = append(libs, discoveredLibrary{
+				ID:              c.moviesLibraryID,
+				Name:            c.moviesLibraryName,
+				GUID:            c.moviesLibraryGUID,
+				Locations:       append([]string(nil), c.moviesLocations...),
+				RealtimeMonitor: c.moviesRealtimeMonitor,
+			})
+		}
+		if c.cfg != nil {
+			prefName = strings.TrimSpace(c.cfg.EmbyMoviesLibrary)
+		}
+	}
+
+	var filtered []discoveredLibrary
+	if prefName != "" {
+		for _, lib := range libs {
+			if strings.EqualFold(lib.Name, prefName) {
+				filtered = append(filtered, lib)
+			}
+		}
+	}
+	if len(filtered) == 0 {
+		filtered = libs
+	}
+
+	ordered := make([]discoveredLibrary, 0, len(filtered))
+	for _, lib := range filtered {
+		if lib.ID == initialLibID {
+			ordered = append(ordered, lib)
+		}
+	}
+	for _, lib := range filtered {
+		if lib.ID != initialLibID {
+			ordered = append(ordered, lib)
+		}
+	}
+
+	seen := make(map[string]bool)
+	for _, lib := range ordered {
+		roots := candidateMediaRoots(cfgMediaPath, lib.Locations, itemType)
+		if len(roots) == 0 && initialRoot != "" && lib.ID == initialLibID {
+			roots = []string{filepath.Clean(initialRoot)}
+		}
+		for _, r := range roots {
+			key := lib.ID + "\x00" + filepath.Clean(r)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			candidates = append(candidates, shardProbeCandidate{lib: lib, root: filepath.Clean(r)})
+		}
+	}
+	return initialLibID, initialRoot, candidates
+}
+
+// EnsureShardLocationsWithProbe verifies Emby library & NAS folder visibility via /Environment/DirectoryContents
+// (matching an optional ephemeral probeFilename created in Fencerr's OUTPUT_DIR alongside the shard folders) with
+// backoff retries before registering missing shard Locations via POST /Library/VirtualFolders/Paths (RefreshLibrary=false).
+func (c *Client) EnsureShardLocationsWithProbe(ctx context.Context, itemType string, shardNames []string, probeFilename string) (int, error) {
 	if !c.IsConfigured() || len(shardNames) == 0 {
 		return 0, nil
 	}
@@ -902,30 +1253,166 @@ func (c *Client) EnsureShardLocations(ctx context.Context, itemType string, shar
 	if c.cfg != nil && strings.TrimSpace(c.cfg.EmbyMediaPath) != "" {
 		mediaRoot = filepath.Clean(c.cfg.EmbyMediaPath)
 	}
+	initialLibID, initialRoot, candidates := c.buildShardProbeCandidatesLocked(itemType)
+	c.mu.RUnlock()
+
+	// Fast path: all shard paths already registered on currently selected library.
+	if mediaRoot != "" {
+		if _, missing := computeMissingShardPaths(mediaRoot, itemType, shardNames, existing); len(missing) == 0 {
+			c.mu.Lock()
+			if itemType == "series" {
+				c.tvShardsReady = true
+			} else {
+				c.moviesShardsReady = true
+			}
+			c.mu.Unlock()
+			return 0, nil
+		}
+	}
+
+	if len(candidates) == 0 {
+		return 0, fmt.Errorf("could not determine Emby media root for %s library (set EMBY_MEDIA_PATH)", itemType)
+	}
+
+	delays := c.effectiveShardRetryDelays()
+	anySupported := false
+	matched := false
+	shardBaseDir := models.ShardedBaseDirName(itemType)
+	firstShard := shardNames[0]
+	lastShard := shardNames[len(shardNames)-1]
+	var lastDiag []string
+
+	for attempt := 0; attempt <= len(delays); attempt++ {
+		if attempt > 0 {
+			delay := delays[attempt-1]
+			if delay > 0 {
+				t := time.NewTimer(delay)
+				select {
+				case <-ctx.Done():
+					t.Stop()
+					return 0, ctx.Err()
+				case <-t.C:
+				}
+			}
+		}
+
+		var diagParts []string
+		unsupportedBreak := false
+		for _, cand := range candidates {
+			entries, status, supported, err := c.GetDirectoryContents(ctx, cand.root, probeFilename != "", true)
+			if err != nil {
+				if ctx.Err() != nil {
+					return 0, ctx.Err()
+				}
+				diagParts = append(diagParts, fmt.Sprintf("%s [%s]: %v", cand.root, cand.lib.Name, err))
+				continue
+			}
+			if !supported {
+				unsupportedBreak = true
+				break
+			}
+			anySupported = true
+			if status != http.StatusOK {
+				diagParts = append(diagParts, fmt.Sprintf("%s [%s] (HTTP %d)", cand.root, cand.lib.Name, status))
+				continue
+			}
+
+			probeOK := probeFilename == ""
+			shardDirOK := false
+			for _, ent := range entries {
+				if probeFilename != "" && ent.Name == probeFilename {
+					probeOK = true
+				}
+				if ent.Name == shardBaseDir && (ent.Type == "" || strings.EqualFold(ent.Type, "Directory")) {
+					shardDirOK = true
+				}
+			}
+			if !probeOK || !shardDirOK {
+				diagParts = append(diagParts, fmt.Sprintf("%s [%s] (probe=%v, shardDir=%v)", cand.root, cand.lib.Name, probeOK, shardDirOK))
+				continue
+			}
+
+			subDir := filepath.Join(cand.root, shardBaseDir)
+			subEntries, subStatus, subSup, subErr := c.GetDirectoryContents(ctx, subDir, false, true)
+			if subErr != nil {
+				if ctx.Err() != nil {
+					return 0, ctx.Err()
+				}
+				diagParts = append(diagParts, fmt.Sprintf("%s [%s]: %v", subDir, cand.lib.Name, subErr))
+				continue
+			}
+			if subSup {
+				if subStatus != http.StatusOK {
+					diagParts = append(diagParts, fmt.Sprintf("%s [%s] (HTTP %d)", subDir, cand.lib.Name, subStatus))
+					continue
+				}
+				hasFirst, hasLast := false, false
+				for _, ent := range subEntries {
+					if ent.Type != "" && !strings.EqualFold(ent.Type, "Directory") {
+						continue
+					}
+					if ent.Name == firstShard {
+						hasFirst = true
+					}
+					if ent.Name == lastShard {
+						hasLast = true
+					}
+				}
+				if !hasFirst || !hasLast {
+					diagParts = append(diagParts, fmt.Sprintf("%s [%s] (firstShard=%v, lastShard=%v)", subDir, cand.lib.Name, hasFirst, hasLast))
+					continue
+				}
+			}
+
+			c.mu.Lock()
+			c.selectVerifiedLibraryLocked(itemType, cand.lib, cand.root)
+			c.mu.Unlock()
+			if cand.lib.ID != initialLibID || filepath.Clean(cand.root) != filepath.Clean(initialRoot) || attempt > 0 {
+				log.Printf("[Shard] Verified Emby %s library %q (ID: %s) sees shard folders under %q (attempt %d).",
+					itemType, cand.lib.Name, cand.lib.ID, cand.root, attempt+1)
+			}
+			matched = true
+			break
+		}
+
+		lastDiag = diagParts
+		if unsupportedBreak || matched {
+			break
+		}
+		if attempt < len(delays) {
+			log.Printf("[Shard] Emby did not yet see %s/%s under %v (possible NAS cache lag); retrying visibility probe (%d/%d) in %s...",
+				shardBaseDir, firstShard, uniqueCandidateRoots(candidates), attempt+1, len(delays), delays[attempt])
+		}
+	}
+
+	if anySupported && !matched {
+		return 0, fmt.Errorf("Emby did not see Fencerr shard folder %q under checked library root(s) %v after %d attempt(s) (%s) — ensure Emby mounts the same parent directory as Fencerr OUTPUT_DIR or set EMBY_MEDIA_PATH / EMBY_MOVIES_LIBRARY / EMBY_TV_LIBRARY",
+			shardBaseDir, uniqueCandidateRoots(candidates), len(delays)+1, strings.Join(lastDiag, "; "))
+	}
+
+	c.mu.RLock()
+	existing = nil
+	if itemType == "series" {
+		existing = append(existing, c.tvLocations...)
+		mediaRoot = c.tvMediaRoot
+	} else {
+		existing = append(existing, c.moviesLocations...)
+		mediaRoot = c.moviesMediaRoot
+	}
+	if c.cfg != nil && strings.TrimSpace(c.cfg.EmbyMediaPath) != "" {
+		mediaRoot = filepath.Clean(c.cfg.EmbyMediaPath)
+	}
 	c.mu.RUnlock()
 
 	if mediaRoot == "" {
 		return 0, fmt.Errorf("could not determine Emby media root for %s library (set EMBY_MEDIA_PATH)", itemType)
 	}
 
-	existingSet := make(map[string]bool, len(existing))
-	for _, loc := range existing {
-		existingSet[filepath.Clean(loc)] = true
-	}
-
-	expected := make([]string, 0, len(shardNames))
-	var missing []string
-	for _, sh := range shardNames {
-		p := filepath.Clean(models.ItemRootDir(mediaRoot, itemType, sh))
-		expected = append(expected, p)
-		if !existingSet[p] {
-			missing = append(missing, p)
-		}
-	}
+	expected, missing := computeMissingShardPaths(mediaRoot, itemType, shardNames, existing)
 
 	added := 0
 	for _, p := range missing {
-		if err := c.AddLibraryPath(ctx, itemType, p); err != nil {
+		if err := c.addLibraryPathWithRetry(ctx, itemType, p); err != nil {
 			return added, err
 		}
 		added++

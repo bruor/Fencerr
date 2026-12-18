@@ -1669,6 +1669,24 @@ func TestInitializeShardingAutoPersistAndFallback(t *testing.T) {
 	}))
 	defer mockEmby.Close()
 
+	// 0. SHARD_COUNT=auto without Emby API configured stays disabled and does not persist active_shard_count
+	cfgNoEmby := &models.Config{
+		OutputDir:          tempDir,
+		URL:                "http://fencerr:8080",
+		ShardCount:         models.ShardCountAuto,
+		ShardMigrateWindow: models.DefaultShardMigrateWindow,
+	}
+	s0 := NewSyncer(cfgNoEmby, nil, database)
+	s0.SetTestInotifyReader(func() (int, bool) { return 512, true })
+	ctx := context.Background()
+	s0.InitializeSharding(ctx)
+	if s0.EffectiveShardCount() != 0 || s0.IsShardingEnabledFor("movie") || s0.IsShardingEnabledFor("series") {
+		t.Fatalf("expected SHARD_COUNT=auto disabled without Emby API, got count=%d", s0.EffectiveShardCount())
+	}
+	if _, ok, _ := database.GetSchemaMeta("active_shard_count"); ok {
+		t.Fatalf("did not expect active_shard_count persisted when SHARD_COUNT=auto skipped for unconfigured Emby")
+	}
+
 	// 1. Auto with 128 inotify instances -> resolves & persists 16 shards, and Emby rejection safely falls back to legacy
 	failAdd.Store(true)
 	cfg1 := &models.Config{
@@ -1681,7 +1699,7 @@ func TestInitializeShardingAutoPersistAndFallback(t *testing.T) {
 	}
 	s1 := NewSyncer(cfg1, nil, database)
 	s1.SetTestInotifyReader(func() (int, bool) { return 128, true })
-	ctx := context.Background()
+	s1.EmbyClient().SetTestShardRetryDelays([]time.Duration{5 * time.Millisecond, 5 * time.Millisecond})
 	_ = s1.EmbyClient().DiscoverLibraries(ctx)
 	s1.InitializeSharding(ctx)
 
@@ -1696,6 +1714,7 @@ func TestInitializeShardingAutoPersistAndFallback(t *testing.T) {
 	failAdd.Store(false)
 	s2 := NewSyncer(cfg1, nil, database)
 	s2.SetTestInotifyReader(func() (int, bool) { return 512, true })
+	s2.EmbyClient().SetTestShardRetryDelays([]time.Duration{5 * time.Millisecond, 5 * time.Millisecond})
 	_ = s2.EmbyClient().DiscoverLibraries(ctx)
 	s2.InitializeSharding(ctx)
 	if s2.EffectiveShardCount() != 16 || !s2.IsShardingEnabledFor("movie") || !s2.IsShardingEnabledFor("series") {

@@ -90,6 +90,7 @@ func (s *Syncer) InitializeSharding(ctx context.Context) {
 	}
 
 	maxInst, hasInotify := s.readInotifyMaxUserInstances()
+	embyConfigured := s.embyClient != nil && s.embyClient.IsConfigured()
 
 	persistedCount := 0
 	hasPersisted := false
@@ -112,18 +113,24 @@ func (s *Syncer) InitializeSharding(ctx context.Context) {
 			log.Println("[Shard] Library sharding disabled via SHARD_COUNT=0.")
 		}
 	case cfgShardCount == models.ShardCountAuto:
-		modeLabel = "auto"
-		if hasPersisted {
-			resolvedCount = persistedCount
-			rec := models.RecommendShardCountForInotify(maxInst, hasInotify)
-			if hasInotify && rec > persistedCount {
-				log.Printf("[Shard] Notice: Persisted shard count is %d; host fs.inotify.max_user_instances=%d supports %d shards (set SHARD_COUNT=%d to expand).",
-					persistedCount, maxInst, rec, rec)
-			}
+		if !embyConfigured {
+			resolvedCount = 0
+			modeLabel = "disabled"
+			log.Println("[Shard] SHARD_COUNT=auto requires EMBY_URL and EMBY_API_KEY to auto-register shard folders; keeping legacy flat roots (set SHARD_COUNT=16/32/64 explicitly for manual sharding).")
 		} else {
-			resolvedCount = models.RecommendShardCountForInotify(maxInst, hasInotify)
-			if s.database != nil {
-				_ = s.database.SetSchemaMeta(activeShardCountMetaKey, strconv.Itoa(resolvedCount))
+			modeLabel = "auto"
+			if hasPersisted {
+				resolvedCount = persistedCount
+				rec := models.RecommendShardCountForInotify(maxInst, hasInotify)
+				if hasInotify && rec > persistedCount {
+					log.Printf("[Shard] Notice: Persisted shard count is %d; host fs.inotify.max_user_instances=%d supports %d shards (set SHARD_COUNT=%d to expand).",
+						persistedCount, maxInst, rec, rec)
+				}
+			} else {
+				resolvedCount = models.RecommendShardCountForInotify(maxInst, hasInotify)
+				if s.database != nil {
+					_ = s.database.SetSchemaMeta(activeShardCountMetaKey, strconv.Itoa(resolvedCount))
+				}
 			}
 		}
 	case models.IsValidShardCount(cfgShardCount):
@@ -152,34 +159,65 @@ func (s *Syncer) InitializeSharding(ctx context.Context) {
 	tvReady := false
 	if resolvedCount > 0 && outputDir != "" {
 		shardNames := models.ShardNames(resolvedCount)
+		movieDirsOK := true
 		for _, sh := range shardNames {
-			_ = os.MkdirAll(models.ItemRootDir(outputDir, "movie", sh), 0777)
-			_ = os.MkdirAll(models.ItemRootDir(outputDir, "series", sh), 0777)
+			dir := models.ItemRootDir(outputDir, "movie", sh)
+			if mkErr := os.MkdirAll(dir, 0777); mkErr != nil {
+				log.Printf("[Shard] Warning: Failed to create movie shard directory %q: %v. Keeping Movies on legacy root.", dir, mkErr)
+				movieDirsOK = false
+				break
+			}
+		}
+		tvDirsOK := true
+		for _, sh := range shardNames {
+			dir := models.ItemRootDir(outputDir, "series", sh)
+			if mkErr := os.MkdirAll(dir, 0777); mkErr != nil {
+				log.Printf("[Shard] Warning: Failed to create TV shard directory %q: %v. Keeping TV Shows on legacy root.", dir, mkErr)
+				tvDirsOK = false
+				break
+			}
 		}
 
-		if s.embyClient != nil && s.embyClient.IsConfigured() {
-			if added, mErr := s.embyClient.EnsureShardLocations(ctx, "movie", shardNames); mErr != nil {
-				log.Printf("[Shard] Warning: Failed to register Movie Shards in Emby (ensure Emby mounts parent %s rather than only Movies/: %v). Keeping Movies on legacy root.",
-					outputDir, mErr)
-			} else {
-				movieReady = true
-				if added > 0 {
-					log.Printf("[Shard] Auto-registered %d Movie Shards location(s) on Emby Movies library (RefreshLibrary=false).", added)
+		if embyConfigured {
+			var probeName string
+			if movieDirsOK || tvDirsOK {
+				candidateName := fmt.Sprintf("fencerr_shard_probe_%d.tmp", time.Now().UnixNano())
+				candidatePath := filepath.Join(outputDir, candidateName)
+				if pf, pErr := os.OpenFile(candidatePath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0666); pErr != nil {
+					log.Printf("[Shard] Warning: Could not create temporary shard probe file %q: %v", candidatePath, pErr)
+				} else {
+					_ = pf.Close()
+					probeName = candidateName
+					defer os.Remove(candidatePath)
 				}
 			}
 
-			if added, tErr := s.embyClient.EnsureShardLocations(ctx, "series", shardNames); tErr != nil {
-				log.Printf("[Shard] Warning: Failed to register TV Shards in Emby (ensure Emby mounts parent %s rather than only TV Shows/: %v). Keeping TV Shows on legacy root.",
-					outputDir, tErr)
-			} else {
-				tvReady = true
-				if added > 0 {
-					log.Printf("[Shard] Auto-registered %d TV Shards location(s) on Emby TV library (RefreshLibrary=false).", added)
+			if movieDirsOK {
+				if added, mErr := s.embyClient.EnsureShardLocationsWithProbe(ctx, "movie", shardNames, probeName); mErr != nil {
+					log.Printf("[Shard] Warning: Failed to register Movie Shards in Emby (ensure Emby mounts parent %s rather than only Movies/, or set EMBY_MEDIA_PATH / EMBY_MOVIES_LIBRARY: %v). Keeping Movies on legacy root.",
+						outputDir, mErr)
+				} else {
+					movieReady = true
+					if added > 0 {
+						log.Printf("[Shard] Auto-registered %d Movie Shards location(s) on Emby Movies library (RefreshLibrary=false).", added)
+					}
+				}
+			}
+
+			if tvDirsOK {
+				if added, tErr := s.embyClient.EnsureShardLocationsWithProbe(ctx, "series", shardNames, probeName); tErr != nil {
+					log.Printf("[Shard] Warning: Failed to register TV Shards in Emby (ensure Emby mounts parent %s rather than only TV Shows/, or set EMBY_MEDIA_PATH / EMBY_TV_LIBRARY: %v). Keeping TV Shows on legacy root.",
+						outputDir, tErr)
+				} else {
+					tvReady = true
+					if added > 0 {
+						log.Printf("[Shard] Auto-registered %d TV Shards location(s) on Emby TV library (RefreshLibrary=false).", added)
+					}
 				}
 			}
 		} else {
-			movieReady = true
-			tvReady = true
+			movieReady = movieDirsOK
+			tvReady = tvDirsOK
 		}
 
 		if s.database != nil {
