@@ -1382,3 +1382,184 @@ func TestEnsureShardLocationsNASBackoffAndMultiLibraryProbe(t *testing.T) {
 		}
 	})
 }
+
+func TestShardFolderIDCacheTriggerAndCrossLibraryRTMPause(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("FolderIDCacheAndLazyPathLookup", func(t *testing.T) {
+		var m00Refreshes, m01Refreshes, t02Refreshes, libRootRefreshes, pathLookupCalls atomic.Int32
+
+		mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.URL.Path == "/Library/VirtualFolders":
+				_ = json.NewEncoder(w).Encode([]map[string]any{
+					{
+						"Name": "Movies", "CollectionType": "movies", "ItemId": "45715",
+						"Locations":      []string{"/media/strm/Movies", "/media/strm/Movie Shards/00", "/media/strm/Movie Shards/01"},
+						"LibraryOptions": map[string]any{"EnableRealtimeMonitor": false},
+					},
+					{
+						"Name": "TV shows", "CollectionType": "tvshows", "ItemId": "70525",
+						"Locations":      []string{"/media/strm/TV Shows", "/media/strm/TV Shards/02"},
+						"LibraryOptions": map[string]any{"EnableRealtimeMonitor": false},
+					},
+				})
+			case r.URL.Path == "/System/Configuration":
+				_, _ = w.Write([]byte(`{"LibraryMonitorDelaySeconds": 10}`))
+			case r.URL.Path == "/Items" && r.URL.Query().Get("ParentId") == "1":
+				// Intentionally omit Movie Shards/01 to exercise lazy GET /Items?Path=... lookup
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"Items": []map[string]any{
+						{"Id": "fld-m-leg", "Path": "/media/strm/Movies", "Type": "Folder"},
+						{"Id": "fld-m00", "Path": "/media/strm/Movie Shards/00", "Type": "Folder"},
+						{"Id": "fld-t-leg", "Path": "/media/strm/TV Shows", "Type": "Folder"},
+						{"Id": "fld-t02", "Path": "/media/strm/TV Shards/02", "Type": "Folder"},
+						{"Id": "fld-other", "Path": "/other/folder", "Type": "Folder"},
+					},
+				})
+			case r.URL.Path == "/Items" && r.URL.Query().Get("Path") == "/media/strm/Movie Shards/01":
+				pathLookupCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"Items": []map[string]any{
+						{"Id": "fld-m01", "Path": "/media/strm/Movie Shards/01", "Type": "Folder"},
+					},
+				})
+			case r.URL.Path == "/Items/fld-m00/Refresh":
+				m00Refreshes.Add(1)
+				w.WriteHeader(http.StatusNoContent)
+			case r.URL.Path == "/Items/fld-m01/Refresh":
+				m01Refreshes.Add(1)
+				w.WriteHeader(http.StatusNoContent)
+			case r.URL.Path == "/Items/fld-t02/Refresh":
+				t02Refreshes.Add(1)
+				w.WriteHeader(http.StatusNoContent)
+			case r.URL.Path == "/Items/45715/Refresh" || r.URL.Path == "/Items/70525/Refresh":
+				libRootRefreshes.Add(1)
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				_ = json.NewEncoder(w).Encode(map[string]any{"TotalRecordCount": 0, "Items": []any{}})
+			}
+		}))
+		defer mockServer.Close()
+
+		client := NewClient(&models.Config{EmbyURL: mockServer.URL, EmbyAPIKey: "k"})
+		if err := client.DiscoverLibraries(ctx); err != nil {
+			t.Fatalf("DiscoverLibraries failed: %v", err)
+		}
+
+		if id := client.GetShardFolderID(ctx, "movie", "00"); id != "fld-m00" {
+			t.Fatalf("GetShardFolderID(movie, 00) = %q; want fld-m00", id)
+		}
+		if err := client.TriggerShardRefresh(ctx, "movie", "00"); err != nil {
+			t.Fatal(err)
+		}
+		if err := client.TriggerShardRefresh(ctx, "series", "02"); err != nil {
+			t.Fatal(err)
+		}
+		if err := client.TriggerShardRefresh(ctx, "movie", "01"); err != nil {
+			t.Fatal(err)
+		}
+		if err := client.TriggerShardRefresh(ctx, "movie", "01"); err != nil {
+			t.Fatal(err)
+		}
+		if pathLookupCalls.Load() != 1 {
+			t.Fatalf("expected lazy /Items?Path= called once then cached, got %d", pathLookupCalls.Load())
+		}
+		if m00Refreshes.Load() != 1 || m01Refreshes.Load() != 2 || t02Refreshes.Load() != 1 || libRootRefreshes.Load() != 0 {
+			t.Fatalf("expected shard-only refreshes (m00=%d m01=%d t02=%d libRoots=%d)",
+				m00Refreshes.Load(), m01Refreshes.Load(), t02Refreshes.Load(), libRootRefreshes.Load())
+		}
+	})
+
+	t.Run("CrossLibraryPauseAndShardTargetedFallback", func(t *testing.T) {
+		var rtmEnabled atomic.Bool
+		var moviesActive atomic.Bool
+		var tvSampleReady atomic.Bool
+		var shard02RefreshCalls, tvRootRefreshCalls atomic.Int32
+
+		mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.URL.Path == "/Library/VirtualFolders":
+				var mProg any
+				if moviesActive.Load() {
+					mProg = 55.0
+				}
+				_ = json.NewEncoder(w).Encode([]map[string]any{
+					{
+						"Name": "Movies", "CollectionType": "movies", "ItemId": "45715",
+						"Locations":       []string{"/media/strm/Movies"},
+						"LibraryOptions":  map[string]any{"EnableRealtimeMonitor": rtmEnabled.Load()},
+						"RefreshProgress": mProg,
+					},
+					{
+						"Name": "TV shows", "CollectionType": "tvshows", "ItemId": "70525",
+						"Locations":      []string{"/media/strm/TV Shows", "/media/strm/TV Shards/02"},
+						"LibraryOptions": map[string]any{"EnableRealtimeMonitor": rtmEnabled.Load()},
+					},
+				})
+			case r.URL.Path == "/System/Configuration":
+				_, _ = w.Write([]byte(`{"LibraryMonitorDelaySeconds": 10}`))
+			case r.URL.Path == "/ScheduledTasks":
+				_ = json.NewEncoder(w).Encode([]map[string]any{{"Key": "RefreshLibrary", "State": "Idle"}})
+			case r.URL.Path == "/Items" && r.URL.Query().Get("ParentId") == "1":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"Items": []map[string]any{
+						{"Id": "fld-t02", "Path": "/media/strm/TV Shards/02", "Type": "Folder"},
+					},
+				})
+			case r.URL.Path == "/Items/fld-t02/Refresh":
+				shard02RefreshCalls.Add(1)
+				tvSampleReady.Store(true)
+				w.WriteHeader(http.StatusNoContent)
+			case r.URL.Path == "/Items/70525/Refresh":
+				tvRootRefreshCalls.Add(1)
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				_ = json.NewEncoder(w).Encode(map[string]any{"TotalRecordCount": 10, "Items": []any{}})
+			}
+		}))
+		defer mockServer.Close()
+
+		// 1. Movies scanning pauses TV RTM pickup deadline (> 35ms) until Movies finishes, preventing premature fallback
+		rtmEnabled.Store(true)
+		moviesActive.Store(true)
+		tvSampleReady.Store(false)
+		client := NewClient(&models.Config{EmbyURL: mockServer.URL, EmbyAPIKey: "k"})
+		client.SetTestTimings(10*time.Millisecond, 35*time.Millisecond, 500*time.Millisecond)
+		client.SetTestMonitorDelay(0)
+		_ = client.DiscoverLibraries(ctx)
+
+		go func() {
+			time.Sleep(70 * time.Millisecond)
+			moviesActive.Store(false)
+			time.Sleep(10 * time.Millisecond)
+			tvSampleReady.Store(true)
+		}()
+
+		sampleFn := func(context.Context) bool { return tvSampleReady.Load() }
+		res1 := client.WaitForLibraryBatchSyncForShard(ctx, "series", "02", 10, 0, sampleFn, nil)
+		if !res1.UsedRealtime || res1.FallbackScan || !res1.Verified || shard02RefreshCalls.Load() != 0 {
+			t.Fatalf("expected cross-library pause to avoid premature fallback, got res=%+v shardCalls=%d", res1, shard02RefreshCalls.Load())
+		}
+
+		// 2. Silent RTM with Movies idle falls back strictly to shard Folder fld-t02 (never library 70525)
+		tvSampleReady.Store(false)
+		res2 := client.WaitForLibraryBatchSyncForShard(ctx, "series", "02", 10, 0, sampleFn, nil)
+		if !res2.FallbackScan || !res2.Verified || shard02RefreshCalls.Load() != 1 || tvRootRefreshCalls.Load() != 0 {
+			t.Fatalf("expected RTM fallback to hit fld-t02 only, got res=%+v shardCalls=%d rootCalls=%d",
+				res2, shard02RefreshCalls.Load(), tvRootRefreshCalls.Load())
+		}
+
+		// 3. RTM OFF targets fld-t02 directly
+		rtmEnabled.Store(false)
+		tvSampleReady.Store(false)
+		_ = client.DiscoverLibraries(ctx)
+		res3 := client.WaitForLibraryBatchSyncForShard(ctx, "series", "02", 10, 0, sampleFn, nil)
+		if res3.UsedRealtime || !res3.Verified || shard02RefreshCalls.Load() != 2 || tvRootRefreshCalls.Load() != 0 {
+			t.Fatalf("expected RTM-OFF direct call to hit fld-t02 only, got res=%+v shardCalls=%d rootCalls=%d",
+				res3, shard02RefreshCalls.Load(), tvRootRefreshCalls.Load())
+		}
+	})
+}

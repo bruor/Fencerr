@@ -45,6 +45,7 @@ type Client struct {
 	moviesRealtimeMonitor bool
 	moviesShardsReady     bool
 	discovered            bool
+	locationFolderIDs     map[string]string
 
 	allMovieLibraries   []discoveredLibrary
 	allTVLibraries      []discoveredLibrary
@@ -563,6 +564,7 @@ func (c *Client) DiscoverLibraries(ctx context.Context) error {
 	}
 	_, _ = c.GetLibraryItemCount(ctx, "movie")
 	_, _ = c.GetLibraryItemCount(ctx, "series")
+	_ = c.RefreshLocationFolderIDs(ctx)
 
 	log.Printf("[Emby] Adaptive ingestion configured (Movies: %s, TV: %s, LibraryMonitorDelay: %ds)",
 		moviesMode, tvMode, int(c.GetMonitorDelay().Seconds()))
@@ -715,6 +717,155 @@ func (c *Client) TriggerLibraryRefresh(ctx context.Context, itemType string) err
 		return c.ScanItemByID(ctx, libID)
 	}
 	return c.TriggerGlobalRefresh(ctx)
+}
+
+// RefreshLocationFolderIDs queries Emby for top-level location Folder ItemIds matching known
+// movie and series library roots (legacy + shard subfolders) and caches them by cleaned path.
+func (c *Client) RefreshLocationFolderIDs(ctx context.Context) error {
+	if !c.IsConfigured() {
+		return nil
+	}
+	knownPaths := make(map[string]bool)
+	for _, p := range c.GetAllLibraryPaths("movie") {
+		if cleaned := filepath.Clean(strings.TrimSpace(p)); cleaned != "" && cleaned != "." {
+			knownPaths[cleaned] = true
+		}
+	}
+	for _, p := range c.GetAllLibraryPaths("series") {
+		if cleaned := filepath.Clean(strings.TrimSpace(p)); cleaned != "" && cleaned != "." {
+			knownPaths[cleaned] = true
+		}
+	}
+	if len(knownPaths) == 0 {
+		return nil
+	}
+
+	reqURL := fmt.Sprintf("%s/Items?ParentId=1&Fields=Path&Limit=500", strings.TrimRight(c.cfg.EmbyURL, "/"))
+	req, err := c.newRequest(ctx, http.MethodGet, reqURL, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("Emby /Items?ParentId=1 returned status %d", resp.StatusCode)
+	}
+
+	var res struct {
+		Items []struct {
+			ID   string `json:"Id"`
+			Path string `json:"Path"`
+			Type string `json:"Type"`
+		} `json:"Items"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+		return err
+	}
+
+	c.mu.Lock()
+	if c.locationFolderIDs == nil {
+		c.locationFolderIDs = make(map[string]string)
+	}
+	for _, it := range res.Items {
+		if it.ID == "" || strings.TrimSpace(it.Path) == "" {
+			continue
+		}
+		if it.Type != "" && !strings.EqualFold(it.Type, "Folder") {
+			continue
+		}
+		cleaned := filepath.Clean(it.Path)
+		if knownPaths[cleaned] {
+			c.locationFolderIDs[cleaned] = it.ID
+		}
+	}
+	c.mu.Unlock()
+	return nil
+}
+
+// GetShardFolderID resolves Emby's Folder ItemId for the given itemType and shard ("00" or "" for legacy),
+// consulting the in-memory cache first and falling back to a targeted GET /Items?Path=... query.
+func (c *Client) GetShardFolderID(ctx context.Context, itemType, shard string) string {
+	if !c.IsConfigured() {
+		return ""
+	}
+	targetPath := strings.TrimSpace(c.GetItemEmbyRootPath(itemType, shard))
+	if targetPath == "" {
+		return ""
+	}
+	cleaned := filepath.Clean(targetPath)
+
+	c.mu.RLock()
+	if c.locationFolderIDs != nil {
+		if cachedID := c.locationFolderIDs[cleaned]; cachedID != "" {
+			c.mu.RUnlock()
+			return cachedID
+		}
+	}
+	c.mu.RUnlock()
+
+	reqURL := fmt.Sprintf("%s/Items?Path=%s&Fields=Path&Limit=5",
+		strings.TrimRight(c.cfg.EmbyURL, "/"),
+		url.QueryEscape(cleaned),
+	)
+	req, err := c.newRequest(ctx, http.MethodGet, reqURL, nil)
+	if err != nil {
+		return ""
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil || resp == nil {
+		return ""
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return ""
+	}
+
+	var res struct {
+		Items []struct {
+			ID   string `json:"Id"`
+			Path string `json:"Path"`
+			Type string `json:"Type"`
+		} `json:"Items"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+		return ""
+	}
+
+	for _, it := range res.Items {
+		if it.ID == "" || strings.TrimSpace(it.Path) == "" {
+			continue
+		}
+		if it.Type != "" && !strings.EqualFold(it.Type, "Folder") {
+			continue
+		}
+		if filepath.Clean(it.Path) == cleaned {
+			c.mu.Lock()
+			if c.locationFolderIDs == nil {
+				c.locationFolderIDs = make(map[string]string)
+			}
+			c.locationFolderIDs[cleaned] = it.ID
+			c.mu.Unlock()
+			return it.ID
+		}
+	}
+	return ""
+}
+
+// TriggerShardRefresh starts a targeted Default-mode scan on the exact shard/location Folder ItemId
+// when known, falling back to TriggerLibraryRefresh only if no Folder ItemId is available.
+func (c *Client) TriggerShardRefresh(ctx context.Context, itemType, shard string) error {
+	if !c.IsConfigured() {
+		return nil
+	}
+	if folderID := c.GetShardFolderID(ctx, itemType, shard); folderID != "" {
+		return c.ScanItemByID(ctx, folderID)
+	}
+	return c.TriggerLibraryRefresh(ctx, itemType)
 }
 
 func (c *Client) matchVirtualFolder(vf virtualFolderInfo, itemType string) bool {
@@ -1442,6 +1593,7 @@ func (c *Client) EnsureShardLocationsWithProbe(ctx context.Context, itemType str
 				return added, fmt.Errorf("Emby did not retain shard location %q after registration", exp)
 			}
 		}
+		_ = c.RefreshLocationFolderIDs(ctx)
 	}
 
 	c.mu.Lock()
@@ -2451,6 +2603,22 @@ func (c *Client) WaitForLibraryBatchSync(
 	sampleCheckFn func(context.Context) bool,
 	isVIPActive func() bool,
 ) BatchSyncResult {
+	return c.WaitForLibraryBatchSyncForShard(ctx, itemType, "", beforeCount, expectedNew, sampleCheckFn, isVIPActive)
+}
+
+// WaitForLibraryBatchSyncForShard adapts batch synchronization for a specific shard or legacy root,
+// pausing RTM pickup timeouts while another Emby library is actively scanning, targeting only the
+// affected shard/location Folder ItemId when triggering explicit or fallback refreshes, and allowing
+// a short multi-poll settle grace after shard refreshes.
+func (c *Client) WaitForLibraryBatchSyncForShard(
+	ctx context.Context,
+	itemType string,
+	shard string,
+	beforeCount int,
+	expectedNew int,
+	sampleCheckFn func(context.Context) bool,
+	isVIPActive func() bool,
+) BatchSyncResult {
 	res := BatchSyncResult{BeforeCount: beforeCount}
 	if !c.IsConfigured() {
 		res.Verified = true
@@ -2481,6 +2649,11 @@ func (c *Client) WaitForLibraryBatchSync(
 		monitorDelay := c.effectiveMonitorDelay()
 		pickupWindow := monitorDelay + c.effectiveRTMPickupGrace()
 		pickupDeadline := time.Now().Add(pickupWindow)
+		crossLibWaitTotal := time.Duration(0)
+		maxCrossLibWait := 15 * time.Minute
+		if pollInterval < 500*time.Millisecond {
+			maxCrossLibWait = 20 * pollInterval
+		}
 		pollNum := 0
 
 		for {
@@ -2527,11 +2700,25 @@ func (c *Client) WaitForLibraryBatchSync(
 				}
 			}
 
+			if _, otherType, _, anyActive := c.GetAnyLibraryRefreshProgress(ctx); anyActive && otherType != itemType && crossLibWaitTotal < maxCrossLibWait {
+				ext := pollInterval
+				if crossLibWaitTotal+ext > maxCrossLibWait {
+					ext = maxCrossLibWait - crossLibWaitTotal
+				}
+				pickupDeadline = pickupDeadline.Add(ext)
+				crossLibWaitTotal += ext
+			}
+
 			if time.Now().After(pickupDeadline) {
-				log.Printf("[Emby] Real-Time Monitoring did not pick up %s batch within %s (possible network mount or inotify watch limit); falling back to targeted library refresh...",
-					itemType, pickupWindow.Round(time.Second))
+				if strings.TrimSpace(shard) != "" {
+					log.Printf("[Emby] Real-Time Monitoring did not pick up %s shard %s batch within %s (possible network mount or inotify watch limit); falling back to targeted shard refresh...",
+						itemType, strings.TrimSpace(shard), pickupWindow.Round(time.Second))
+				} else {
+					log.Printf("[Emby] Real-Time Monitoring did not pick up %s batch within %s (possible network mount or inotify watch limit); falling back to targeted library refresh...",
+						itemType, pickupWindow.Round(time.Second))
+				}
 				res.FallbackScan = true
-				_ = c.TriggerLibraryRefresh(ctx, itemType)
+				_ = c.TriggerShardRefresh(ctx, itemType, shard)
 				settle := 2 * time.Second
 				if 2*pollInterval < settle {
 					settle = 2 * pollInterval
@@ -2551,7 +2738,7 @@ func (c *Client) WaitForLibraryBatchSync(
 		}
 	} else {
 		res.UsedRealtime = false
-		_ = c.TriggerLibraryRefresh(ctx, itemType)
+		_ = c.TriggerShardRefresh(ctx, itemType, shard)
 		settle := 2 * time.Second
 		if 2*pollInterval < settle {
 			settle = 2 * pollInterval
@@ -2569,6 +2756,11 @@ func (c *Client) WaitForLibraryBatchSync(
 	stalledLogged := false
 	stallWarnAfter := c.effectiveStallWarnAfter()
 	initialIdleChecks := 0
+	usedFallbackOrDirect := res.FallbackScan || !res.UsedRealtime
+	maxIdleChecks := 1
+	if usedFallbackOrDirect {
+		maxIdleChecks = 3
+	}
 
 	for {
 		if ctx.Err() != nil {
@@ -2613,7 +2805,26 @@ func (c *Client) WaitForLibraryBatchSync(
 				stalledLogged = true
 			}
 		} else {
-			if sawScan || initialIdleChecks >= 1 {
+			if sawScan {
+				break
+			}
+			if expectedNew > 0 && beforeCount >= 0 {
+				if after, err := c.GetLibraryItemCount(ctx, itemType); err == nil && after >= beforeCount+expectedNew {
+					res.AfterCount = after
+					res.HasAfterCount = true
+					res.Verified = true
+					break
+				}
+			}
+			if sampleCheckFn != nil && sampleCheckFn(ctx) {
+				if after, err := c.GetLibraryItemCount(ctx, itemType); err == nil {
+					res.AfterCount = after
+					res.HasAfterCount = true
+				}
+				res.Verified = true
+				break
+			}
+			if initialIdleChecks >= maxIdleChecks {
 				break
 			}
 			initialIdleChecks++
@@ -2630,9 +2841,11 @@ func (c *Client) WaitForLibraryBatchSync(
 	}
 	res.Duration = time.Since(scanStart)
 
-	if after, err := c.GetLibraryItemCount(ctx, itemType); err == nil {
-		res.AfterCount = after
-		res.HasAfterCount = true
+	if !res.HasAfterCount {
+		if after, err := c.GetLibraryItemCount(ctx, itemType); err == nil {
+			res.AfterCount = after
+			res.HasAfterCount = true
+		}
 	}
 	if expectedNew <= 0 ||
 		(beforeCount >= 0 && res.HasAfterCount && res.AfterCount > beforeCount) ||

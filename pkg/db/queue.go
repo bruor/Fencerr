@@ -45,6 +45,15 @@ func (d *DB) PopNextTask(preferredType string) (*models.QueueItem, error) {
 // PopNextTaskForBatch retrieves and claims the next pending task, optionally anchored to a single
 // (lockedType, lockedShard) so each batch writes only one Emby library root or shard.
 func (d *DB) PopNextTaskForBatch(preferredType, lockedType, lockedShard string, shardLocked bool) (*models.QueueItem, error) {
+	return d.PopNextTaskForBatchMode(preferredType, lockedType, lockedShard, shardLocked, false)
+}
+
+// PopNextTaskForBatchMode retrieves and claims the next pending task, optionally anchored to a
+// single (lockedType, lockedShard). When lockedIsDrip is false, an anchored batch coalesces all
+// non-VIP, non-drip actions (reconcile, update_episodes, adds, delete) within that shard; when
+// lockedIsDrip is true, it drains only PriorityAutoActivate tasks within that shard while yielding
+// to any higher-priority work.
+func (d *DB) PopNextTaskForBatchMode(preferredType, lockedType, lockedShard string, shardLocked, lockedIsDrip bool) (*models.QueueItem, error) {
 	nowTime := time.Now().UTC()
 	now := formatDBTime(nowTime)
 
@@ -64,21 +73,36 @@ func (d *DB) PopNextTaskForBatch(preferredType, lockedType, lockedShard string, 
 
 	// 2. When anchored to an active shard batch, pull strictly from the locked (item_type, shard)
 	if item == nil && shardLocked && lockedType != "" {
-		item, err = d.scanQueueRow(d.conn.QueryRow(`
-			SELECT `+cols+`
-			FROM sync_queue
-			WHERE status = 'pending'
-			  AND priority = (SELECT MAX(priority) FROM sync_queue WHERE status = 'pending')
-			  AND item_type = ?
-			  AND shard = ?
-			ORDER BY sort_key DESC, id ASC
-			LIMIT 1
-		`, lockedType, lockedShard))
+		if !lockedIsDrip {
+			item, err = d.scanQueueRow(d.conn.QueryRow(`
+				SELECT `+cols+`
+				FROM sync_queue
+				WHERE status = 'pending'
+				  AND item_type = ?
+				  AND shard = ?
+				  AND priority >= ?
+				  AND priority < ?
+				ORDER BY priority DESC, sort_key DESC, id ASC
+				LIMIT 1
+			`, lockedType, lockedShard, models.PriorityBatch, models.PriorityVIP))
+		} else {
+			item, err = d.scanQueueRow(d.conn.QueryRow(`
+				SELECT `+cols+`
+				FROM sync_queue
+				WHERE status = 'pending'
+				  AND item_type = ?
+				  AND shard = ?
+				  AND priority = ?
+				  AND (SELECT MAX(priority) FROM sync_queue WHERE status = 'pending') = ?
+				ORDER BY sort_key DESC, id ASC
+				LIMIT 1
+			`, lockedType, lockedShard, models.PriorityAutoActivate, models.PriorityAutoActivate))
+		}
 		if err != nil && err != sql.ErrNoRows {
 			return nil, err
 		}
 		if item == nil {
-			// Anchor shard drained for this tier; let caller flush current batch before switching shards/types
+			// Anchor shard drained for this mode/tier; let caller flush current batch before switching shards/types
 			return nil, nil
 		}
 	}
@@ -125,7 +149,7 @@ func (d *DB) PopNextTaskForBatch(preferredType, lockedType, lockedShard string, 
 		return nil, uErr
 	}
 	if ra, _ := res.RowsAffected(); ra == 0 {
-		return d.PopNextTaskForBatch(preferredType, lockedType, lockedShard, shardLocked)
+		return d.PopNextTaskForBatchMode(preferredType, lockedType, lockedShard, shardLocked, lockedIsDrip)
 	}
 
 	item.Status = "in_progress"

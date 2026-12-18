@@ -249,7 +249,7 @@ func (s *Syncer) TriggerTargetedEmbySeriesRefresh(ctx context.Context, seriesID 
 	}
 
 	if !s.embyClient.HasRealtimeMonitor("series") {
-		_ = s.embyClient.TriggerLibraryRefresh(ctx, "series")
+		_ = s.embyClient.TriggerShardRefresh(ctx, "series", shard)
 	}
 }
 
@@ -400,7 +400,15 @@ func (s *Syncer) EnqueueDripBatch(ctx context.Context) int {
 	}
 
 	order := s.cfg.EffectiveAutoActivateOrder()
-	candidates, err := s.database.GetDripActivationCandidates(order, batchLimit)
+	var anchorShard string
+	var candidates []*db.SeriesState
+	var shardingTV bool
+	if s.IsShardingEnabledFor("series") {
+		shardingTV = true
+		anchorShard, candidates, err = s.database.GetDripActivationCandidatesSingleShard(order, batchLimit)
+	} else {
+		candidates, err = s.database.GetDripActivationCandidates(order, batchLimit)
+	}
 	if err != nil || len(candidates) == 0 {
 		return 0
 	}
@@ -436,8 +444,16 @@ func (s *Syncer) EnqueueDripBatch(ctx context.Context) int {
 		if orderLabel == "" {
 			orderLabel = "provider"
 		}
-		log.Printf("[Drip] Enqueued %d series for gradual auto-activation (order: %s, daily usage: %d/%d).",
-			enqueued, orderLabel, usedToday, s.cfg.AutoActivateDailyLimit)
+		shardInfo := ""
+		if shardingTV {
+			label := anchorShard
+			if label == "" {
+				label = "legacy"
+			}
+			shardInfo = fmt.Sprintf(", shard: %s", label)
+		}
+		log.Printf("[Drip] Enqueued %d series for gradual auto-activation (order: %s%s, daily usage: %d/%d).",
+			enqueued, orderLabel, shardInfo, usedToday, s.cfg.AutoActivateDailyLimit)
 	}
 	return enqueued
 }

@@ -151,6 +151,7 @@ func (d *DB) initAndMigrateSchema() error {
 	CREATE INDEX IF NOT EXISTS idx_sync_queue_poll ON sync_queue(status, priority DESC, sort_key DESC, id ASC);
 	CREATE INDEX IF NOT EXISTS idx_sync_queue_type_poll ON sync_queue(status, priority DESC, item_type, sort_key DESC, id ASC);
 	CREATE INDEX IF NOT EXISTS idx_sync_queue_shard_poll ON sync_queue(status, priority DESC, item_type, shard, sort_key DESC, id ASC);
+	CREATE INDEX IF NOT EXISTS idx_sync_queue_item_shard_poll ON sync_queue(status, item_type, shard, priority DESC, sort_key DESC, id ASC);
 	CREATE INDEX IF NOT EXISTS idx_activation_audit_time ON activation_audit(source, activated_at);
 	`
 	if _, err := d.conn.Exec(indexes); err != nil {

@@ -566,17 +566,14 @@ func (s *Syncer) detectDisappearedMovies(passStart time.Time, seenIDs map[int]bo
 
 	now := time.Now()
 	for _, m := range missing {
+		if err := s.database.MarkMovieDeleted(m.MovieID, now); err != nil {
+			continue
+		}
 		if s.cfg.RetentionGraceDays <= 0 {
-			if m.FolderName != "" {
-				_ = os.RemoveAll(models.ItemFolderDir(s.cfg.OutputDir, "movie", m.Shard, m.FolderName))
+			if qErr := s.database.EnqueueTaskWithSortKeyAndShard("movie", m.MovieID, "delete", models.PriorityBatch, 0, m.Shard); qErr == nil {
+				log.Printf("[Stager] Queued disappeared movie %q (ID %d) for per-shard deletion (grace=0).", m.Title, m.MovieID)
 			}
-			if m.LegacyPath != "" && !filepath.IsAbs(m.LegacyPath) {
-				_ = os.RemoveAll(filepath.Join(s.cfg.OutputDir, m.LegacyPath))
-			}
-			_ = s.database.DeleteMovieWithCleanup(m.MovieID)
-			log.Printf("[Stager] Pruned disappeared movie %q (ID %d) immediately (grace=0).", m.Title, m.MovieID)
 		} else {
-			_ = s.database.MarkMovieDeleted(m.MovieID, now)
 			log.Printf("[Stager] Disappeared movie %q (ID %d) marked soft-deleted (%d-day grace).", m.Title, m.MovieID, s.cfg.RetentionGraceDays)
 		}
 	}
@@ -605,17 +602,14 @@ func (s *Syncer) detectDisappearedSeries(passStart time.Time, seenIDs map[int]bo
 
 	now := time.Now()
 	for _, srs := range missing {
+		if err := s.database.MarkSeriesDeleted(srs.SeriesID, now); err != nil {
+			continue
+		}
 		if s.cfg.RetentionGraceDays <= 0 {
-			if srs.FolderName != "" {
-				_ = os.RemoveAll(models.ItemFolderDir(s.cfg.OutputDir, "series", srs.Shard, srs.FolderName))
+			if qErr := s.database.EnqueueTaskWithSortKeyAndShard("series", srs.SeriesID, "delete", models.PriorityBatch, 0, srs.Shard); qErr == nil {
+				log.Printf("[Stager] Queued disappeared series %q (ID %d) for per-shard deletion (grace=0).", srs.Title, srs.SeriesID)
 			}
-			if srs.LegacyPath != "" && !filepath.IsAbs(srs.LegacyPath) {
-				_ = os.RemoveAll(filepath.Join(s.cfg.OutputDir, srs.LegacyPath))
-			}
-			_ = s.database.DeleteSeriesWithCleanup(srs.SeriesID)
-			log.Printf("[Stager] Pruned disappeared series %q (ID %d) immediately (grace=0).", srs.Title, srs.SeriesID)
 		} else {
-			_ = s.database.MarkSeriesDeleted(srs.SeriesID, now)
 			log.Printf("[Stager] Disappeared series %q (ID %d) marked soft-deleted (%d-day grace).", srs.Title, srs.SeriesID, s.cfg.RetentionGraceDays)
 		}
 	}

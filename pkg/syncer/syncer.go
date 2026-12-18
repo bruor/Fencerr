@@ -354,13 +354,13 @@ func (s *Syncer) RunOnce(ctx context.Context, dryRun bool, limit int) error {
 		if limit > 0 && processedNew >= limit {
 			break
 		}
-		task, err := s.database.PopNextTaskForBatch(batch.popPreference(preferredType), batch.itemType, batch.shard, batch.shardLocked)
+		task, err := s.database.PopNextTaskForBatchMode(batch.popPreference(preferredType), batch.itemType, batch.shard, batch.shardLocked, batch.isDrip)
 		if err != nil {
 			return fmt.Errorf("queue pop failed: %w", err)
 		}
 		if task == nil {
 			if !batch.isEmpty() {
-				wasFileBatch := batch.pass1Count > 0 || batch.episodeCount > 0
+				wasFileBatch := batch.hasDiskWork()
 				batch.flush(ctx, s, &preferredType, &lastMaintenanceFlush, wasFileBatch)
 				continue
 			}
@@ -373,7 +373,7 @@ func (s *Syncer) RunOnce(ctx context.Context, dryRun bool, limit int) error {
 		}
 
 		batch.maybeSnapshotBeforeCount(ctx, s.embyClient, task)
-		pErr, summary := s.processQueueTask(ctx, task)
+		pErr, summary := s.processQueueTaskInBatch(ctx, task, batch.episodeCount, epBatchLimit)
 		if pErr != nil {
 			log.Printf("[Queue] Task %d failed (%s %d: %s): %v", task.ID, task.ItemType, task.ItemID, task.Action, pErr)
 			_ = s.database.MarkTaskFailed(task.ID, pErr.Error())

@@ -832,14 +832,7 @@ func (d *DB) GetSeriesDueForFallbackRefresh(maxAge time.Duration, limit int) ([]
 	return ids, rows.Err()
 }
 
-// GetDripActivationCandidates returns up to limit unactivated, non-deleted series eligible
-// for background activation (excluding series queued or in backoff), ordered by orderMode.
-func (d *DB) GetDripActivationCandidates(orderMode string, limit int) ([]*SeriesState, error) {
-	if limit <= 0 {
-		return nil, nil
-	}
-	nowStr := formatDBTime(time.Now())
-
+func buildDripOrderClause(orderMode string) string {
 	tokens := models.ParseAutoActivateOrder(orderMode)
 	var clauses []string
 	for _, tok := range tokens {
@@ -855,17 +848,25 @@ func (d *DB) GetDripActivationCandidates(orderMode string, limit int) ([]*Series
 		}
 	}
 
-	var orderClause string
 	if len(clauses) == 0 {
-		orderClause = "series_id ASC"
-	} else {
-		if tokens[0] == "alphabetical" {
-			clauses = append(clauses, "series_id ASC")
-		} else {
-			clauses = append(clauses, "series_id DESC")
-		}
-		orderClause = strings.Join(clauses, ", ")
+		return "series_id ASC"
 	}
+	if tokens[0] == "alphabetical" {
+		clauses = append(clauses, "series_id ASC")
+	} else {
+		clauses = append(clauses, "series_id DESC")
+	}
+	return strings.Join(clauses, ", ")
+}
+
+// GetDripActivationCandidates returns up to limit unactivated, non-deleted series eligible
+// for background activation (excluding series queued or in backoff), ordered by orderMode.
+func (d *DB) GetDripActivationCandidates(orderMode string, limit int) ([]*SeriesState, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	nowStr := formatDBTime(time.Now())
+	orderClause := buildDripOrderClause(orderMode)
 
 	query := fmt.Sprintf(`
 		SELECT %s FROM series_state
@@ -894,6 +895,68 @@ func (d *DB) GetDripActivationCandidates(orderMode string, limit int) ([]*Series
 		}
 	}
 	return out, rows.Err()
+}
+
+// GetDripActivationCandidatesSingleShard anchors on the highest-ranked eligible unactivated series'
+// shard and returns up to limit eligible candidates strictly within that single shard.
+func (d *DB) GetDripActivationCandidatesSingleShard(orderMode string, limit int) (string, []*SeriesState, error) {
+	if limit <= 0 {
+		return "", nil, nil
+	}
+	nowStr := formatDBTime(time.Now())
+	orderClause := buildDripOrderClause(orderMode)
+
+	anchorQuery := fmt.Sprintf(`
+		SELECT shard FROM series_state
+		WHERE is_activated = 0
+		  AND deleted_at IS NULL
+		  AND (activation_retry_after IS NULL OR activation_retry_after <= ?)
+		  AND NOT EXISTS (
+			  SELECT 1 FROM sync_queue sq
+			  WHERE sq.item_type = 'series' AND sq.item_id = series_state.series_id
+			    AND sq.action = 'activate' AND sq.status IN ('pending', 'in_progress')
+		  )
+		ORDER BY %s
+		LIMIT 1;
+	`, orderClause)
+
+	var anchorShard string
+	err := d.conn.QueryRow(anchorQuery, nowStr).Scan(&anchorShard)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return "", nil, nil
+		}
+		return "", nil, err
+	}
+
+	query := fmt.Sprintf(`
+		SELECT %s FROM series_state
+		WHERE is_activated = 0
+		  AND deleted_at IS NULL
+		  AND shard = ?
+		  AND (activation_retry_after IS NULL OR activation_retry_after <= ?)
+		  AND NOT EXISTS (
+			  SELECT 1 FROM sync_queue sq
+			  WHERE sq.item_type = 'series' AND sq.item_id = series_state.series_id
+			    AND sq.action = 'activate' AND sq.status IN ('pending', 'in_progress')
+		  )
+		ORDER BY %s
+		LIMIT ?;
+	`, seriesSelectColumns, orderClause)
+
+	rows, err := d.conn.Query(query, anchorShard, nowStr, limit)
+	if err != nil {
+		return "", nil, err
+	}
+	defer rows.Close()
+
+	var out []*SeriesState
+	for rows.Next() {
+		if s, sErr := d.scanSeriesRow(rows); sErr == nil && s != nil {
+			out = append(out, s)
+		}
+	}
+	return anchorShard, out, rows.Err()
 }
 
 // RecordActivationAudit logs a series activation event and prunes entries older than 7 days.

@@ -2,6 +2,7 @@ package db
 
 import (
 	"database/sql"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -823,8 +824,8 @@ func TestV2ShardingSchemaMigrationAndMeta(t *testing.T) {
 		plan.WriteByte('\n')
 	}
 	rows.Close()
-	if !strings.Contains(plan.String(), "idx_sync_queue_shard_poll") || strings.Contains(strings.ToUpper(plan.String()), "TEMP B-TREE") {
-		t.Fatalf("expected idx_sync_queue_shard_poll without TEMP B-TREE, got:\n%s", plan.String())
+	if (!strings.Contains(plan.String(), "idx_sync_queue_shard_poll") && !strings.Contains(plan.String(), "idx_sync_queue_item_shard_poll")) || strings.Contains(strings.ToUpper(plan.String()), "TEMP B-TREE") {
+		t.Fatalf("expected idx_sync_queue_shard_poll or idx_sync_queue_item_shard_poll without TEMP B-TREE, got:\n%s", plan.String())
 	}
 }
 
@@ -932,5 +933,118 @@ func TestAnchorFirstShardQueueUpsertsBackfillAndReshardQueries(t *testing.T) {
 	stats2, _ := database.GetShardStats()
 	if stats2.PendingCleanupMovies != 0 {
 		t.Fatalf("expected PendingCleanupMovies=0 after Clear, got %+v", stats2)
+	}
+}
+
+func TestCrossTierShardCoalescingAndSingleShardDripCandidates(t *testing.T) {
+	database, err := Open(filepath.Join(t.TempDir(), "fencerr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	// 1. Verify EXPLAIN QUERY PLAN for cross-tier anchored shard poll uses idx_sync_queue_item_shard_poll without TEMP B-TREE
+	rows, err := database.conn.Query(`EXPLAIN QUERY PLAN
+		SELECT id, item_type, item_id, action, priority, sort_key, shard, status, attempts, last_error, created_at, updated_at
+		FROM sync_queue
+		WHERE status = 'pending'
+		  AND item_type = 'series'
+		  AND shard = '03'
+		  AND priority >= 10
+		  AND priority < 100
+		ORDER BY priority DESC, sort_key DESC, id ASC
+		LIMIT 1`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plan strings.Builder
+	for rows.Next() {
+		var a, b, c int
+		var d string
+		_ = rows.Scan(&a, &b, &c, &d)
+		plan.WriteString(d)
+		plan.WriteByte('\n')
+	}
+	rows.Close()
+	if !strings.Contains(plan.String(), "idx_sync_queue_item_shard_poll") || strings.Contains(strings.ToUpper(plan.String()), "TEMP B-TREE") {
+		t.Fatalf("expected idx_sync_queue_item_shard_poll without TEMP B-TREE, got:\n%s", plan.String())
+	}
+
+	// 2. Cross-tier shard coalescing in PopNextTaskForBatchMode (excludes drip=5, yields to VIP=100)
+	_ = database.EnqueueTaskWithSortKeyAndShard("series", 10, "reconcile_series", models.PriorityReconcile, 100, "02")
+	_ = database.EnqueueTaskWithSortKeyAndShard("series", 11, "update_episodes", models.PriorityAiring, 200, "02")
+	_ = database.EnqueueTaskWithSortKeyAndShard("series", 12, "write_series_shell", models.PriorityBatch, 900, "02")
+	_ = database.EnqueueTaskWithSortKeyAndShard("series", 13, "delete", models.PriorityBatch, 0, "02")
+	_ = database.EnqueueTaskWithSortKeyAndShard("series", 14, "activate", models.PriorityAutoActivate, 999, "02")
+	_ = database.EnqueueTaskWithSortKeyAndShard("series", 20, "reconcile_series", models.PriorityReconcile, 50, "07")
+	_ = database.EnqueueTaskWithSortKeyAndShard("series", 99, "activate", models.PriorityVIP, 0, "08")
+
+	// VIP preempts even when anchored to shard 02
+	tVIP, err := database.PopNextTaskForBatchMode("series", "series", "02", true, false)
+	if err != nil || tVIP == nil || tVIP.ItemID != 99 || tVIP.Priority != models.PriorityVIP {
+		t.Fatalf("expected VIP task 99, got %+v err=%v", tVIP, err)
+	}
+	_ = database.MarkTaskComplete(tVIP.ID)
+
+	// Drain all non-VIP, non-drip tasks in shard 02 across priority tiers before flushing
+	var gotIDs []int
+	t1, _ := database.PopNextTaskForBatchMode("series", "", "", false, false)
+	if t1 == nil || t1.ItemID != 10 || t1.Shard != "02" {
+		t.Fatalf("expected reconcile_series 10 in shard 02, got %+v", t1)
+	}
+	gotIDs = append(gotIDs, t1.ItemID)
+	for {
+		nxt, nErr := database.PopNextTaskForBatchMode("series", "series", "02", true, false)
+		if nErr != nil {
+			t.Fatal(nErr)
+		}
+		if nxt == nil {
+			break
+		}
+		gotIDs = append(gotIDs, nxt.ItemID)
+		_ = database.MarkTaskComplete(nxt.ID)
+	}
+	_ = database.MarkTaskComplete(t1.ID)
+
+	wantIDs := []int{10, 11, 12, 13}
+	if fmt.Sprint(gotIDs) != fmt.Sprint(wantIDs) {
+		t.Fatalf("expected cross-tier coalesced order %v in shard 02 (excluding drip 14 and shard 07), got %v", wantIDs, gotIDs)
+	}
+
+	// Drain shard 07 reconcile task so only drip task 14 remains
+	t20, _ := database.PopNextTaskForBatchMode("series", "", "", false, false)
+	if t20 == nil || t20.ItemID != 20 {
+		t.Fatalf("expected remaining reconcile task 20 in shard 07, got %+v", t20)
+	}
+	_ = database.MarkTaskComplete(t20.ID)
+
+	// lockedIsDrip=true drains drip 14 in shard 02, but yields if higher-priority work appears
+	_ = database.EnqueueTaskWithSortKeyAndShard("series", 15, "activate", models.PriorityAutoActivate, 800, "02")
+	t14, _ := database.PopNextTaskForBatchMode("series", "", "", false, false)
+	if t14 == nil || t14.ItemID != 14 {
+		t.Fatalf("expected drip task 14 when queue otherwise empty, got %+v", t14)
+	}
+	// Inject a higher-priority task while lockedIsDrip=true -> must return nil so caller flushes
+	_ = database.EnqueueTaskWithSortKeyAndShard("movie", 300, "write_movie", models.PriorityBatch, 100, "01")
+	tYield, _ := database.PopNextTaskForBatchMode("series", "series", "02", true, true)
+	if tYield != nil {
+		t.Fatalf("expected lockedIsDrip=true to yield nil when higher-priority task arrives, got %+v", tYield)
+	}
+	_ = database.MarkTaskComplete(t14.ID)
+
+	// 3. GetDripActivationCandidatesSingleShard anchors on global #1 show's shard
+	now := time.Now()
+	_, _, _, _, _ = database.UpsertSeriesFromSync(SeriesState{SeriesID: 501, Title: "Rank1 Shard02", LastModified: 5000, Shard: "02"}, now)
+	_, _, _, _, _ = database.UpsertSeriesFromSync(SeriesState{SeriesID: 502, Title: "Rank2 Shard07", LastModified: 4000, Shard: "07"}, now)
+	_, _, _, _, _ = database.UpsertSeriesFromSync(SeriesState{SeriesID: 503, Title: "Rank3 Shard02", LastModified: 3000, Shard: "02"}, now)
+	_, _, _, _, _ = database.UpsertSeriesFromSync(SeriesState{SeriesID: 504, Title: "Activated Shard02", LastModified: 9000, Shard: "02"}, now)
+	_ = database.SetSeriesActivated(504, "", "Activated Shard02")
+
+	anchorShard, cands, err := database.GetDripActivationCandidatesSingleShard("recent", 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if anchorShard != "02" || len(cands) != 2 || cands[0].SeriesID != 501 || cands[1].SeriesID != 503 {
+		t.Fatalf("GetDripActivationCandidatesSingleShard = shard=%q cands=%+v; want shard=02 ids=[501,503]", anchorShard, cands)
 	}
 }

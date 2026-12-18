@@ -2161,3 +2161,512 @@ func TestOvernightPlaybackGatedCopyFirstReshardAndPostWindowCleanup(t *testing.T
 		t.Fatalf("expected legacy folder for unverified movie preserved: %v", err)
 	}
 }
+
+func TestUnifiedPerShardPassCoalescesReconcileAddAndSafeDelete(t *testing.T) {
+	tempDir := t.TempDir()
+	database, err := db.Open(filepath.Join(tempDir, "fencerr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	// Seed pre-existing movies on disk in shard 01: M1 (missing STRM -> reconcile), M3 (deleted -> delete), M4 (resurrected -> safe skip)
+	m1Dir := filepath.Join(tempDir, "Movie Shards", "01", "Reconcile Film (2024) [tmdbid=101]")
+	m3Dir := filepath.Join(tempDir, "Movie Shards", "01", "Expired Film (2022) [tmdbid=103]")
+	m4Dir := filepath.Join(tempDir, "Movie Shards", "01", "Resurrected Film (2023) [tmdbid=104]")
+	_ = os.MkdirAll(m1Dir, 0777)
+	_ = os.MkdirAll(m3Dir, 0777)
+	_ = os.WriteFile(filepath.Join(m3Dir, "Expired Film (2022).strm"), []byte("http://fencerr:8080/play/movie/tmdb:103"), 0666)
+	_ = os.MkdirAll(m4Dir, 0777)
+	_ = os.WriteFile(filepath.Join(m4Dir, "Resurrected Film (2023).strm"), []byte("http://fencerr:8080/play/movie/tmdb:104"), 0666)
+
+	now := time.Now()
+	_, _, _, _ = database.UpsertMovieFromSync(db.MovieState{
+		MovieID: 101, TMDBID: "101", Title: "Reconcile Film", Year: 2024, FolderName: "Reconcile Film (2024) [tmdbid=101]", Shard: "01", IsActivated: true,
+	}, now)
+	_, _ = database.SaveStreamVariant(&db.StreamVariant{ItemID: 101, ItemType: "movie", VariantKey: "base", TargetURL: "http://xc/101.mkv", StreamID: "101"})
+
+	_, _, _, _ = database.UpsertMovieFromSync(db.MovieState{
+		MovieID: 102, TMDBID: "102", Title: "Added Film", Year: 2025, FolderName: "Added Film (2025) [tmdbid=102]", Shard: "01", IsActivated: true,
+	}, now)
+	_, _ = database.SaveStreamVariant(&db.StreamVariant{ItemID: 102, ItemType: "movie", VariantKey: "base", TargetURL: "http://xc/102.mkv", StreamID: "102"})
+
+	_, _, _, _ = database.UpsertMovieFromSync(db.MovieState{
+		MovieID: 103, TMDBID: "103", Title: "Expired Film", Year: 2022, FolderName: "Expired Film (2022) [tmdbid=103]", Shard: "01", IsActivated: true,
+	}, now)
+	_ = database.MarkMovieDeleted(103, now.Add(-10*24*time.Hour))
+
+	_, _, _, _ = database.UpsertMovieFromSync(db.MovieState{
+		MovieID: 104, TMDBID: "104", Title: "Resurrected Film", Year: 2023, FolderName: "Resurrected Film (2023) [tmdbid=104]", Shard: "01", IsActivated: true,
+	}, now)
+
+	_, _, _, _, _ = database.UpsertSeriesFromSync(db.SeriesState{
+		SeriesID: 201, TMDBID: "201", Title: "Next Shard Show", Year: 2025, FolderName: "Next Shard Show (2025) [tmdbid=201]", Shard: "02",
+	}, now)
+
+	// Queue across tiers inside shard 01 + another task in series shard 02
+	_ = database.EnqueueTaskWithSortKeyAndShard("movie", 101, "reconcile_movie", models.PriorityReconcile, 100, "01")
+	_ = database.EnqueueTaskWithSortKeyAndShard("movie", 102, "write_movie", models.PriorityBatch, 200, "01")
+	_ = database.EnqueueTaskWithSortKeyAndShard("movie", 103, "delete", models.PriorityBatch, 50, "01")
+	_ = database.EnqueueTaskWithSortKeyAndShard("movie", 104, "delete", models.PriorityBatch, 25, "01") // stale delete, DeletedAt==nil
+	_ = database.EnqueueTaskWithSortKeyAndShard("series", 201, "write_series_shell", models.PriorityBatch, 900, "02")
+
+	var mu sync.Mutex
+	var refreshedIDs []string
+	var deletedNotifications []string
+	var moviesLocs = []string{filepath.Join(tempDir, "Movies"), filepath.Join(tempDir, "Movie Shards", "01")}
+	var tvLocs = []string{filepath.Join(tempDir, "TV Shows"), filepath.Join(tempDir, "TV Shards", "02")}
+
+	mockEmby := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/Library/VirtualFolders":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"Name": "Movies", "CollectionType": "movies", "ItemId": "45715", "Locations": moviesLocs, "LibraryOptions": map[string]any{"EnableRealtimeMonitor": true}},
+				{"Name": "TV shows", "CollectionType": "tvshows", "ItemId": "70525", "Locations": tvLocs, "LibraryOptions": map[string]any{"EnableRealtimeMonitor": true}},
+			})
+		case r.URL.Path == "/System/Configuration":
+			_, _ = w.Write([]byte(`{"LibraryMonitorDelaySeconds": 10}`))
+		case r.URL.Path == "/ScheduledTasks":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"Key": "RefreshLibrary", "State": "Idle"}})
+		case r.URL.Path == "/Items" && r.URL.Query().Get("ParentId") == "1":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Items": []map[string]any{
+					{"Id": "fld-m01", "Path": filepath.Join(tempDir, "Movie Shards", "01"), "Type": "Folder"},
+					{"Id": "fld-t02", "Path": filepath.Join(tempDir, "TV Shards", "02"), "Type": "Folder"},
+				},
+			})
+		case r.URL.Path == "/Library/Media/Updated" && r.Method == http.MethodPost:
+			var body struct {
+				Updates []struct {
+					Path       string `json:"Path"`
+					UpdateType string `json:"UpdateType"`
+				} `json:"Updates"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			for _, u := range body.Updates {
+				if u.UpdateType == "Deleted" {
+					deletedNotifications = append(deletedNotifications, u.Path)
+				}
+			}
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		case strings.HasPrefix(r.URL.Path, "/Items/") && strings.HasSuffix(r.URL.Path, "/Refresh"):
+			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/Items/"), "/Refresh")
+			mu.Lock()
+			refreshedIDs = append(refreshedIDs, id)
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"TotalRecordCount": 1, "Items": []any{}})
+		}
+	}))
+	defer mockEmby.Close()
+
+	cfg := &models.Config{
+		OutputDir:            tempDir,
+		URL:                  "http://fencerr:8080",
+		EmbyURL:              mockEmby.URL,
+		EmbyAPIKey:           "key",
+		EmbyBatchSize:        50,
+		EmbyEpisodeBatchSize: 150,
+		EmbyBatchCooldown:    0,
+	}
+	s := NewSyncer(cfg, nil, database)
+	s.EmbyClient().SetTestTimings(5*time.Millisecond, 15*time.Millisecond, 200*time.Millisecond)
+	s.EmbyClient().SetTestMonitorDelay(0)
+
+	ctx := context.Background()
+	if err := s.EmbyClient().DiscoverLibraries(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	workerCtx, cancel := context.WithCancel(ctx)
+	s.workerWg.Add(1)
+	go s.embyWorkerLoop(workerCtx)
+
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		summary := s.GetQueueProgressSummary()
+		mu.Lock()
+		refCnt := len(refreshedIDs)
+		mu.Unlock()
+		if summary.RemainingTasks == 0 && refCnt >= 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	cancel()
+	s.workerWg.Wait()
+
+	mu.Lock()
+	gotRefreshes := append([]string(nil), refreshedIDs...)
+	gotDeleted := append([]string(nil), deletedNotifications...)
+	mu.Unlock()
+
+	if fmt.Sprint(gotRefreshes) != "[fld-m01 fld-t02]" {
+		t.Fatalf("expected 2 coalesced shard refreshes [fld-m01 fld-t02], got %v", gotRefreshes)
+	}
+	if len(gotDeleted) != 1 || gotDeleted[0] != m3Dir {
+		t.Fatalf("expected Emby Deleted notify strictly for %q, got %v", m3Dir, gotDeleted)
+	}
+	if _, err := os.Stat(filepath.Join(m1Dir, "Reconcile Film (2024).strm")); err != nil {
+		t.Errorf("expected reconciled movie 101 STRM on disk: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(tempDir, "Movie Shards", "01", "Added Film (2025) [tmdbid=102]", "Added Film (2025).strm")); err != nil {
+		t.Errorf("expected added movie 102 STRM on disk: %v", err)
+	}
+	if _, err := os.Stat(m3Dir); !os.IsNotExist(err) {
+		t.Errorf("expected expired movie 103 folder removed from disk")
+	}
+	if m103, _ := database.GetMovieState(103); m103 != nil {
+		t.Errorf("expected expired movie 103 deleted from DB, got %+v", m103)
+	}
+	if _, err := os.Stat(filepath.Join(m4Dir, "Resurrected Film (2023).strm")); err != nil {
+		t.Errorf("expected resurrected movie 104 preserved on disk: %v", err)
+	}
+	if m104, _ := database.GetMovieState(104); m104 == nil || m104.DeletedAt != nil {
+		t.Errorf("expected resurrected movie 104 preserved active in DB, got %+v", m104)
+	}
+}
+
+func TestInlineDirectActivationRespectsHeadroomCapsAndFallsBackToPlaceholder(t *testing.T) {
+	tempDir := t.TempDir()
+	database, err := db.Open(filepath.Join(tempDir, "fencerr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	mockXC := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Query().Get("action") == "get_series_info" {
+			sid := r.URL.Query().Get("series_id")
+			if sid == "104" {
+				// 0 episodes upstream -> triggers clean fallback to placeholder + 7-day backoff
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"info":     map[string]any{"name": "Empty Show"},
+					"episodes": map[string]any{},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"info": map[string]any{"name": "Show " + sid},
+				"episodes": map[string]any{
+					"1": []map[string]any{
+						{"id": 9101, "season": 1, "episode_num": 1, "title": "E1", "container_extension": "mkv"},
+						{"id": 9102, "season": 1, "episode_num": 2, "title": "E2", "container_extension": "mkv"},
+					},
+				},
+			})
+		}
+	}))
+	defer mockXC.Close()
+
+	var tvShardRefreshes atomic.Int32
+	mockEmby := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/Library/VirtualFolders":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{
+				"Name": "TV shows", "CollectionType": "tvshows", "ItemId": "70525",
+				"Locations":      []string{filepath.Join(tempDir, "TV Shows"), filepath.Join(tempDir, "TV Shards", "01")},
+				"LibraryOptions": map[string]any{"EnableRealtimeMonitor": false},
+			}})
+		case r.URL.Path == "/System/Configuration":
+			_, _ = w.Write([]byte(`{"LibraryMonitorDelaySeconds": 10}`))
+		case r.URL.Path == "/ScheduledTasks":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"Key": "RefreshLibrary", "State": "Idle"}})
+		case r.URL.Path == "/Items" && r.URL.Query().Get("ParentId") == "1":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Items": []map[string]any{
+					{"Id": "fld-t01", "Path": filepath.Join(tempDir, "TV Shards", "01"), "Type": "Folder"},
+				},
+			})
+		case r.URL.Path == "/Items/fld-t01/Refresh":
+			tvShardRefreshes.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"TotalRecordCount": 0, "Items": []any{}})
+		}
+	}))
+	defer mockEmby.Close()
+
+	now := time.Now()
+	shows := []struct {
+		id      int
+		title   string
+		sortKey int64
+	}{
+		{101, "Alpha Direct", 400},
+		{102, "Beta Overfill", 300},
+		{103, "Gamma Capped", 200},
+	}
+	for _, sh := range shows {
+		_, _, _, _, _ = database.UpsertSeriesFromSync(db.SeriesState{
+			SeriesID: sh.id, Title: sh.title, Year: 2025, FolderName: sh.title + " (2025)", Shard: "01",
+		}, now)
+		_ = database.EnqueueTaskWithSortKeyAndShard("series", sh.id, "write_series_shell", models.PriorityBatch, sh.sortKey, "01")
+	}
+
+	cfg := &models.Config{
+		XCURL:                  mockXC.URL,
+		XCUser:                 "u",
+		XCPassword:             "p",
+		OutputDir:              tempDir,
+		URL:                    "http://fencerr:8080",
+		EmbyURL:                mockEmby.URL,
+		EmbyAPIKey:             "key",
+		EmbyBatchSize:          50,
+		EmbyEpisodeBatchSize:   3, // 101 (2 eps) -> 2 < 3; 102 (2 eps) -> 4 >= 3 forces flush!
+		EmbyBatchCooldown:      0,
+		AutoActivateDailyLimit: 5,
+		AutoActivateBatchSize:  2, // Hourly cap = 2 -> 103 falls back cleanly to placeholder shell!
+		AutoActivateInterval:   1 * time.Hour,
+		AutoActivatePaceDelay:  0,
+	}
+	s := NewSyncer(cfg, xc.NewClient(cfg.XCURL, "u", "p", true), database)
+	s.EmbyClient().SetTestTimings(5*time.Millisecond, 15*time.Millisecond, 200*time.Millisecond)
+	s.EmbyClient().SetTestMonitorDelay(0)
+
+	ctx := context.Background()
+	if err := s.EmbyClient().DiscoverLibraries(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	workerCtx, cancel := context.WithCancel(ctx)
+	s.workerWg.Add(1)
+	go s.embyWorkerLoop(workerCtx)
+
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		summary := s.GetQueueProgressSummary()
+		if summary.RemainingTasks == 0 && tvShardRefreshes.Load() >= 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	cancel()
+	s.workerWg.Wait()
+
+	// 101 & 102 inline direct-activated: E1 & E2 written directly to shard 01 with ZERO S01E01.nfo
+	for _, sh := range shows[:2] {
+		st, _ := database.GetSeriesState(sh.id)
+		if st == nil || !st.IsActivated {
+			t.Fatalf("expected show %d direct-activated inline, got %+v", sh.id, st)
+		}
+		s1Dir := filepath.Join(tempDir, "TV Shards", "01", sh.title+" (2025)", "Season 01")
+		if _, err := os.Stat(filepath.Join(s1Dir, sh.title+" - S01E02.strm")); err != nil {
+			t.Errorf("expected direct-activated S01E02.strm for show %d: %v", sh.id, err)
+		}
+		if _, err := os.Stat(filepath.Join(s1Dir, sh.title+" - S01E01.nfo")); !os.IsNotExist(err) {
+			t.Errorf("expected zero placeholder NFO for direct-activated show %d", sh.id)
+		}
+	}
+
+	// 103 fell back cleanly to Pass-1 placeholder when hourly cap reached
+	st103, _ := database.GetSeriesState(103)
+	if st103 == nil || st103.IsActivated {
+		t.Fatalf("expected show 103 capped to Pass-1 placeholder, got %+v", st103)
+	}
+	s1Dir103 := filepath.Join(tempDir, "TV Shards", "01", "Gamma Capped (2025)", "Season 01")
+	if _, err := os.Stat(filepath.Join(s1Dir103, "Gamma Capped - S01E01.strm")); err != nil {
+		t.Errorf("expected placeholder S01E01.strm for capped show 103: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(s1Dir103, "Gamma Capped - S01E01.nfo")); err != nil {
+		t.Errorf("expected placeholder S01E01.nfo for capped show 103: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(s1Dir103, "Gamma Capped - S01E02.strm")); !os.IsNotExist(err) {
+		t.Errorf("did not expect S01E02.strm for capped show 103")
+	}
+
+	// Re-running write_series_shell on unchanged existing placeholder when canInlineAutoActivate is false must be a no-op (Pass1Files == 0)
+	_ = database.EnqueueTaskWithSortKeyAndShard("series", 103, "write_series_shell", models.PriorityBatch, 100, "01")
+	tk103Noop, _ := database.PopNextTaskForBatchMode("series", "series", "01", true, false)
+	if tk103Noop == nil || tk103Noop.ItemID != 103 {
+		t.Fatalf("expected queued show 103 maintenance task, got %+v", tk103Noop)
+	}
+	noopErr, noopSum := s.processQueueTaskInBatch(ctx, tk103Noop, 0, 10)
+	if noopErr != nil || noopSum == nil || noopSum.Pass1Files != 0 {
+		t.Fatalf("expected unchanged existing placeholder to return Pass1Files=0 when inline auto-activate is skipped (err=%v sum=%+v)", noopErr, noopSum)
+	}
+	_ = database.MarkTaskComplete(tk103Noop.ID)
+
+	// Verify 0-episode fallback inside write_series_shell when budget has headroom
+	cfg.AutoActivateBatchSize = 5
+	_, _, _, _, _ = database.UpsertSeriesFromSync(db.SeriesState{
+		SeriesID: 104, Title: "Empty Show", Year: 2025, FolderName: "Empty Show (2025)", Shard: "01",
+	}, now)
+	_ = database.EnqueueTaskWithSortKeyAndShard("series", 104, "write_series_shell", models.PriorityBatch, 100, "01")
+	tk104, _ := database.PopNextTaskForBatchMode("series", "series", "01", true, false)
+	if tk104 == nil || tk104.ItemID != 104 {
+		t.Fatalf("expected queued show 104 task, got %+v", tk104)
+	}
+	pErr, sum := s.processQueueTaskInBatch(ctx, tk104, 0, 10)
+	if pErr != nil || sum == nil || sum.Pass1Files != 1 {
+		t.Fatalf("expected 0-episode show 104 to fall back cleanly to Pass-1 placeholder (err=%v sum=%+v)", pErr, sum)
+	}
+	st104, _ := database.GetSeriesState(104)
+	if st104 == nil || st104.IsActivated || st104.ActivationRetryAfter == nil {
+		t.Fatalf("expected 0-episode fallback to stay unactivated with retry backoff, got %+v", st104)
+	}
+	if _, err := os.Stat(filepath.Join(tempDir, "TV Shards", "01", "Empty Show (2025)", "Season 01", "Empty Show - S01E01.nfo")); err != nil {
+		t.Errorf("expected placeholder NFO preserved for 0-episode fallback: %v", err)
+	}
+}
+
+func TestSingleShardDripActivationWithWholeSeriesOverfill(t *testing.T) {
+	tempDir := t.TempDir()
+	database, err := db.Open(filepath.Join(tempDir, "fencerr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	mockXC := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Query().Get("action") == "get_series_info" {
+			sid := r.URL.Query().Get("series_id")
+			epCnt := 2
+			if sid == "3" {
+				epCnt = 5 // exceeds EmbyEpisodeBatchSize=4 -> tests whole-series overfill!
+			}
+			eps := make([]map[string]any, 0, epCnt)
+			for i := 1; i <= epCnt; i++ {
+				eps = append(eps, map[string]any{
+					"id": 9000 + i, "season": 1, "episode_num": i, "title": fmt.Sprintf("E%d", i), "container_extension": "mkv",
+				})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"info":     map[string]any{"name": "Show " + sid},
+				"episodes": map[string]any{"1": eps},
+			})
+		}
+	}))
+	defer mockXC.Close()
+
+	var vMu sync.Mutex
+	tvLocs := []string{filepath.Join(tempDir, "TV Shows")}
+	var shard01Refreshes, tvRootRefreshes atomic.Int32
+	mockEmby := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/Library/VirtualFolders":
+			vMu.Lock()
+			tl := append([]string(nil), tvLocs...)
+			vMu.Unlock()
+			_ = json.NewEncoder(w).Encode([]map[string]any{{
+				"Name": "TV shows", "CollectionType": "tvshows", "ItemId": "70525",
+				"Locations": tl, "LibraryOptions": map[string]any{"EnableRealtimeMonitor": false},
+			}})
+		case r.URL.Path == "/Library/VirtualFolders/Paths" && r.Method == http.MethodPost:
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			p, _ := body["Path"].(string)
+			vMu.Lock()
+			tvLocs = append(tvLocs, p)
+			vMu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		case r.URL.Path == "/System/Configuration":
+			_, _ = w.Write([]byte(`{"LibraryMonitorDelaySeconds": 10}`))
+		case r.URL.Path == "/ScheduledTasks":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"Key": "RefreshLibrary", "State": "Idle"}})
+		case r.URL.Path == "/Items" && r.URL.Query().Get("ParentId") == "1":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Items": []map[string]any{
+					{"Id": "fld-t01", "Path": filepath.Join(tempDir, "TV Shards", "01"), "Type": "Folder"},
+				},
+			})
+		case r.URL.Path == "/Items/fld-t01/Refresh":
+			shard01Refreshes.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		case r.URL.Path == "/Items/70525/Refresh":
+			tvRootRefreshes.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"TotalRecordCount": 0, "Items": []any{}})
+		}
+	}))
+	defer mockEmby.Close()
+
+	cfg := &models.Config{
+		XCURL:                  mockXC.URL,
+		XCUser:                 "u",
+		XCPassword:             "p",
+		OutputDir:              tempDir,
+		URL:                    "http://fencerr:8080",
+		EmbyURL:                mockEmby.URL,
+		EmbyAPIKey:             "key",
+		EmbyBatchSize:          25,
+		EmbyEpisodeBatchSize:   4,
+		EmbyBatchCooldown:      0,
+		AutoActivateDailyLimit: 10,
+		AutoActivateBatchSize:  5,
+		AutoActivateOrder:      "recent",
+		AutoActivatePaceDelay:  0,
+		AutoActivateCooldown:   0,
+		ShardCount:             4,
+	}
+	s := NewSyncer(cfg, xc.NewClient(cfg.XCURL, "u", "p", true), database)
+	s.EmbyClient().SetTestTimings(5*time.Millisecond, 15*time.Millisecond, 200*time.Millisecond)
+	s.EmbyClient().SetTestShardRetryDelays([]time.Duration{5 * time.Millisecond})
+	s.EmbyClient().SetTestMonitorDelay(0)
+
+	ctx := context.Background()
+	if err := s.EmbyClient().DiscoverLibraries(ctx); err != nil {
+		t.Fatal(err)
+	}
+	s.InitializeSharding(ctx)
+
+	now := time.Now()
+	seed := []db.SeriesState{
+		{SeriesID: 1, Title: "Rank1 Shard01", Year: 2025, FolderName: "Rank1 Shard01 (2025)", LastModified: 4000, Shard: "01"},
+		{SeriesID: 2, Title: "Rank2 Shard02", Year: 2025, FolderName: "Rank2 Shard02 (2025)", LastModified: 3500, Shard: "02"},
+		{SeriesID: 3, Title: "Rank3 Big Shard01", Year: 2025, FolderName: "Rank3 Big Shard01 (2025)", LastModified: 3000, Shard: "01"},
+		{SeriesID: 4, Title: "Rank4 Shard01", Year: 2025, FolderName: "Rank4 Shard01 (2025)", LastModified: 2000, Shard: "01"},
+	}
+	for i := range seed {
+		st := seed[i]
+		_, _, _, _, _ = database.UpsertSeriesFromSync(st, now)
+		if _, err := s.WriteSeriesShell(&st); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Single-shard drip must anchor on Show 1 (shard 01) and enqueue ONLY Shows 1, 3, 4 (skipping Show 2 in shard 02)
+	if n := s.EnqueueDripBatch(ctx); n != 3 {
+		t.Fatalf("expected 3 single-shard drip candidates in shard 01, got %d", n)
+	}
+
+	workerCtx, cancel := context.WithCancel(ctx)
+	s.workerWg.Add(1)
+	go s.embyWorkerLoop(workerCtx)
+
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		cnt, _ := database.GetRecentAutoActivationCount(24 * time.Hour)
+		if cnt == 3 && shard01Refreshes.Load() >= 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	cancel()
+	s.workerWg.Wait()
+
+	// Whole-series overfill: Show 3 (5 eps) + Show 1 (2 eps) -> flush #1 at 7 >= 4, then Show 4 (2 eps) -> flush #2
+	if shard01Refreshes.Load() != 2 || tvRootRefreshes.Load() != 0 {
+		t.Fatalf("expected 2 flushes targeting shard fld-t01 (and 0 full TV scans), got fld-t01=%d root=%d",
+			shard01Refreshes.Load(), tvRootRefreshes.Load())
+	}
+	for i := 1; i <= 5; i++ {
+		epPath := filepath.Join(tempDir, "TV Shards", "01", "Rank3 Big Shard01 (2025)", "Season 01", fmt.Sprintf("Rank3 Big Shard01 - S01E%02d.strm", i))
+		if _, err := os.Stat(epPath); err != nil {
+			t.Errorf("expected whole-series overfill episode %d on disk: %v", i, err)
+		}
+	}
+	st2, _ := database.GetSeriesState(2)
+	if st2 == nil || st2.IsActivated {
+		t.Fatalf("expected Show 2 in shard 02 untouched by shard 01 drip batch, got %+v", st2)
+	}
+}

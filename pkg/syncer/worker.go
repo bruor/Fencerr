@@ -4,11 +4,15 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
+	"dp2strm/pkg/db"
 	"dp2strm/pkg/emby"
 	"dp2strm/pkg/models"
+	"dp2strm/pkg/sanitizer"
 )
 
 type batchSample struct {
@@ -23,26 +27,31 @@ type batchSample struct {
 type taskSummary struct {
 	Pass1Files      int
 	EpisodeFiles    int
+	DeletedFiles    int
 	Shard           string
 	IsAutoActivate  bool
+	DeletedEmbyPath string
 	Sample          *batchSample
 	EpisodeSample   *batchSample
 	ActivatedSeries *activatedSeriesRef
 }
 
 type ingestBatch struct {
-	itemType        string
-	shard           string
-	shardLocked     bool
-	tasks           []*models.QueueItem
-	pass1Count      int
-	episodeCount    int
-	beforeCount     int
-	hasBeforeCount  bool
-	hadAuto         bool
-	samples         []batchSample
-	episodeSample   *batchSample
-	activatedSeries []activatedSeriesRef
+	itemType         string
+	shard            string
+	shardLocked      bool
+	isDrip           bool
+	tasks            []*models.QueueItem
+	pass1Count       int
+	episodeCount     int
+	deleteCount      int
+	beforeCount      int
+	hasBeforeCount   bool
+	hadAuto          bool
+	samples          []batchSample
+	episodeSample    *batchSample
+	activatedSeries  []activatedSeriesRef
+	deletedEmbyPaths []string
 }
 
 func newIngestBatch() *ingestBatch {
@@ -53,19 +62,26 @@ func (b *ingestBatch) isEmpty() bool {
 	return len(b.tasks) == 0
 }
 
+func (b *ingestBatch) hasDiskWork() bool {
+	return b.pass1Count > 0 || b.episodeCount > 0 || b.deleteCount > 0
+}
+
 func (b *ingestBatch) reset() {
 	b.itemType = ""
 	b.shard = ""
 	b.shardLocked = false
+	b.isDrip = false
 	b.tasks = nil
 	b.pass1Count = 0
 	b.episodeCount = 0
+	b.deleteCount = 0
 	b.beforeCount = -1
 	b.hasBeforeCount = false
 	b.hadAuto = false
 	b.samples = nil
 	b.episodeSample = nil
 	b.activatedSeries = nil
+	b.deletedEmbyPaths = nil
 }
 
 func (b *ingestBatch) popPreference(fallbackType string) string {
@@ -76,8 +92,12 @@ func (b *ingestBatch) popPreference(fallbackType string) string {
 }
 
 func (b *ingestBatch) conflictsWithTask(task *models.QueueItem) bool {
-	if task == nil || (b.pass1Count == 0 && b.episodeCount == 0) {
+	if task == nil || !b.hasDiskWork() {
 		return false
+	}
+	taskIsDrip := task.Action == "activate" && task.Priority < models.PriorityVIP
+	if b.isDrip != taskIsDrip {
+		return true
 	}
 	if b.itemType != "" && task.ItemType != b.itemType {
 		return true
@@ -89,7 +109,7 @@ func (b *ingestBatch) conflictsWithTask(task *models.QueueItem) bool {
 }
 
 func (b *ingestBatch) shouldFlush(itemLimit, epLimit int) bool {
-	return b.pass1Count >= itemLimit || b.episodeCount >= epLimit
+	return b.pass1Count >= itemLimit || b.episodeCount >= epLimit || b.deleteCount >= 500
 }
 
 func (b *ingestBatch) addSuccess(task *models.QueueItem, sum *taskSummary) {
@@ -99,10 +119,11 @@ func (b *ingestBatch) addSuccess(task *models.QueueItem, sum *taskSummary) {
 	}
 	b.pass1Count += sum.Pass1Files
 	b.episodeCount += sum.EpisodeFiles
+	b.deleteCount += sum.DeletedFiles
 	if sum.IsAutoActivate {
 		b.hadAuto = true
 	}
-	if (sum.Pass1Files > 0 || sum.EpisodeFiles > 0) && !b.shardLocked {
+	if (sum.Pass1Files > 0 || sum.EpisodeFiles > 0 || sum.DeletedFiles > 0) && !b.shardLocked {
 		b.itemType = task.ItemType
 		if sum.Shard != "" {
 			b.shard = sum.Shard
@@ -110,6 +131,10 @@ func (b *ingestBatch) addSuccess(task *models.QueueItem, sum *taskSummary) {
 			b.shard = task.Shard
 		}
 		b.shardLocked = true
+		b.isDrip = task.Action == "activate" && task.Priority < models.PriorityVIP
+	}
+	if sum.DeletedEmbyPath != "" {
+		b.deletedEmbyPaths = append(b.deletedEmbyPaths, sum.DeletedEmbyPath)
 	}
 	if sum.Sample != nil {
 		b.samples = append(b.samples, *sum.Sample)
@@ -128,7 +153,7 @@ func (b *ingestBatch) addSuccess(task *models.QueueItem, sum *taskSummary) {
 
 func isLibraryCountAction(action string) bool {
 	switch action {
-	case "write_movie", "write_series_shell", "reconcile_movie", "reconcile_series", "activate":
+	case "write_movie", "write_series_shell", "reconcile_movie", "reconcile_series", "activate", "delete":
 		return true
 	default:
 		return false
@@ -159,7 +184,7 @@ func (b *ingestBatch) flush(ctx context.Context, s *Syncer, preferredType *strin
 	if len(b.tasks) == 0 {
 		return
 	}
-	if b.pass1Count > 0 || b.episodeCount > 0 {
+	if b.hasDiskWork() {
 		targetType := b.itemType
 		if targetType == "" {
 			targetType = b.tasks[0].ItemType
@@ -168,7 +193,7 @@ func (b *ingestBatch) flush(ctx context.Context, s *Syncer, preferredType *strin
 		if b.hasBeforeCount {
 			beforeCnt = b.beforeCount
 		}
-		s.flushEmbyBatch(ctx, targetType, b.shard, b.tasks, b.pass1Count, b.episodeCount, beforeCnt, b.samples, b.episodeSample, b.activatedSeries, b.hadAuto, waitCooldown)
+		s.flushEmbyBatch(ctx, targetType, b.shard, b.tasks, b.pass1Count, b.episodeCount, b.deleteCount, beforeCnt, b.samples, b.episodeSample, b.activatedSeries, b.deletedEmbyPaths, b.hadAuto, waitCooldown)
 		if preferredType != nil {
 			*preferredType = oppositeItemType(targetType)
 		}
@@ -231,7 +256,7 @@ func (s *Syncer) embyWorkerLoop(ctx context.Context) {
 
 		s.WaitForVIPActivations(ctx)
 
-		task, err := s.database.PopNextTaskForBatch(batch.popPreference(preferredType), batch.itemType, batch.shard, batch.shardLocked)
+		task, err := s.database.PopNextTaskForBatchMode(batch.popPreference(preferredType), batch.itemType, batch.shard, batch.shardLocked, batch.isDrip)
 		if err != nil {
 			log.Printf("[Queue] Error polling queue: %v", err)
 			time.Sleep(1 * time.Second)
@@ -240,7 +265,7 @@ func (s *Syncer) embyWorkerLoop(ctx context.Context) {
 
 		if task == nil {
 			if !batch.isEmpty() {
-				wasFileBatch := batch.pass1Count > 0 || batch.episodeCount > 0
+				wasFileBatch := batch.hasDiskWork()
 				batch.flush(ctx, s, &preferredType, &lastMaintenanceFlush, wasFileBatch)
 				continue
 			}
@@ -295,7 +320,7 @@ func (s *Syncer) embyWorkerLoop(ctx context.Context) {
 		}
 
 		batch.maybeSnapshotBeforeCount(ctx, s.embyClient, task)
-		pErr, sum := s.processQueueTask(ctx, task)
+		pErr, sum := s.processQueueTaskInBatch(ctx, task, batch.episodeCount, epBatchLimit)
 		if pErr != nil {
 			log.Printf("[Queue] Task %d failed (%s %d: %s): %v", task.ID, task.ItemType, task.ItemID, task.Action, pErr)
 			_ = s.database.MarkTaskFailed(task.ID, pErr.Error())
@@ -305,7 +330,7 @@ func (s *Syncer) embyWorkerLoop(ctx context.Context) {
 
 		if batch.shouldFlush(itemBatchLimit, epBatchLimit) {
 			batch.flush(ctx, s, &preferredType, &lastMaintenanceFlush, true)
-		} else if batch.pass1Count == 0 && batch.episodeCount == 0 && (time.Since(lastMaintenanceFlush) >= 10*time.Second || len(batch.tasks) >= 1000) {
+		} else if !batch.hasDiskWork() && (time.Since(lastMaintenanceFlush) >= 10*time.Second || len(batch.tasks) >= 1000) {
 			batch.flush(ctx, s, &preferredType, &lastMaintenanceFlush, false)
 		}
 	}
@@ -334,7 +359,46 @@ func (s *Syncer) waitAutoActivatePace(ctx context.Context) {
 	s.paceMu.Unlock()
 }
 
+func (s *Syncer) canInlineAutoActivate(ctx context.Context, st *db.SeriesState, batchEpisodes, epBatchLimit int) bool {
+	if s.cfg == nil || s.cfg.AutoActivateDailyLimit <= 0 || s.source == nil || !s.source.IsConfigured() || s.database == nil || st == nil || st.IsActivated {
+		return false
+	}
+	if st.ActivationRetryAfter != nil && st.ActivationRetryAfter.After(time.Now()) {
+		return false
+	}
+	if s.isCircuitTripped() || s.IsVIPActivationInProgress() {
+		return false
+	}
+	if epBatchLimit <= 0 || batchEpisodes >= epBatchLimit {
+		return false
+	}
+	usedToday, err := s.database.GetRecentAutoActivationCount(24 * time.Hour)
+	if err != nil || usedToday >= s.cfg.AutoActivateDailyLimit {
+		return false
+	}
+	interval := s.cfg.AutoActivateInterval
+	if interval <= 0 {
+		interval = 1 * time.Hour
+	}
+	batchCap := s.cfg.AutoActivateBatchSize
+	if batchCap <= 0 {
+		batchCap = 5
+	}
+	usedWindow, err := s.database.GetRecentAutoActivationCount(interval)
+	if err != nil || usedWindow >= batchCap {
+		return false
+	}
+	if s.cfg.AutoActivatePauseOnPlayback && s.embyClient != nil && s.embyClient.IsConfigured() && s.embyClient.HasActivePlayback(ctx) {
+		return false
+	}
+	return true
+}
+
 func (s *Syncer) processQueueTask(ctx context.Context, task *models.QueueItem) (error, *taskSummary) {
+	return s.processQueueTaskInBatch(ctx, task, 0, s.embyEpisodeBatchSize())
+}
+
+func (s *Syncer) processQueueTaskInBatch(ctx context.Context, task *models.QueueItem, batchEps, epLimit int) (error, *taskSummary) {
 	sum := &taskSummary{}
 
 	switch task.Action {
@@ -392,9 +456,60 @@ func (s *Syncer) processQueueTask(ctx context.Context, task *models.QueueItem) (
 			}
 			return nil, sum
 		}
+		inlineAttempted := false
+		existedBefore := false
+		if s.canInlineAutoActivate(ctx, st, batchEps, epLimit) {
+			inlineAttempted = true
+			cleanTitle := sanitizer.CleanTitle(st.Title)
+			canonicalFolder := sanitizer.BuildFolderName(cleanTitle, st.Year, st.TMDBID, st.IMDBID)
+			resolvedShard, _, assignDB := s.resolveItemWriteRoot("series", st.Shard, st.SeriesID, st.TMDBID, st.IMDBID, canonicalFolder, st.FolderName, cleanTitle, st.Year)
+			if assignDB && s.database != nil {
+				_ = s.database.UpdateSeriesShard(st.SeriesID, resolvedShard)
+				st.Shard = resolvedShard
+			}
+			existedBefore = dirHasAnySTRM(models.ItemFolderDir(s.cfg.OutputDir, "series", st.Shard, canonicalFolder))
+			s.waitAutoActivatePace(ctx)
+			createdEps, pErr := s.PopulateActivatedSeries(ctx, st.SeriesID, false)
+			if pErr == nil && createdEps > 0 {
+				if refreshed, gErr := s.database.GetSeriesState(st.SeriesID); gErr == nil && refreshed != nil {
+					st = refreshed
+				}
+				if st.FolderName == "" {
+					st.FolderName = canonicalFolder
+				}
+				_ = s.database.RecordActivationAudit(st.SeriesID, "auto")
+				sum.Shard = st.Shard
+				sum.EpisodeFiles = createdEps
+				sum.IsAutoActivate = true
+				sample := &batchSample{
+					itemType:   "series",
+					shard:      st.Shard,
+					tmdbID:     st.TMDBID,
+					imdbID:     st.IMDBID,
+					title:      st.Title,
+					folderName: st.FolderName,
+				}
+				if !existedBefore {
+					sum.Pass1Files = 1
+					sum.Sample = sample
+				} else {
+					sum.EpisodeSample = sample
+					sum.ActivatedSeries = &activatedSeriesRef{SeriesID: st.SeriesID, ForceS01E01: true}
+				}
+				log.Printf("[Ingest] Direct-activated new series %q (ID %d, %d episode(s)) inline in shard %q.",
+					st.Title, st.SeriesID, createdEps, st.Shard)
+				return nil, sum
+			}
+			if pErr != nil {
+				log.Printf("[Ingest] Inline direct-activation skipped for series %q (ID %d): %v; falling back to placeholder shell.", st.Title, st.SeriesID, pErr)
+			}
+		}
 		created, migrated, wErr := s.WriteSeriesShellDetailed(st)
 		if wErr != nil {
 			return wErr, nil
+		}
+		if inlineAttempted && created == 0 && !existedBefore && dirHasAnySTRM(models.ItemFolderDir(s.cfg.OutputDir, "series", st.Shard, sanitizer.BuildFolderName(sanitizer.CleanTitle(st.Title), st.Year, st.TMDBID, st.IMDBID))) {
+			created = 1
 		}
 		sum.Shard = st.Shard
 		if created > 0 {
@@ -540,6 +655,66 @@ func (s *Syncer) processQueueTask(ctx context.Context, task *models.QueueItem) (
 			}
 		}
 		return nil, sum
+
+	case "delete":
+		cleanedOutputDir := filepath.Clean(s.cfg.OutputDir)
+		dirRemoved := false
+		removeSafe := func(abs string) {
+			if abs == "" {
+				return
+			}
+			c := filepath.Clean(abs)
+			if c == cleanedOutputDir || !strings.HasPrefix(c, cleanedOutputDir+string(filepath.Separator)) {
+				return
+			}
+			if _, statErr := os.Stat(c); statErr == nil {
+				dirRemoved = true
+			}
+			_ = os.RemoveAll(c)
+		}
+
+		var folderName, shard, legacyPath string
+		if task.ItemType == "series" {
+			st, err := s.database.GetSeriesState(task.ItemID)
+			if err != nil || st == nil || st.DeletedAt == nil {
+				return nil, sum
+			}
+			folderName, shard, legacyPath = st.FolderName, st.Shard, st.LegacyPath
+			if folderName != "" {
+				removeSafe(models.ItemFolderDir(s.cfg.OutputDir, "series", shard, folderName))
+			}
+			if legacyPath != "" && !filepath.IsAbs(legacyPath) {
+				removeSafe(filepath.Join(cleanedOutputDir, legacyPath))
+			}
+			_ = s.database.DeleteSeriesWithCleanup(st.SeriesID)
+		} else {
+			mst, err := s.database.GetMovieState(task.ItemID)
+			if err != nil || mst == nil || mst.DeletedAt == nil {
+				return nil, sum
+			}
+			folderName, shard, legacyPath = mst.FolderName, mst.Shard, mst.LegacyPath
+			if folderName != "" {
+				removeSafe(models.ItemFolderDir(s.cfg.OutputDir, "movie", shard, folderName))
+			}
+			if legacyPath != "" && !filepath.IsAbs(legacyPath) {
+				removeSafe(filepath.Join(cleanedOutputDir, legacyPath))
+			}
+			_ = s.database.DeleteMovieWithCleanup(mst.MovieID)
+		}
+
+		sum.Shard = shard
+		if sum.Shard == "" {
+			sum.Shard = task.Shard
+		}
+		if dirRemoved {
+			sum.DeletedFiles = 1
+			if s.embyClient != nil && s.embyClient.IsConfigured() && folderName != "" {
+				if embyRoot := s.embyClient.GetItemEmbyRootPath(task.ItemType, sum.Shard); embyRoot != "" {
+					sum.DeletedEmbyPath = filepath.Join(embyRoot, folderName)
+				}
+			}
+		}
+		return nil, sum
 	}
 
 	return nil, sum
@@ -572,11 +747,12 @@ func (s *Syncer) flushEmbyBatch(
 	batchType string,
 	batchShard string,
 	tasks []*models.QueueItem,
-	pass1Count, episodeCount int,
+	pass1Count, episodeCount, deleteCount int,
 	beforeCount int,
 	samples []batchSample,
 	episodeSample *batchSample,
 	activatedSeries []activatedSeriesRef,
+	deletedEmbyPaths []string,
 	hadAutoActivate bool,
 	waitCooldown bool,
 ) {
@@ -619,7 +795,7 @@ func (s *Syncer) flushEmbyBatch(
 	s.completedTasks += int64(len(tasks))
 	s.progressMu.Unlock()
 
-	if s.embyClient == nil || !s.embyClient.IsConfigured() || (pass1Count == 0 && episodeCount == 0) {
+	if s.embyClient == nil || !s.embyClient.IsConfigured() || (pass1Count == 0 && episodeCount == 0 && deleteCount == 0) {
 		return
 	}
 
@@ -663,21 +839,34 @@ func (s *Syncer) flushEmbyBatch(
 		sections = append(sections, sStr)
 	}
 
-	modeAction := "Triggering targeted Emby library refresh..."
+	modeAction := "Triggering targeted Emby shard refresh..."
 	if s.embyClient.HasRealtimeMonitor(targetType) {
 		modeAction = "Waiting for Emby Real-Time Monitor..."
+		if len(deletedEmbyPaths) > 0 && len(deletedEmbyPaths) <= 500 {
+			for i := 0; i < len(deletedEmbyPaths); i += 100 {
+				end := i + 100
+				if end > len(deletedEmbyPaths) {
+					end = len(deletedEmbyPaths)
+				}
+				_ = s.embyClient.NotifyPathsUpdated(ctx, deletedEmbyPaths[i:end], "Deleted")
+			}
+		}
 	}
 
 	shardTag := ""
 	if batchShard != "" {
 		shardTag = fmt.Sprintf(" | Shard: %s", batchShard)
 	}
+	delTag := ""
+	if deleteCount > 0 {
+		delTag = fmt.Sprintf(", %d deletion(s)", deleteCount)
+	}
 
 	summaryBefore := s.GetQueueProgressSummary()
-	log.Printf("[Ingest] Batch ready (%d item(s), %d episode file(s) [%s]%s). %s | %s | %s",
-		pass1Count, episodeCount, strings.Join(sections, " | "), shardTag, modeAction, summaryBefore.ProgressString(), summaryBefore.EstimateString())
+	log.Printf("[Ingest] Batch ready (%d item(s), %d episode file(s)%s [%s]%s). %s | %s | %s",
+		pass1Count, episodeCount, delTag, strings.Join(sections, " | "), shardTag, modeAction, summaryBefore.ProgressString(), summaryBefore.EstimateString())
 
-	res := s.embyClient.WaitForLibraryBatchSync(ctx, targetType, beforeCount, pass1Count, sampleCheckFn, s.IsVIPActivationInProgress)
+	res := s.embyClient.WaitForLibraryBatchSyncForShard(ctx, targetType, batchShard, beforeCount, pass1Count, sampleCheckFn, s.IsVIPActivationInProgress)
 	if res.InterruptedByVIP {
 		after := s.GetQueueProgressSummary()
 		log.Printf("[Ingest] Emby %s scan paused for VIP activation after %s. | %s | %s",

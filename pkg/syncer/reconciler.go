@@ -77,37 +77,35 @@ func (s *Syncer) ReconcileDiskState(ctx context.Context) error {
 	start := time.Now()
 	reconcileCount := 0
 
-	// 1. Purge expired soft-deleted items (guarded against mass-purge spikes)
+	// 1. Queue expired soft-deleted items for per-shard deletion (guarded against mass-purge spikes)
 	if s.cfg.RetentionGraceDays > 0 {
 		if expiredMovies, err := s.database.GetExpiredDeletedMovies(s.cfg.RetentionGraceDays); err == nil && len(expiredMovies) > 0 {
 			totalMovies, _ := s.database.GetMovieCount()
 			if !s.massDeleteGuardrailTripped("expired movies", len(expiredMovies), 0, totalMovies) {
+				queued := 0
 				for _, m := range expiredMovies {
-					if m.FolderName != "" {
-						_ = os.RemoveAll(models.ItemFolderDir(s.cfg.OutputDir, "movie", m.Shard, m.FolderName))
+					if err := s.database.EnqueueTaskWithSortKeyAndShard("movie", m.MovieID, "delete", models.PriorityBatch, 0, m.Shard); err == nil {
+						queued++
 					}
-					if m.LegacyPath != "" && !filepath.IsAbs(m.LegacyPath) {
-						_ = os.RemoveAll(filepath.Join(s.cfg.OutputDir, m.LegacyPath))
-					}
-					_ = s.database.DeleteMovieWithCleanup(m.MovieID)
 				}
-				log.Printf("[Retention] Purged %d expired movie(s) beyond %d-day grace.", len(expiredMovies), s.cfg.RetentionGraceDays)
+				if queued > 0 {
+					log.Printf("[Retention] Queued %d expired movie(s) beyond %d-day grace for per-shard deletion.", queued, s.cfg.RetentionGraceDays)
+				}
 			}
 		}
 
 		if expiredSeries, err := s.database.GetExpiredDeletedSeries(s.cfg.RetentionGraceDays); err == nil && len(expiredSeries) > 0 {
 			totalSeries, _ := s.database.GetSeriesCount()
 			if !s.massDeleteGuardrailTripped("expired series", len(expiredSeries), 0, totalSeries) {
+				queued := 0
 				for _, srs := range expiredSeries {
-					if srs.FolderName != "" {
-						_ = os.RemoveAll(models.ItemFolderDir(s.cfg.OutputDir, "series", srs.Shard, srs.FolderName))
+					if err := s.database.EnqueueTaskWithSortKeyAndShard("series", srs.SeriesID, "delete", models.PriorityBatch, 0, srs.Shard); err == nil {
+						queued++
 					}
-					if srs.LegacyPath != "" && !filepath.IsAbs(srs.LegacyPath) {
-						_ = os.RemoveAll(filepath.Join(s.cfg.OutputDir, srs.LegacyPath))
-					}
-					_ = s.database.DeleteSeriesWithCleanup(srs.SeriesID)
 				}
-				log.Printf("[Retention] Purged %d expired series beyond %d-day grace.", len(expiredSeries), s.cfg.RetentionGraceDays)
+				if queued > 0 {
+					log.Printf("[Retention] Queued %d expired series beyond %d-day grace for per-shard deletion.", queued, s.cfg.RetentionGraceDays)
+				}
 			}
 		}
 	}

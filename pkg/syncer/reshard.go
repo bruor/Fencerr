@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -655,7 +656,7 @@ func (s *Syncer) runMovieReshardCopyBatch(ctx context.Context) bool {
 		sampleFn := func(cctx context.Context) bool {
 			return s.embyClient.HasItemAtShardPath(cctx, "movie", targetShard, last.state.TMDBID, last.state.IMDBID, last.state.Title, last.canonicalFolder)
 		}
-		res := s.embyClient.WaitForLibraryBatchSync(ctx, "movie", -1, 0, sampleFn, s.IsVIPActivationInProgress)
+		res := s.embyClient.WaitForLibraryBatchSyncForShard(ctx, "movie", targetShard, -1, 0, sampleFn, s.IsVIPActivationInProgress)
 		if res.InterruptedByVIP {
 			log.Printf("[Reshard] Paused movie shard %s verification for VIP activation.", targetShard)
 			return true
@@ -750,7 +751,7 @@ func (s *Syncer) runSeriesReshardCopyBatch(ctx context.Context) bool {
 		sampleFn := func(cctx context.Context) bool {
 			return s.embyClient.HasItemAtShardPath(cctx, "series", targetShard, last.state.TMDBID, last.state.IMDBID, last.state.Title, last.canonicalFolder)
 		}
-		res := s.embyClient.WaitForLibraryBatchSync(ctx, "series", -1, 0, sampleFn, s.IsVIPActivationInProgress)
+		res := s.embyClient.WaitForLibraryBatchSyncForShard(ctx, "series", targetShard, -1, 0, sampleFn, s.IsVIPActivationInProgress)
 		if res.InterruptedByVIP {
 			log.Printf("[Reshard] Paused series shard %s verification for VIP activation.", targetShard)
 			return true
@@ -995,10 +996,23 @@ func (s *Syncer) embyPathForLegacyRel(itemType, rel string) string {
 	return ""
 }
 
+func shardForLegacyRel(itemType, rel string) string {
+	relSlash := filepath.ToSlash(strings.TrimSpace(rel))
+	shardPrefix := models.ShardedBaseDirName(itemType) + "/"
+	if strings.HasPrefix(relSlash, shardPrefix) {
+		rest := strings.TrimPrefix(relSlash, shardPrefix)
+		if parts := strings.SplitN(rest, "/", 2); len(parts) == 2 {
+			return strings.TrimSpace(parts[0])
+		}
+	}
+	return ""
+}
+
 func (s *Syncer) cleanupLegacyType(ctx context.Context, itemType string, targets []cleanupTarget) {
 	cleanedOutputDir := filepath.Clean(s.cfg.OutputDir)
 	removed := 0
 	var deletedEmbyPaths []string
+	vacatedMap := make(map[string]bool)
 
 	for _, t := range targets {
 		if ctx.Err() != nil || s.IsVIPActivationInProgress() {
@@ -1022,6 +1036,7 @@ func (s *Syncer) cleanupLegacyType(ctx context.Context, itemType string, targets
 
 		if err := os.RemoveAll(oldAbs); err == nil {
 			removed++
+			vacatedMap[shardForLegacyRel(itemType, rel)] = true
 			if itemType == "series" {
 				_ = s.database.ClearSeriesLegacyPath(t.itemID)
 			} else {
@@ -1037,6 +1052,12 @@ func (s *Syncer) cleanupLegacyType(ctx context.Context, itemType string, targets
 		return
 	}
 
+	vacatedShards := make([]string, 0, len(vacatedMap))
+	for sh := range vacatedMap {
+		vacatedShards = append(vacatedShards, sh)
+	}
+	sort.Strings(vacatedShards)
+
 	log.Printf("[Reshard] Bulk legacy cleanup removed %d verified %s folder(s); waiting for Emby prune sync...", removed, itemType)
 	if s.embyClient != nil && s.embyClient.IsConfigured() {
 		if s.embyClient.HasRealtimeMonitor(itemType) && len(deletedEmbyPaths) > 0 && len(deletedEmbyPaths) <= 500 {
@@ -1048,11 +1069,24 @@ func (s *Syncer) cleanupLegacyType(ctx context.Context, itemType string, targets
 				_ = s.embyClient.NotifyPathsUpdated(ctx, deletedEmbyPaths[i:end], "Deleted")
 			}
 		}
-		res := s.embyClient.WaitForLibraryBatchSync(ctx, itemType, -1, 0, nil, s.IsVIPActivationInProgress)
-		if res.InterruptedByVIP {
-			log.Printf("[Reshard] Legacy %s prune sync yielded to VIP activation after %s.", itemType, formatDuration(res.Duration))
+		var totalDur time.Duration
+		interrupted := false
+		for _, vacatedShard := range vacatedShards {
+			if ctx.Err() != nil || s.IsVIPActivationInProgress() {
+				interrupted = true
+				break
+			}
+			res := s.embyClient.WaitForLibraryBatchSyncForShard(ctx, itemType, vacatedShard, -1, 0, nil, s.IsVIPActivationInProgress)
+			totalDur += res.Duration
+			if res.InterruptedByVIP {
+				interrupted = true
+				break
+			}
+		}
+		if interrupted {
+			log.Printf("[Reshard] Legacy %s prune sync yielded to VIP activation after %s.", itemType, formatDuration(totalDur))
 		} else {
-			log.Printf("[Reshard] Legacy %s prune sync completed in %s.", itemType, formatDuration(res.Duration))
+			log.Printf("[Reshard] Legacy %s prune sync completed in %s.", itemType, formatDuration(totalDur))
 		}
 	}
 
