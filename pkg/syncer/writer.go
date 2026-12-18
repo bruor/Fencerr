@@ -93,9 +93,13 @@ func (s *Syncer) WriteMovieFilesDetailed(mst *db.MovieState, variants []*db.Stre
 	if mst == nil {
 		return 0, false, nil
 	}
-	moviesRoot := filepath.Join(s.cfg.OutputDir, "Movies")
 	cleanTitle := sanitizer.CleanTitle(mst.Title)
 	canonicalFolder := sanitizer.BuildFolderName(cleanTitle, mst.Year, mst.TMDBID, mst.IMDBID)
+	resolvedShard, moviesRoot, assignDB := s.resolveItemWriteRoot("movie", mst.Shard, mst.MovieID, mst.TMDBID, mst.IMDBID, canonicalFolder, mst.FolderName, cleanTitle, mst.Year)
+	if assignDB && s.database != nil {
+		_ = s.database.UpdateMovieShard(mst.MovieID, resolvedShard)
+		mst.Shard = resolvedShard
+	}
 
 	movieDir, migrated := ensureCanonicalFolder(moviesRoot, canonicalFolder, mst.FolderName, cleanTitle, mst.Year)
 	if mst.FolderName != canonicalFolder && s.database != nil {
@@ -164,9 +168,13 @@ func (s *Syncer) WriteSeriesShellDetailed(st *db.SeriesState) (newFiles int, mig
 	if st == nil {
 		return 0, false, nil
 	}
-	tvRoot := filepath.Join(s.cfg.OutputDir, "TV Shows")
 	cleanTitle := sanitizer.CleanTitle(st.Title)
 	canonicalFolder := sanitizer.BuildFolderName(cleanTitle, st.Year, st.TMDBID, st.IMDBID)
+	resolvedShard, tvRoot, assignDB := s.resolveItemWriteRoot("series", st.Shard, st.SeriesID, st.TMDBID, st.IMDBID, canonicalFolder, st.FolderName, cleanTitle, st.Year)
+	if assignDB && s.database != nil {
+		_ = s.database.UpdateSeriesShard(st.SeriesID, resolvedShard)
+		st.Shard = resolvedShard
+	}
 
 	seriesDir, migrated := ensureCanonicalFolder(tvRoot, canonicalFolder, st.FolderName, cleanTitle, st.Year)
 	if st.FolderName != canonicalFolder && s.database != nil {
@@ -215,7 +223,7 @@ func (s *Syncer) WriteActivatedSeriesFilesDetailed(st *db.SeriesState, episodes 
 	if st == nil || len(episodes) == 0 {
 		return 0, nil, nil
 	}
-	tvRoot := filepath.Join(s.cfg.OutputDir, "TV Shows")
+	tvRoot := models.ItemRootDir(s.cfg.OutputDir, "series", st.Shard)
 	cleanTitle := sanitizer.CleanTitle(st.Title)
 	canonicalFolder := sanitizer.BuildFolderName(cleanTitle, st.Year, st.TMDBID, st.IMDBID)
 
@@ -228,12 +236,22 @@ func (s *Syncer) WriteActivatedSeriesFilesDetailed(st *db.SeriesState, episodes 
 	_ = os.Remove(filepath.Join(seriesDir, "tvshow.nfo"))
 	cleanLegacySpecialsPlaceholder(seriesDir)
 
-	// Remove Season 01 activation NFO placeholders
+	// Remove Season 01 activation NFO placeholders (and any pending-cleanup legacy copy NFO if activated mid-reshard)
 	season1Dir := filepath.Join(seriesDir, "Season 01")
 	if entries, rErr := os.ReadDir(season1Dir); rErr == nil {
 		for _, entry := range entries {
 			if strings.HasSuffix(entry.Name(), ".nfo") && strings.Contains(entry.Name(), "S01E01") {
 				_ = os.Remove(filepath.Join(season1Dir, entry.Name()))
+			}
+		}
+	}
+	if st.LegacyPath != "" && !filepath.IsAbs(st.LegacyPath) {
+		legacyS1 := filepath.Join(s.cfg.OutputDir, st.LegacyPath, "Season 01")
+		if entries, rErr := os.ReadDir(legacyS1); rErr == nil {
+			for _, entry := range entries {
+				if strings.HasSuffix(entry.Name(), ".nfo") && strings.Contains(entry.Name(), "S01E01") {
+					_ = os.Remove(filepath.Join(legacyS1, entry.Name()))
+				}
 			}
 		}
 	}

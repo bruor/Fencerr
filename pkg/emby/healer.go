@@ -26,6 +26,7 @@ type PlaybackEvent struct {
 	IMDBID       string
 	Title        string
 	FolderName   string
+	Shard        string
 	Season       int
 	Episode      int
 	VariantKey   string
@@ -86,9 +87,14 @@ func NewHealer(
 	}
 }
 
-// InvalidateItem implements Layer 1 proactive invalidation: touches the .strm file's mtime,
-// notifies Emby that the directory was Modified, and triggers a FullRefresh on the item.
+// InvalidateItem implements Layer 1 proactive invalidation in the legacy root.
 func (h *Healer) InvalidateItem(ctx context.Context, itemType, tmdbID, imdbID, title, folderName string, season, episode int, strmPath string) error {
+	return h.InvalidateItemInShard(ctx, itemType, "", tmdbID, imdbID, title, folderName, season, episode, strmPath)
+}
+
+// InvalidateItemInShard implements Layer 1 proactive invalidation: touches the .strm file's mtime,
+// notifies Emby that the shard/legacy directory was Modified, and triggers a FullRefresh on the item.
+func (h *Healer) InvalidateItemInShard(ctx context.Context, itemType, shard, tmdbID, imdbID, title, folderName string, season, episode int, strmPath string) error {
 	if strmPath != "" {
 		if _, err := os.Stat(strmPath); err == nil {
 			now := time.Now()
@@ -120,7 +126,7 @@ func (h *Healer) InvalidateItem(ctx context.Context, itemType, tmdbID, imdbID, t
 
 	if embyItemID != "" {
 		if folderName != "" {
-			_ = h.emby.NotifyMediaUpdated(ctx, itemType, folderName, "Modified")
+			_ = h.emby.NotifyMediaUpdatedInShard(ctx, itemType, shard, folderName, "Modified")
 		}
 		return h.emby.RefreshItemByID(ctx, embyItemID)
 	}
@@ -336,7 +342,7 @@ func (h *Healer) evaluateAndHeal(ctx context.Context, key string, ev PlaybackEve
 	}
 
 	// Default Soft Heal: bump .strm mtime + Modified + targeted FullRefresh
-	if invErr := h.InvalidateItem(ctx, ev.ItemType, ev.TMDBID, ev.IMDBID, ev.Title, ev.FolderName, ev.Season, ev.Episode, ev.STRMPath); invErr != nil {
+	if invErr := h.InvalidateItemInShard(ctx, ev.ItemType, ev.Shard, ev.TMDBID, ev.IMDBID, ev.Title, ev.FolderName, ev.Season, ev.Episode, ev.STRMPath); invErr != nil {
 		log.Printf("[Healer] Soft Heal error for %q: %v", ev.Title, invErr)
 		return
 	}
@@ -357,14 +363,14 @@ func (h *Healer) performHardPurge(ctx context.Context, ev PlaybackEvent, embyIte
 	if err := os.Rename(ev.STRMPath, tmpPath); err != nil {
 		return err
 	}
-	_ = h.emby.NotifyMediaUpdated(ctx, ev.ItemType, ev.FolderName, "Deleted")
+	_ = h.emby.NotifyMediaUpdatedInShard(ctx, ev.ItemType, ev.Shard, ev.FolderName, "Deleted")
 	time.Sleep(h.hardPurgeWait)
 	if err := os.Rename(tmpPath, ev.STRMPath); err != nil {
 		return err
 	}
 	now := time.Now()
 	_ = os.Chtimes(ev.STRMPath, now, now)
-	_ = h.emby.NotifyMediaUpdated(ctx, ev.ItemType, ev.FolderName, "Created")
+	_ = h.emby.NotifyMediaUpdatedInShard(ctx, ev.ItemType, ev.Shard, ev.FolderName, "Created")
 	_ = h.emby.RefreshItemByID(ctx, embyItemID)
 	log.Printf("[Healer] Hard Purge completed for %s %q (Emby ID: %s).", ev.ItemType, ev.Title, embyItemID)
 	return nil

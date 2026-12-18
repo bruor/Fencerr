@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"dp2strm/pkg/models"
+	"dp2strm/pkg/sanitizer"
 )
 
 // MovieState represents the SQLite record for a Movie entity.
@@ -25,6 +26,8 @@ type MovieState struct {
 	ActivatedAt   *time.Time
 	LastCheckedAt *time.Time
 	DeletedAt     *time.Time
+	Shard         string
+	LegacyPath    string
 }
 
 // SeriesState represents the SQLite record for a TV series entity.
@@ -46,10 +49,12 @@ type SeriesState struct {
 	ActivationRetryAfter *time.Time
 	PendingRecheckAfter  *time.Time
 	DeletedAt            *time.Time
+	Shard                string
+	LegacyPath           string
 }
 
-const movieSelectColumns = `movie_id, tmdb_id, imdb_id, title, year, folder_name, category_name, rating, added_at, is_activated, activated_at, last_checked_at, deleted_at`
-const seriesSelectColumns = `series_id, tmdb_id, imdb_id, title, year, folder_name, category_name, rating, is_activated, activated_at, last_episode_count, last_modified, last_checked_at, last_refreshed_at, activation_retry_after, pending_recheck_after, deleted_at`
+const movieSelectColumns = `movie_id, tmdb_id, imdb_id, title, year, folder_name, category_name, rating, added_at, is_activated, activated_at, last_checked_at, deleted_at, shard, legacy_path`
+const seriesSelectColumns = `series_id, tmdb_id, imdb_id, title, year, folder_name, category_name, rating, is_activated, activated_at, last_episode_count, last_modified, last_checked_at, last_refreshed_at, activation_retry_after, pending_recheck_after, deleted_at, shard, legacy_path`
 
 func (d *DB) scanMovieRow(scanner interface{ Scan(...any) error }) (*MovieState, error) {
 	var m MovieState
@@ -57,7 +62,7 @@ func (d *DB) scanMovieRow(scanner interface{ Scan(...any) error }) (*MovieState,
 	err := scanner.Scan(
 		&m.MovieID, &m.TMDBID, &m.IMDBID, &m.Title, &m.Year, &m.FolderName,
 		&m.CategoryName, &m.Rating, &m.AddedAt, &m.IsActivated,
-		&actAt, &chkAt, &delAt,
+		&actAt, &chkAt, &delAt, &m.Shard, &m.LegacyPath,
 	)
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -84,7 +89,7 @@ func (d *DB) scanSeriesRow(scanner interface{ Scan(...any) error }) (*SeriesStat
 		&s.SeriesID, &s.TMDBID, &s.IMDBID, &s.Title, &s.Year, &s.FolderName,
 		&s.CategoryName, &s.Rating, &s.IsActivated, &actAt,
 		&s.LastEpisodeCount, &s.LastModified, &chkAt, &refAt,
-		&retryAt, &recheckAt, &delAt,
+		&retryAt, &recheckAt, &delAt, &s.Shard, &s.LegacyPath,
 	)
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -186,39 +191,56 @@ func (d *DB) GetMovieIDByIdentifier(identifier string) (int, string, error) {
 // UpsertMovieFromSync inserts or updates a movie during catalog sync, clearing deleted_at
 // and migrating any superseded older movie_id row matching the same fingerprint.
 func (d *DB) UpsertMovieFromSync(m MovieState, checkedAt time.Time) (oldFolder string, supersededID int, folderChanged bool, err error) {
+	oldFolder, _, _, supersededID, folderChanged, err = d.UpsertMovieFromSyncDetailed(m, checkedAt)
+	return oldFolder, supersededID, folderChanged, err
+}
+
+// UpsertMovieFromSyncDetailed inserts or updates a movie and also returns the superseded/existing
+// shard and effective shard preserved on the winning row.
+func (d *DB) UpsertMovieFromSyncDetailed(m MovieState, checkedAt time.Time) (oldFolder, oldShard, effectiveShard string, supersededID int, folderChanged bool, err error) {
 	nowStr := formatDBTime(checkedAt)
 	tx, err := d.conn.Begin()
 	if err != nil {
-		return "", 0, false, err
+		return "", "", "", 0, false, err
 	}
 	defer tx.Rollback()
 
 	// Find any existing row by ID first, else by TMDB / IMDB / (Title + Year).
 	var existingID int
-	var existingFolder string
+	var existingFolder, existingShard, existingLegacy string
 	var existingActivated bool
 	var existingActAt sql.NullTime
 
-	err = tx.QueryRow(`SELECT movie_id, folder_name, is_activated, activated_at FROM movie_state WHERE movie_id = ?`, m.MovieID).
-		Scan(&existingID, &existingFolder, &existingActivated, &existingActAt)
+	err = tx.QueryRow(`SELECT movie_id, folder_name, shard, legacy_path, is_activated, activated_at FROM movie_state WHERE movie_id = ?`, m.MovieID).
+		Scan(&existingID, &existingFolder, &existingShard, &existingLegacy, &existingActivated, &existingActAt)
 	if err == sql.ErrNoRows {
 		existingID = 0
 	} else if err != nil {
-		return "", 0, false, err
+		return "", "", "", 0, false, err
 	}
+	oldShard = existingShard
 
 	// Check for superseded row under a different ID matching TMDB, IMDB, or Title+Year.
 	if m.TMDBID != "" && m.TMDBID != "0" {
 		var sID int
-		var sFolder string
+		var sFolder, sShard, sLegacy string
 		var sAct bool
 		var sActAt sql.NullTime
-		sErr := tx.QueryRow(`SELECT movie_id, folder_name, is_activated, activated_at FROM movie_state WHERE tmdb_id = ? AND movie_id != ? ORDER BY movie_id DESC LIMIT 1`, m.TMDBID, m.MovieID).
-			Scan(&sID, &sFolder, &sAct, &sActAt)
+		sErr := tx.QueryRow(`SELECT movie_id, folder_name, shard, legacy_path, is_activated, activated_at FROM movie_state WHERE tmdb_id = ? AND movie_id != ? ORDER BY movie_id DESC LIMIT 1`, m.TMDBID, m.MovieID).
+			Scan(&sID, &sFolder, &sShard, &sLegacy, &sAct, &sActAt)
 		if sErr == nil && sID > 0 {
 			supersededID = sID
 			if existingFolder == "" {
 				existingFolder = sFolder
+				oldShard = sShard
+			} else if existingID == 0 {
+				oldShard = sShard
+			}
+			if existingShard == "" {
+				existingShard = sShard
+			}
+			if existingLegacy == "" {
+				existingLegacy = sLegacy
 			}
 			if sAct {
 				existingActivated = true
@@ -230,15 +252,24 @@ func (d *DB) UpsertMovieFromSync(m MovieState, checkedAt time.Time) (oldFolder s
 	}
 	if supersededID == 0 && m.IMDBID != "" {
 		var sID int
-		var sFolder string
+		var sFolder, sShard, sLegacy string
 		var sAct bool
 		var sActAt sql.NullTime
-		sErr := tx.QueryRow(`SELECT movie_id, folder_name, is_activated, activated_at FROM movie_state WHERE imdb_id = ? AND movie_id != ? ORDER BY movie_id DESC LIMIT 1`, m.IMDBID, m.MovieID).
-			Scan(&sID, &sFolder, &sAct, &sActAt)
+		sErr := tx.QueryRow(`SELECT movie_id, folder_name, shard, legacy_path, is_activated, activated_at FROM movie_state WHERE imdb_id = ? AND movie_id != ? ORDER BY movie_id DESC LIMIT 1`, m.IMDBID, m.MovieID).
+			Scan(&sID, &sFolder, &sShard, &sLegacy, &sAct, &sActAt)
 		if sErr == nil && sID > 0 {
 			supersededID = sID
 			if existingFolder == "" {
 				existingFolder = sFolder
+				oldShard = sShard
+			} else if existingID == 0 {
+				oldShard = sShard
+			}
+			if existingShard == "" {
+				existingShard = sShard
+			}
+			if existingLegacy == "" {
+				existingLegacy = sLegacy
 			}
 			if sAct {
 				existingActivated = true
@@ -250,15 +281,24 @@ func (d *DB) UpsertMovieFromSync(m MovieState, checkedAt time.Time) (oldFolder s
 	}
 	if supersededID == 0 && m.Title != "" && m.Year > 0 {
 		var sID int
-		var sFolder string
+		var sFolder, sShard, sLegacy string
 		var sAct bool
 		var sActAt sql.NullTime
-		sErr := tx.QueryRow(`SELECT movie_id, folder_name, is_activated, activated_at FROM movie_state WHERE title = ? AND year = ? AND movie_id != ? AND (tmdb_id = '' OR tmdb_id = '0') AND imdb_id = '' ORDER BY movie_id DESC LIMIT 1`, m.Title, m.Year, m.MovieID).
-			Scan(&sID, &sFolder, &sAct, &sActAt)
+		sErr := tx.QueryRow(`SELECT movie_id, folder_name, shard, legacy_path, is_activated, activated_at FROM movie_state WHERE title = ? AND year = ? AND movie_id != ? AND (tmdb_id = '' OR tmdb_id = '0') AND imdb_id = '' ORDER BY movie_id DESC LIMIT 1`, m.Title, m.Year, m.MovieID).
+			Scan(&sID, &sFolder, &sShard, &sLegacy, &sAct, &sActAt)
 		if sErr == nil && sID > 0 {
 			supersededID = sID
 			if existingFolder == "" {
 				existingFolder = sFolder
+				oldShard = sShard
+			} else if existingID == 0 {
+				oldShard = sShard
+			}
+			if existingShard == "" {
+				existingShard = sShard
+			}
+			if existingLegacy == "" {
+				existingLegacy = sLegacy
 			}
 			if sAct {
 				existingActivated = true
@@ -284,9 +324,17 @@ func (d *DB) UpsertMovieFromSync(m MovieState, checkedAt time.Time) (oldFolder s
 		actAtParam = nowStr
 	}
 
+	insertShard := m.Shard
+	insertLegacy := m.LegacyPath
+	if existingID > 0 || supersededID > 0 {
+		insertShard = existingShard
+		insertLegacy = existingLegacy
+	}
+	effectiveShard = insertShard
+
 	_, err = tx.Exec(`
-		INSERT INTO movie_state (movie_id, tmdb_id, imdb_id, title, year, folder_name, category_name, rating, added_at, is_activated, activated_at, last_checked_at, deleted_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+		INSERT INTO movie_state (movie_id, tmdb_id, imdb_id, title, year, folder_name, category_name, rating, added_at, is_activated, activated_at, last_checked_at, deleted_at, shard, legacy_path)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
 		ON CONFLICT(movie_id) DO UPDATE SET
 			tmdb_id = CASE WHEN EXCLUDED.tmdb_id != '' THEN EXCLUDED.tmdb_id ELSE movie_state.tmdb_id END,
 			imdb_id = CASE WHEN EXCLUDED.imdb_id != '' THEN EXCLUDED.imdb_id ELSE movie_state.imdb_id END,
@@ -299,18 +347,20 @@ func (d *DB) UpsertMovieFromSync(m MovieState, checkedAt time.Time) (oldFolder s
 			is_activated = CASE WHEN EXCLUDED.is_activated = 1 THEN 1 ELSE movie_state.is_activated END,
 			activated_at = COALESCE(movie_state.activated_at, EXCLUDED.activated_at),
 			last_checked_at = EXCLUDED.last_checked_at,
-			deleted_at = NULL;
-	`, m.MovieID, m.TMDBID, m.IMDBID, m.Title, m.Year, m.FolderName, m.CategoryName, m.Rating, m.AddedAt, actFlag, actAtParam, nowStr)
+			deleted_at = NULL,
+			shard = CASE WHEN movie_state.shard != '' THEN movie_state.shard ELSE EXCLUDED.shard END,
+			legacy_path = CASE WHEN movie_state.legacy_path != '' THEN movie_state.legacy_path ELSE EXCLUDED.legacy_path END;
+	`, m.MovieID, m.TMDBID, m.IMDBID, m.Title, m.Year, m.FolderName, m.CategoryName, m.Rating, m.AddedAt, actFlag, actAtParam, nowStr, insertShard, insertLegacy)
 	if err != nil {
-		return "", 0, false, err
+		return "", "", "", 0, false, err
 	}
 
 	if err := tx.Commit(); err != nil {
-		return "", 0, false, err
+		return "", "", "", 0, false, err
 	}
 
 	folderChanged = existingFolder != "" && existingFolder != m.FolderName
-	return existingFolder, supersededID, folderChanged, nil
+	return existingFolder, oldShard, effectiveShard, supersededID, folderChanged, nil
 }
 
 func (d *DB) UpdateMovieFolderName(movieID int, folderName string) error {
@@ -481,22 +531,30 @@ func (d *DB) GetSeriesIDByIdentifier(identifier string) (int, string, error) {
 // IMPORTANT: When is_activated = 1, last_modified is intentionally preserved in SQLite until
 // episode variants are actually fetched and written, ensuring crash-safe episode diffing.
 func (d *DB) UpsertSeriesFromSync(s SeriesState, checkedAt time.Time) (existing *SeriesState, oldFolder string, supersededID int, isNew bool, err error) {
+	existing, oldFolder, _, _, supersededID, isNew, err = d.UpsertSeriesFromSyncDetailed(s, checkedAt)
+	return existing, oldFolder, supersededID, isNew, err
+}
+
+// UpsertSeriesFromSyncDetailed inserts or updates series metadata and returns the prior/superseded
+// shard alongside the effective shard preserved on the winning row.
+func (d *DB) UpsertSeriesFromSyncDetailed(s SeriesState, checkedAt time.Time) (existing *SeriesState, oldFolder, oldShard, effectiveShard string, supersededID int, isNew bool, err error) {
 	nowStr := formatDBTime(checkedAt)
 	tx, err := d.conn.Begin()
 	if err != nil {
-		return nil, "", 0, false, err
+		return nil, "", "", "", 0, false, err
 	}
 	defer tx.Rollback()
 
 	curRow, err := d.scanSeriesRow(tx.QueryRow(`SELECT `+seriesSelectColumns+` FROM series_state WHERE series_id = ?`, s.SeriesID))
 	if err != nil {
-		return nil, "", 0, false, err
+		return nil, "", "", "", 0, false, err
 	}
 	if curRow == nil {
 		isNew = true
 	} else {
 		existing = curRow
 		oldFolder = curRow.FolderName
+		oldShard = curRow.Shard
 	}
 
 	// Check for superseded record under an older series_id matching the same fingerprint
@@ -515,6 +573,9 @@ func (d *DB) UpsertSeriesFromSync(s SeriesState, checkedAt time.Time) (existing 
 		supersededID = sup.SeriesID
 		if oldFolder == "" {
 			oldFolder = sup.FolderName
+			oldShard = sup.Shard
+		} else if curRow == nil {
+			oldShard = sup.Shard
 		}
 		if existing == nil {
 			existing = sup
@@ -526,6 +587,12 @@ func (d *DB) UpsertSeriesFromSync(s SeriesState, checkedAt time.Time) (existing 
 			}
 			if sup.LastModified > existing.LastModified {
 				existing.LastModified = sup.LastModified
+			}
+			if existing.Shard == "" {
+				existing.Shard = sup.Shard
+			}
+			if existing.LegacyPath == "" {
+				existing.LegacyPath = sup.LegacyPath
 			}
 		}
 		_, _ = tx.Exec(`UPDATE OR IGNORE stream_variants SET item_id = ? WHERE item_type = 'series' AND item_id = ?`, s.SeriesID, supersededID)
@@ -539,6 +606,8 @@ func (d *DB) UpsertSeriesFromSync(s SeriesState, checkedAt time.Time) (existing 
 	var lastEpCount int
 	storedLastModified := s.LastModified
 	var lastRefParam, retryParam, recheckParam any
+	insertShard := s.Shard
+	insertLegacy := s.LegacyPath
 
 	if existing != nil {
 		isActivated = existing.IsActivated
@@ -559,15 +628,18 @@ func (d *DB) UpsertSeriesFromSync(s SeriesState, checkedAt time.Time) (existing 
 		if existing.PendingRecheckAfter != nil {
 			recheckParam = formatDBTime(*existing.PendingRecheckAfter)
 		}
+		insertShard = existing.Shard
+		insertLegacy = existing.LegacyPath
 	}
+	effectiveShard = insertShard
 
 	_, err = tx.Exec(`
 		INSERT INTO series_state (
 			series_id, tmdb_id, imdb_id, title, year, folder_name, category_name, rating,
 			is_activated, activated_at, last_episode_count, last_modified, last_checked_at,
-			last_refreshed_at, activation_retry_after, pending_recheck_after, deleted_at
+			last_refreshed_at, activation_retry_after, pending_recheck_after, deleted_at, shard, legacy_path
 		)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
 		ON CONFLICT(series_id) DO UPDATE SET
 			tmdb_id = CASE WHEN EXCLUDED.tmdb_id != '' THEN EXCLUDED.tmdb_id ELSE series_state.tmdb_id END,
 			imdb_id = CASE WHEN EXCLUDED.imdb_id != '' THEN EXCLUDED.imdb_id ELSE series_state.imdb_id END,
@@ -580,20 +652,22 @@ func (d *DB) UpsertSeriesFromSync(s SeriesState, checkedAt time.Time) (existing 
 			activated_at = COALESCE(series_state.activated_at, EXCLUDED.activated_at),
 			last_modified = CASE WHEN series_state.is_activated = 0 THEN EXCLUDED.last_modified ELSE series_state.last_modified END,
 			last_checked_at = EXCLUDED.last_checked_at,
-			deleted_at = NULL;
+			deleted_at = NULL,
+			shard = CASE WHEN series_state.shard != '' THEN series_state.shard ELSE EXCLUDED.shard END,
+			legacy_path = CASE WHEN series_state.legacy_path != '' THEN series_state.legacy_path ELSE EXCLUDED.legacy_path END;
 	`, s.SeriesID, s.TMDBID, s.IMDBID, s.Title, s.Year, s.FolderName, s.CategoryName, s.Rating,
 		isActivated, actAtParam, lastEpCount, storedLastModified, nowStr,
-		lastRefParam, retryParam, recheckParam,
+		lastRefParam, retryParam, recheckParam, insertShard, insertLegacy,
 	)
 	if err != nil {
-		return nil, "", 0, false, err
+		return nil, "", "", "", 0, false, err
 	}
 
 	if err := tx.Commit(); err != nil {
-		return nil, "", 0, false, err
+		return nil, "", "", "", 0, false, err
 	}
 
-	return existing, oldFolder, supersededID, isNew, nil
+	return existing, oldFolder, oldShard, effectiveShard, supersededID, isNew, nil
 }
 
 func (d *DB) SetSeriesActivated(seriesID int, tmdbID, title string) error {
@@ -906,4 +980,449 @@ func deleteItemInTx(tx *sql.Tx, itemType string, itemID int) error {
 	}
 	_, err := tx.Exec(`DELETE FROM series_state WHERE series_id = ?`, itemID)
 	return err
+}
+
+// UpdateMovieShard persists the shard assignment on movie_state and active queue tasks.
+func (d *DB) UpdateMovieShard(movieID int, shard string) error {
+	tx, err := d.conn.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE movie_state SET shard = ? WHERE movie_id = ?`, shard, movieID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE sync_queue SET shard = ? WHERE item_type = 'movie' AND item_id = ? AND status IN ('pending', 'in_progress')`, shard, movieID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// UpdateSeriesShard persists the shard assignment on series_state and active queue tasks.
+func (d *DB) UpdateSeriesShard(seriesID int, shard string) error {
+	tx, err := d.conn.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE series_state SET shard = ? WHERE series_id = ?`, shard, seriesID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE sync_queue SET shard = ? WHERE item_type = 'series' AND item_id = ? AND status IN ('pending', 'in_progress')`, shard, seriesID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// MarkMovieResharded records a verified shard copy and queues its previous folder for bulk legacy cleanup.
+func (d *DB) MarkMovieResharded(movieID int, newShard, legacyRelPath string) error {
+	tx, err := d.conn.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE movie_state SET shard = ?, legacy_path = ? WHERE movie_id = ?`, newShard, legacyRelPath, movieID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE sync_queue SET shard = ? WHERE item_type = 'movie' AND item_id = ? AND status IN ('pending', 'in_progress')`, newShard, movieID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// MarkSeriesResharded records a verified shard copy and queues its previous folder for bulk legacy cleanup.
+func (d *DB) MarkSeriesResharded(seriesID int, newShard, legacyRelPath string) error {
+	tx, err := d.conn.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE series_state SET shard = ?, legacy_path = ? WHERE series_id = ?`, newShard, legacyRelPath, seriesID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE sync_queue SET shard = ? WHERE item_type = 'series' AND item_id = ? AND status IN ('pending', 'in_progress')`, newShard, seriesID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// ClearMovieLegacyPath clears legacy_path after post-window bulk cleanup removes the old directory.
+func (d *DB) ClearMovieLegacyPath(movieID int) error {
+	_, err := d.conn.Exec(`UPDATE movie_state SET legacy_path = '' WHERE movie_id = ?`, movieID)
+	return err
+}
+
+// ClearSeriesLegacyPath clears legacy_path after post-window bulk cleanup removes the old directory.
+func (d *DB) ClearSeriesLegacyPath(seriesID int) error {
+	_, err := d.conn.Exec(`UPDATE series_state SET legacy_path = '' WHERE series_id = ?`, seriesID)
+	return err
+}
+
+// GetMoviesPendingLegacyCleanup returns movies whose resharded copy was verified and old folder awaits cleanup.
+func (d *DB) GetMoviesPendingLegacyCleanup() ([]*MovieState, error) {
+	rows, err := d.conn.Query(`SELECT ` + movieSelectColumns + ` FROM movie_state WHERE legacy_path != ''`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*MovieState
+	for rows.Next() {
+		if m, sErr := d.scanMovieRow(rows); sErr == nil && m != nil {
+			out = append(out, m)
+		}
+	}
+	return out, rows.Err()
+}
+
+// GetSeriesPendingLegacyCleanup returns series whose resharded copy was verified and old folder awaits cleanup.
+func (d *DB) GetSeriesPendingLegacyCleanup() ([]*SeriesState, error) {
+	rows, err := d.conn.Query(`SELECT ` + seriesSelectColumns + ` FROM series_state WHERE legacy_path != ''`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*SeriesState
+	for rows.Next() {
+		if s, sErr := d.scanSeriesRow(rows); sErr == nil && s != nil {
+			out = append(out, s)
+		}
+	}
+	return out, rows.Err()
+}
+
+// GetReshardMovieBatch selects up to limit movies targeting a single shard for overnight resharding.
+// Legacy flat items (shard = ”) drain completely before mismatched-shard expansion items (16->32->64).
+func firstSkipMap(skipIDs ...map[int]bool) map[int]bool {
+	if len(skipIDs) > 0 {
+		return skipIDs[0]
+	}
+	return nil
+}
+
+func (d *DB) GetReshardMovieBatch(shardCount, limit int, skipIDs ...map[int]bool) (targetShard string, items []*MovieState, err error) {
+	if shardCount <= 0 || limit <= 0 {
+		return "", nil, nil
+	}
+	skip := firstSkipMap(skipIDs...)
+	targetShard, items, err = d.scanReshardMovies(false, shardCount, limit, skip)
+	if err != nil || len(items) > 0 {
+		return targetShard, items, err
+	}
+	return d.scanReshardMovies(true, shardCount, limit, skip)
+}
+
+func (d *DB) scanReshardMovies(mismatched bool, shardCount, limit int, skipIDs map[int]bool) (string, []*MovieState, error) {
+	shardCond := "shard = ''"
+	if mismatched {
+		shardCond = "shard != ''"
+	}
+	query := fmt.Sprintf(`
+		SELECT %s FROM movie_state
+		WHERE deleted_at IS NULL
+		  AND %s
+		  AND legacy_path = ''
+		  AND folder_name != ''
+		  AND NOT EXISTS (
+			  SELECT 1 FROM sync_queue sq
+			  WHERE sq.item_type = 'movie' AND sq.item_id = movie_state.movie_id
+			    AND sq.action IN ('write_movie', 'reconcile_movie')
+			    AND sq.status IN ('pending', 'in_progress')
+		  )
+		ORDER BY added_at DESC, movie_id DESC;
+	`, movieSelectColumns, shardCond)
+
+	rows, err := d.conn.Query(query)
+	if err != nil {
+		return "", nil, err
+	}
+	defer rows.Close()
+
+	var targetShard string
+	var items []*MovieState
+	for rows.Next() {
+		m, sErr := d.scanMovieRow(rows)
+		if sErr != nil || m == nil {
+			continue
+		}
+		if skipIDs != nil && skipIDs[m.MovieID] {
+			continue
+		}
+		want := models.ComputeShard("movie", m.MovieID, m.TMDBID, m.IMDBID, m.Title, m.Year, shardCount)
+		if want == "" || want == m.Shard {
+			continue
+		}
+		if targetShard == "" {
+			targetShard = want
+		}
+		if want == targetShard {
+			items = append(items, m)
+			if len(items) >= limit {
+				break
+			}
+		}
+	}
+	return targetShard, items, rows.Err()
+}
+
+// GetReshardSeriesBatch selects up to itemLimit series (bounded by epLimit estimated episodes)
+// targeting a single shard for overnight resharding. Unactivated shows sort ahead of activated ones.
+func (d *DB) GetReshardSeriesBatch(shardCount, itemLimit, epLimit int, skipIDs ...map[int]bool) (targetShard string, items []*SeriesState, err error) {
+	if shardCount <= 0 || itemLimit <= 0 {
+		return "", nil, nil
+	}
+	skip := firstSkipMap(skipIDs...)
+	targetShard, items, err = d.scanReshardSeries(false, shardCount, itemLimit, epLimit, skip)
+	if err != nil || len(items) > 0 {
+		return targetShard, items, err
+	}
+	return d.scanReshardSeries(true, shardCount, itemLimit, epLimit, skip)
+}
+
+func (d *DB) scanReshardSeries(mismatched bool, shardCount, itemLimit, epLimit int, skipIDs map[int]bool) (string, []*SeriesState, error) {
+	shardCond := "shard = ''"
+	if mismatched {
+		shardCond = "shard != ''"
+	}
+	query := fmt.Sprintf(`
+		SELECT %s FROM series_state
+		WHERE deleted_at IS NULL
+		  AND %s
+		  AND legacy_path = ''
+		  AND folder_name != ''
+		  AND NOT EXISTS (
+			  SELECT 1 FROM sync_queue sq
+			  WHERE sq.item_type = 'series' AND sq.item_id = series_state.series_id
+			    AND sq.action IN ('write_series_shell', 'reconcile_series', 'activate')
+			    AND sq.status IN ('pending', 'in_progress')
+		  )
+		ORDER BY is_activated ASC, last_modified DESC, series_id DESC;
+	`, seriesSelectColumns, shardCond)
+
+	rows, err := d.conn.Query(query)
+	if err != nil {
+		return "", nil, err
+	}
+	defer rows.Close()
+
+	var targetShard string
+	var items []*SeriesState
+	totalEps := 0
+	for rows.Next() {
+		s, sErr := d.scanSeriesRow(rows)
+		if sErr != nil || s == nil {
+			continue
+		}
+		if skipIDs != nil && skipIDs[s.SeriesID] {
+			continue
+		}
+		want := models.ComputeShard("series", s.SeriesID, s.TMDBID, s.IMDBID, s.Title, s.Year, shardCount)
+		if want == "" || want == s.Shard {
+			continue
+		}
+		if targetShard == "" {
+			targetShard = want
+		}
+		if want != targetShard {
+			continue
+		}
+		epCost := 1
+		if s.IsActivated && s.LastEpisodeCount > 1 {
+			epCost = s.LastEpisodeCount
+		}
+		if len(items) > 0 && epLimit > 0 && totalEps+epCost > epLimit {
+			continue
+		}
+		items = append(items, s)
+		totalEps += epCost
+		if len(items) >= itemLimit || (epLimit > 0 && totalEps >= epLimit) {
+			break
+		}
+	}
+	return targetShard, items, rows.Err()
+}
+
+// ShardStats summarizes legacy vs sharded counts and pending legacy cleanup items.
+type ShardStats struct {
+	LegacyMovies         int `json:"legacy_movies"`
+	ShardedMovies        int `json:"sharded_movies"`
+	PendingCleanupMovies int `json:"pending_cleanup_movies"`
+	LegacySeries         int `json:"legacy_series"`
+	ShardedSeries        int `json:"sharded_series"`
+	PendingCleanupSeries int `json:"pending_cleanup_series"`
+}
+
+// GetShardStats queries counts of legacy, sharded, and cleanup-pending movies & series.
+func (d *DB) GetShardStats() (ShardStats, error) {
+	var st ShardStats
+	var mLeg, mShd, mCln sql.NullInt64
+	if err := d.conn.QueryRow(`
+		SELECT
+			SUM(CASE WHEN deleted_at IS NULL AND shard = '' THEN 1 ELSE 0 END),
+			SUM(CASE WHEN deleted_at IS NULL AND shard != '' THEN 1 ELSE 0 END),
+			SUM(CASE WHEN legacy_path != '' THEN 1 ELSE 0 END)
+		FROM movie_state;
+	`).Scan(&mLeg, &mShd, &mCln); err != nil {
+		return st, err
+	}
+	st.LegacyMovies = int(mLeg.Int64)
+	st.ShardedMovies = int(mShd.Int64)
+	st.PendingCleanupMovies = int(mCln.Int64)
+
+	var sLeg, sShd, sCln sql.NullInt64
+	if err := d.conn.QueryRow(`
+		SELECT
+			SUM(CASE WHEN deleted_at IS NULL AND shard = '' THEN 1 ELSE 0 END),
+			SUM(CASE WHEN deleted_at IS NULL AND shard != '' THEN 1 ELSE 0 END),
+			SUM(CASE WHEN legacy_path != '' THEN 1 ELSE 0 END)
+		FROM series_state;
+	`).Scan(&sLeg, &sShd, &sCln); err != nil {
+		return st, err
+	}
+	st.LegacySeries = int(sLeg.Int64)
+	st.ShardedSeries = int(sShd.Int64)
+	st.PendingCleanupSeries = int(sCln.Int64)
+	return st, nil
+}
+
+// BackfillUnwrittenQueueShards assigns shards to pending unwritten queue tasks whose item folders do
+// not yet exist in existingLegacyFolders, and keeps sync_queue.shard synchronized with state rows.
+func (d *DB) BackfillUnwrittenQueueShards(itemType string, existingLegacyFolders map[string]bool, shardCount int) (int64, error) {
+	if shardCount <= 0 {
+		return 0, nil
+	}
+	var query string
+	if itemType == "movie" {
+		query = `
+			SELECT sq.id, sq.action, sq.shard, m.movie_id, m.tmdb_id, m.imdb_id, m.title, m.year, m.folder_name, m.shard, m.legacy_path
+			FROM sync_queue sq
+			JOIN movie_state m ON m.movie_id = sq.item_id
+			WHERE sq.item_type = 'movie' AND sq.status = 'pending';
+		`
+	} else {
+		query = `
+			SELECT sq.id, sq.action, sq.shard, s.series_id, s.tmdb_id, s.imdb_id, s.title, s.year, s.folder_name, s.shard, s.legacy_path
+			FROM sync_queue sq
+			JOIN series_state s ON s.series_id = sq.item_id
+			WHERE sq.item_type = 'series' AND sq.status = 'pending';
+		`
+	}
+
+	rows, err := d.conn.Query(query)
+	if err != nil {
+		return 0, err
+	}
+
+	type shardBackfill struct {
+		queueID     int
+		itemID      int
+		newShard    string
+		updateState bool
+		updateQueue bool
+	}
+	var updates []shardBackfill
+	for rows.Next() {
+		var qID, itemID, year int
+		var action, sqShard, tmdbID, imdbID, title, folderName, stateShard, legacyPath string
+		if sErr := rows.Scan(&qID, &action, &sqShard, &itemID, &tmdbID, &imdbID, &title, &year, &folderName, &stateShard, &legacyPath); sErr != nil {
+			rows.Close()
+			return 0, sErr
+		}
+
+		if stateShard != "" {
+			if sqShard != stateShard {
+				updates = append(updates, shardBackfill{queueID: qID, newShard: stateShard, updateQueue: true})
+			}
+			continue
+		}
+
+		isWriteOrReconcile := (itemType == "movie" && (action == "write_movie" || action == "reconcile_movie")) ||
+			(itemType == "series" && (action == "write_series_shell" || action == "reconcile_series"))
+		if !isWriteOrReconcile || legacyPath != "" {
+			continue
+		}
+
+		if hasFolderInSet(existingLegacyFolders, folderName, title, year, tmdbID, imdbID) {
+			continue
+		}
+
+		newShard := models.ComputeShard(itemType, itemID, tmdbID, imdbID, title, year, shardCount)
+		if newShard != "" {
+			updates = append(updates, shardBackfill{
+				queueID:     qID,
+				itemID:      itemID,
+				newShard:    newShard,
+				updateState: true,
+				updateQueue: sqShard != newShard,
+			})
+		}
+	}
+	rErr := rows.Err()
+	rows.Close()
+	if rErr != nil {
+		return 0, rErr
+	}
+	if len(updates) == 0 {
+		return 0, nil
+	}
+
+	tx, err := d.conn.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	stateStmtQuery := `UPDATE movie_state SET shard = ? WHERE movie_id = ?;`
+	if itemType == "series" {
+		stateStmtQuery = `UPDATE series_state SET shard = ? WHERE series_id = ?;`
+	}
+	stateStmt, err := tx.Prepare(stateStmtQuery)
+	if err != nil {
+		return 0, err
+	}
+	defer stateStmt.Close()
+
+	queueStmt, err := tx.Prepare(`UPDATE sync_queue SET shard = ? WHERE id = ?;`)
+	if err != nil {
+		return 0, err
+	}
+	defer queueStmt.Close()
+
+	var assigned int64
+	for _, u := range updates {
+		if u.updateState {
+			if _, err := stateStmt.Exec(u.newShard, u.itemID); err != nil {
+				return 0, err
+			}
+			assigned++
+		}
+		if u.updateQueue {
+			if _, err := queueStmt.Exec(u.newShard, u.queueID); err != nil {
+				return 0, err
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return assigned, nil
+}
+
+func hasFolderInSet(folders map[string]bool, currentFolder, title string, year int, tmdbID, imdbID string) bool {
+	if len(folders) == 0 {
+		return false
+	}
+	if currentFolder != "" && folders[currentFolder] {
+		return true
+	}
+	cleanTitle := sanitizer.CleanTitle(title)
+	canonical := sanitizer.BuildFolderName(cleanTitle, year, tmdbID, imdbID)
+	if canonical != "" && folders[canonical] {
+		return true
+	}
+	for _, cand := range sanitizer.GetLegacyFolderCandidates(cleanTitle, year) {
+		if folders[cand] {
+			return true
+		}
+	}
+	return false
 }

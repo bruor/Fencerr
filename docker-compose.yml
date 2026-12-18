@@ -43,6 +43,14 @@ services:
       # Lowers Emby's server-wide LibraryMonitorDelaySeconds to 10s for fast .strm indexing/VIP activation.
       # Set to "default" to restore Emby's built-in 90s delay (slower reconciliation), or "0" to leave Emby unmanaged.
       - EMBY_MONITOR_DELAY_SECONDS=10
+      # Sharded folders ("Movie Shards/00..N-1", "TV Shards/00..N-1") cut Emby's directory walk ~16x-64x so VIP activations
+      # never queue behind long scans. "auto" picks 16 (<256), 32 (256-511), or 64 (>=512) from Linux max_user_instances
+      # with headroom for 2 Emby servers on the same host. Override explicitly (0=off, 16, 32, 64) if Emby is on another host
+      # or after raising fs.inotify.max_user_instances (budget ~2*SHARD_COUNT+10 instances per Emby server).
+      # Requires Emby to mount the parent of OUTPUT_DIR (e.g. ./data/strm:/data/strm), not only /Movies and /TV Shows.
+      - SHARD_COUNT=auto
+      # Local wall-clock window (in TZ) to copy-first reshard legacy/expanded items with zero active playback; bulk legacy cleanup runs right after end time.
+      - SHARD_MIGRATE_WINDOW=02:00-05:00
       - INGEST_ORDER=recent,year,rating
       - AUTO_ACTIVATE_DAILY_LIMIT=0
       - AUTO_ACTIVATE_BATCH_SIZE=5

@@ -84,7 +84,10 @@ func (s *Syncer) ReconcileDiskState(ctx context.Context) error {
 			if !s.massDeleteGuardrailTripped("expired movies", len(expiredMovies), 0, totalMovies) {
 				for _, m := range expiredMovies {
 					if m.FolderName != "" {
-						_ = os.RemoveAll(filepath.Join(s.cfg.OutputDir, "Movies", m.FolderName))
+						_ = os.RemoveAll(models.ItemFolderDir(s.cfg.OutputDir, "movie", m.Shard, m.FolderName))
+					}
+					if m.LegacyPath != "" && !filepath.IsAbs(m.LegacyPath) {
+						_ = os.RemoveAll(filepath.Join(s.cfg.OutputDir, m.LegacyPath))
 					}
 					_ = s.database.DeleteMovieWithCleanup(m.MovieID)
 				}
@@ -97,7 +100,10 @@ func (s *Syncer) ReconcileDiskState(ctx context.Context) error {
 			if !s.massDeleteGuardrailTripped("expired series", len(expiredSeries), 0, totalSeries) {
 				for _, srs := range expiredSeries {
 					if srs.FolderName != "" {
-						_ = os.RemoveAll(filepath.Join(s.cfg.OutputDir, "TV Shows", srs.FolderName))
+						_ = os.RemoveAll(models.ItemFolderDir(s.cfg.OutputDir, "series", srs.Shard, srs.FolderName))
+					}
+					if srs.LegacyPath != "" && !filepath.IsAbs(srs.LegacyPath) {
+						_ = os.RemoveAll(filepath.Join(s.cfg.OutputDir, srs.LegacyPath))
 					}
 					_ = s.database.DeleteSeriesWithCleanup(srs.SeriesID)
 				}
@@ -112,13 +118,13 @@ func (s *Syncer) ReconcileDiskState(ctx context.Context) error {
 	type reconcileCandidate struct {
 		id      int
 		sortKey int64
+		shard   string
 	}
 	orderFields := models.ParseIngestOrder(s.cfg.IngestOrder)
 	var seriesToReconcile []reconcileCandidate
 	var moviesToReconcile []reconcileCandidate
 
-	// 2. Audit TV Shows
-	tvRoot := filepath.Join(s.cfg.OutputDir, "TV Shows")
+	// 2. Audit TV Shows (legacy root or assigned shard)
 	var activatedSeries []*db.SeriesState
 	if allSeries, err := s.database.GetAllSeriesStates(); err == nil {
 		for _, st := range allSeries {
@@ -126,6 +132,7 @@ func (s *Syncer) ReconcileDiskState(ctx context.Context) error {
 				continue
 			}
 
+			tvRoot := models.ItemRootDir(s.cfg.OutputDir, "series", st.Shard)
 			cleanTitle := sanitizer.CleanTitle(st.Title)
 			canonicalFolder := sanitizer.BuildFolderName(cleanTitle, st.Year, st.TMDBID, st.IMDBID)
 			currentFolder := st.FolderName
@@ -194,6 +201,9 @@ func (s *Syncer) ReconcileDiskState(ctx context.Context) error {
 					needsReconcile = true
 				} else {
 					cleanActivatedSeriesStrayNFOs(seriesDir, st)
+					if st.LegacyPath != "" && !filepath.IsAbs(st.LegacyPath) {
+						cleanActivatedSeriesStrayNFOs(filepath.Join(s.cfg.OutputDir, st.LegacyPath), st)
+					}
 					activatedSeries = append(activatedSeries, st)
 				}
 			}
@@ -203,19 +213,19 @@ func (s *Syncer) ReconcileDiskState(ctx context.Context) error {
 				if len(orderFields) > 0 {
 					sk = models.ComputeSortKey(orderFields, st.LastModified, st.Year, st.Rating)
 				}
-				seriesToReconcile = append(seriesToReconcile, reconcileCandidate{id: st.SeriesID, sortKey: sk})
+				seriesToReconcile = append(seriesToReconcile, reconcileCandidate{id: st.SeriesID, sortKey: sk, shard: st.Shard})
 			}
 		}
 	}
 
-	// 3. Audit Movies
-	moviesRoot := filepath.Join(s.cfg.OutputDir, "Movies")
+	// 3. Audit Movies (legacy root or assigned shard)
 	if allMovies, err := s.database.GetAllMovieStates(); err == nil {
 		for _, mst := range allMovies {
 			if mst.DeletedAt != nil || (queuedMoviesMap != nil && queuedMoviesMap[mst.MovieID]) {
 				continue
 			}
 
+			moviesRoot := models.ItemRootDir(s.cfg.OutputDir, "movie", mst.Shard)
 			cleanTitle := sanitizer.CleanTitle(mst.Title)
 			canonicalFolder := sanitizer.BuildFolderName(cleanTitle, mst.Year, mst.TMDBID, mst.IMDBID)
 			currentFolder := mst.FolderName
@@ -249,7 +259,7 @@ func (s *Syncer) ReconcileDiskState(ctx context.Context) error {
 				if len(orderFields) > 0 {
 					sk = models.ComputeSortKey(orderFields, mst.AddedAt, mst.Year, mst.Rating)
 				}
-				moviesToReconcile = append(moviesToReconcile, reconcileCandidate{id: mst.MovieID, sortKey: sk})
+				moviesToReconcile = append(moviesToReconcile, reconcileCandidate{id: mst.MovieID, sortKey: sk, shard: mst.Shard})
 			}
 		}
 	}
@@ -270,12 +280,12 @@ func (s *Syncer) ReconcileDiskState(ctx context.Context) error {
 	for i := 0; i < maxLen; i++ {
 		if i < len(seriesToReconcile) {
 			c := seriesToReconcile[i]
-			_ = s.database.EnqueueTaskWithSortKey("series", c.id, "reconcile_series", models.PriorityReconcile, c.sortKey)
+			_ = s.database.EnqueueTaskWithSortKeyAndShard("series", c.id, "reconcile_series", models.PriorityReconcile, c.sortKey, c.shard)
 			reconcileCount++
 		}
 		if i < len(moviesToReconcile) {
 			c := moviesToReconcile[i]
-			_ = s.database.EnqueueTaskWithSortKey("movie", c.id, "reconcile_movie", models.PriorityReconcile, c.sortKey)
+			_ = s.database.EnqueueTaskWithSortKeyAndShard("movie", c.id, "reconcile_movie", models.PriorityReconcile, c.sortKey, c.shard)
 			reconcileCount++
 		}
 	}

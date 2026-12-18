@@ -109,22 +109,32 @@ services:
       # - ADMIN_TOKEN=change-me
 ```
 
-Point your Emby **Movies** library at `/data/strm/Movies` and **TV Shows** library at `/data/strm/TV Shows`.
+Point your Emby **Movies** library at `/data/strm/Movies` and **TV Shows** library at `/data/strm/TV Shows`, and ensure Emby mounts the **parent** `./data/strm` directory rather than only `/Movies` and `/TV Shows` directly. On startup, Fencerr creates `Movie Shards/00..N-1` and `TV Shards/00..N-1` alongside `Movies/` and `TV Shows/`, auto-registers them on your Emby libraries with `RefreshLibrary=false` (even when Emby's volume is mounted `:ro`), and writes all new additions directly into small shard buckets so VIP activations never wait behind multi-minute parent-folder scans.
 
-### Linux Host Tuning (Emby Real-Time Monitoring & inotify Limits)
+### Linux Host Tuning (Emby Real-Time Monitoring, Sharding & inotify Limits)
 
 Keeping **Enable real time monitoring** turned **ON** on your Emby **Movies** and **TV Shows** libraries is recommended when using Fencerr so Emby's `LibraryMonitor` picks up on-demand VIP series activations (`POST /Library/Media/Updated`) in near real time.
 
 Fencerr automatically inspects per-library `EnableRealtimeMonitor` and `LibraryMonitorDelaySeconds` from Emby at startup and adapts its ingestion pipeline accordingly:
-- **When Real-Time Monitoring is ON:** Fencerr writes alternating single-library batches (`EMBY_BATCH_SIZE`, default `50`), skips redundant full `/Library/Refresh` triggers, monitors `VirtualFolders` progress and Emby's indexed `TotalRecordCount` until complete (with automatic fallback if `inotify` doesn't fire), and rests `EMBY_BATCH_COOLDOWN` (`30s`) between batches. Fencerr sets `EMBY_MONITOR_DELAY_SECONDS=10` by default to lower Emby's `90s` watcher debounce via `/System/Configuration`.
+- **When Real-Time Monitoring is ON:** Fencerr writes anchor-first single-shard batches (`EMBY_BATCH_SIZE`, default `50`), skips redundant full `/Library/Refresh` triggers, monitors `VirtualFolders` progress and Emby's indexed counts/paths until complete (with automatic fallback if `inotify` doesn't fire), and rests `EMBY_BATCH_COOLDOWN` (`30s`) between batches. Fencerr sets `EMBY_MONITOR_DELAY_SECONDS=10` by default to lower Emby's `90s` watcher debounce via `/System/Configuration`.
 - **When Real-Time Monitoring is OFF:** Fencerr targets each single-library refresh (`POST /Items/{libraryID}/Refresh`) per batch instead of global library scans.
+- **Overnight Copy-First Resharding (`SHARD_MIGRATE_WINDOW=02:00-05:00`):** Existing unsharded `Movies/` / `TV Shows/` items (and affected items when expanding `16 -> 32 -> 64`) stay untouched during daytime hours so VIP activations stay instant. Overnight inside `SHARD_MIGRATE_WINDOW` (strictly when **zero** Emby playback sessions are active), Fencerr copies local `.strm` files shard-by-shard with zero XC API calls, verifies Emby indexed the shard path, and removes verified legacy folders in one bulk sweep right after the window closes (`05:00+`, still playback-gated).
 
 > [!WARNING]
 > **Emby Server-Wide Monitor Delay (`EMBY_MONITOR_DELAY_SECONDS=10`):** Because Fencerr libraries consist of tiny `.strm` files, Fencerr lowers Emby's server-wide `LibraryMonitorDelaySeconds` from `90` to `10` by default so VIP series activations and batches ingest promptly. If the same Emby server also watches folders where large local video files are copied slowly over minutes, set `EMBY_MONITOR_DELAY_SECONDS=default` to restore Emby's built-in `90s` default (at the cost of increased reconciliation and VIP activation time), or set it to `0` (`off`/`none`) to leave Emby's setting unmanaged. A one-time Emby restart may be needed for active file watchers to pick up a changed delay.
 
 Because `.strm` catalogs contain tens of thousands of directories on Linux (including Docker/Ubuntu container hosts, which inherit kernel `inotify` limits from the host), default kernel limits can be exhausted—causing Emby to miss file changes or throw watcher errors.
 
-Apply higher persistent limits on the **Linux host** (e.g., `/etc/sysctl.d/99-emby-inotify.conf`):
+Apply higher persistent limits on the **Linux host** running Emby (e.g., `/etc/sysctl.d/99-emby-inotify.conf`). Because each registered shard `Location` opens a .NET `FileSystemWatcher` (`inotify` instance) inside Emby, keep `max_user_instances` sized for your shard tier:
+
+| `fs.inotify.max_user_instances` (Linux host) | `SHARD_COUNT=auto` Tier | ~Instances / Emby Server | Dual Emby Servers on Same Host |
+| :--- | :---: | :---: | :---: |
+| `< 256` (stock kernel `128`) or unreadable | **`16`** (`00..15`) | ~42 | ~84 (fits stock `128`) |
+| `256 – 511` | **`32`** (`00..31`) | ~74 | ~148 (needs `>= 256` per host) |
+| `>= 512` | **`64`** (`00..63`) | ~138 | ~276 (needs `>= 512`) |
+
+> [!TIP]
+> **Remote Emby Host or Expanding Shards:** Fencerr persists `active_shard_count` in SQLite so reboots never shrink shards silently. If Emby runs on a different host than Fencerr (or if you raise host `max_user_instances` later and want to expand `16 -> 32 -> 64`), set `SHARD_COUNT=32` or `64` explicitly (powers of 2 keep 50% of already-sharded items in place and smoothly migrate the other half overnight).
 
 ```bash
 sudo tee /etc/sysctl.d/99-emby-inotify.conf >/dev/null <<'EOF'
@@ -226,6 +236,8 @@ Restart the Emby server/container after applying these limits so its file watche
 | `EMBY_EPISODE_BATCH_SIZE` | `150` | New episode `.strm` files written before flushing an Emby scan batch. |
 | `EMBY_BATCH_COOLDOWN` | `30s` | Rest window between completed batches so metadata APIs, SQLite, and VIP activations stay responsive (`0` disables). |
 | `EMBY_MONITOR_DELAY_SECONDS` | `10` | Sets Emby's server-wide `LibraryMonitorDelaySeconds` via `/System/Configuration` (fast `.strm` indexing). Use `default` to restore Emby's `90s` default (slower reconciliation), or `0`/`off`/`none` for read-only mode. |
+| `SHARD_COUNT` | `auto` | Power-of-2 shard count (`16`, `32`, `64`, ..., or `0`/`off` to disable) for `Movie Shards/00..N-1` & `TV Shards/00..N-1`. `auto` picks `16` (`<256`), `32` (`256-511`), or `64` (`>=512`) from Linux `max_user_instances`; override explicitly when Emby runs on another host. |
+| `SHARD_MIGRATE_WINDOW` | `02:00-05:00` | Daily `HH:MM-HH:MM` window (in `TZ`, or `off`) for playback-gated copy-first resharding of legacy/expanded folders; bulk legacy cleanup runs immediately after the window ends (still playback-gated). |
 | `INGEST_ORDER` | `recent,year,rating` | Global CSV priority hierarchy (`recent`, `year`, `rating`) applied across initial staging, disk reconciliation, and drip auto-activation. Set empty (`""`) or `provider`/`none` to preserve upstream XC listing order. |
 | `ACTIVATION_REFRESH_DELAY` | `10s` | Wait time after episode activation before triggering Emby's targeted series refresh. |
 | `AUTO_ACTIVATE_DAILY_LIMIT` | `0` | Max series auto-activated per 24h (`0` disables background drip; play-to-activate only). |

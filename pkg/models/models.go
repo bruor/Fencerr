@@ -69,6 +69,10 @@ type Config struct {
 	EmbyPlaybackHeal          bool          `json:"emby_playback_heal"`
 	EmbyHealCooldown          time.Duration `json:"emby_heal_cooldown"`
 	EmbyHardPurgeOnRepeatFail bool          `json:"emby_hard_purge_on_repeat_fail"`
+
+	// Library Sharding & Overnight Resharding
+	ShardCount         int    `json:"shard_count"`
+	ShardMigrateWindow string `json:"shard_migrate_window"`
 }
 
 // IsAdultContentDisabled returns true if adult content is disabled (the default).
@@ -142,6 +146,7 @@ type QueueItem struct {
 	Action    string    `json:"action"` // "write_movie", "write_series_shell", "activate", "update_episodes", "reconcile_movie", "reconcile_series"
 	Priority  int       `json:"priority"`
 	SortKey   int64     `json:"sort_key"`
+	Shard     string    `json:"shard,omitempty"`
 	Status    string    `json:"status"` // "pending", "in_progress", "completed", "failed"
 	Attempts  int       `json:"attempts"`
 	LastError string    `json:"last_error"`

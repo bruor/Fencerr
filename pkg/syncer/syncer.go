@@ -52,6 +52,21 @@ type Syncer struct {
 	completedScanCount int64
 	totalScanDuration  time.Duration
 	lastScanDuration   time.Duration
+
+	// Sharding & overnight legacy resharding state
+	shardMu              sync.RWMutex
+	effectiveShardCount  int
+	movieShardingEnabled bool
+	tvShardingEnabled    bool
+	migrateWindow        models.TimeWindow
+	migrateWindowEnabled bool
+	tzLoc                *time.Location
+	lastPlaybackPauseLog time.Time
+	lastPlaybackCheck    time.Time
+	lastPlaybackActive   bool
+	reshardSkipUntil     map[string]time.Time
+	nowFn                func() time.Time
+	readInotifyFn        func() (int, bool)
 }
 
 // NewSyncer initializes a unified v2 Syncer.
@@ -250,6 +265,7 @@ func (s *Syncer) StartWorkers(ctx context.Context) {
 			log.Printf("[Emby] Library auto-discovery notice: %v", err)
 		}
 	}
+	s.InitializeSharding(ctx)
 
 	if s.database != nil {
 		if err := s.database.ResetInProgressTasks(); err != nil {
@@ -325,6 +341,7 @@ func (s *Syncer) RunOnce(ctx context.Context, dryRun bool, limit int) error {
 			log.Printf("[Emby] Library auto-discovery notice: %v", err)
 		}
 	}
+	s.InitializeSharding(ctx)
 
 	preferredType := "series"
 	processedNew := 0
@@ -337,14 +354,19 @@ func (s *Syncer) RunOnce(ctx context.Context, dryRun bool, limit int) error {
 		if limit > 0 && processedNew >= limit {
 			break
 		}
-		task, err := s.database.PopNextTask(batch.popPreference(preferredType))
+		task, err := s.database.PopNextTaskForBatch(batch.popPreference(preferredType), batch.itemType, batch.shard, batch.shardLocked)
 		if err != nil {
 			return fmt.Errorf("queue pop failed: %w", err)
 		}
 		if task == nil {
+			if !batch.isEmpty() {
+				wasFileBatch := batch.pass1Count > 0 || batch.episodeCount > 0
+				batch.flush(ctx, s, &preferredType, &lastMaintenanceFlush, wasFileBatch)
+				continue
+			}
 			break
 		}
-		if batch.conflictsWith(task.ItemType) {
+		if batch.conflictsWithTask(task) {
 			_ = s.database.RequeueTask(task.ID)
 			batch.flush(ctx, s, &preferredType, &lastMaintenanceFlush, true)
 			continue

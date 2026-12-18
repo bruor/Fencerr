@@ -15,17 +15,23 @@ func (d *DB) EnqueueTask(itemType string, itemID int, action string, priority in
 // EnqueueTaskWithSortKey adds or updates a task in the persistent sync_queue with an explicit sort_key.
 // Higher priorities upgrade existing tasks; completed/failed tasks reset to pending.
 func (d *DB) EnqueueTaskWithSortKey(itemType string, itemID int, action string, priority int, sortKey int64) error {
+	return d.EnqueueTaskWithSortKeyAndShard(itemType, itemID, action, priority, sortKey, "")
+}
+
+// EnqueueTaskWithSortKeyAndShard adds or updates a task in sync_queue with explicit sort_key and shard.
+func (d *DB) EnqueueTaskWithSortKeyAndShard(itemType string, itemID int, action string, priority int, sortKey int64, shard string) error {
 	now := formatDBTime(time.Now())
 	query := `
-	INSERT INTO sync_queue (item_type, item_id, action, priority, sort_key, status, attempts, created_at, updated_at)
-	VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, ?)
+	INSERT INTO sync_queue (item_type, item_id, action, priority, sort_key, shard, status, attempts, created_at, updated_at)
+	VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?)
 	ON CONFLICT(item_type, item_id, action) DO UPDATE SET
 		priority = CASE WHEN EXCLUDED.priority > sync_queue.priority THEN EXCLUDED.priority ELSE sync_queue.priority END,
 		sort_key = EXCLUDED.sort_key,
+		shard = CASE WHEN EXCLUDED.shard != '' THEN EXCLUDED.shard ELSE sync_queue.shard END,
 		status = CASE WHEN sync_queue.status IN ('completed', 'failed') THEN 'pending' ELSE sync_queue.status END,
 		updated_at = EXCLUDED.updated_at;
 	`
-	_, err := d.conn.Exec(query, itemType, itemID, action, priority, sortKey, now, now)
+	_, err := d.conn.Exec(query, itemType, itemID, action, priority, sortKey, shard, now, now)
 	return err
 }
 
@@ -33,12 +39,20 @@ func (d *DB) EnqueueTaskWithSortKey(itemType string, itemID int, action string, 
 // VIP tasks (>= PriorityVIP) bypass round-robin; all lower priorities alternate by preferredType
 // and drain in priority DESC, sort_key DESC, id ASC order.
 func (d *DB) PopNextTask(preferredType string) (*models.QueueItem, error) {
+	return d.PopNextTaskForBatch(preferredType, "", "", false)
+}
+
+// PopNextTaskForBatch retrieves and claims the next pending task, optionally anchored to a single
+// (lockedType, lockedShard) so each batch writes only one Emby library root or shard.
+func (d *DB) PopNextTaskForBatch(preferredType, lockedType, lockedShard string, shardLocked bool) (*models.QueueItem, error) {
 	nowTime := time.Now().UTC()
 	now := formatDBTime(nowTime)
 
-	// 1. High-priority VIP tasks first (bypass movie/series round-robin)
+	const cols = `id, item_type, item_id, action, priority, sort_key, shard, status, attempts, last_error, created_at, updated_at`
+
+	// 1. High-priority VIP tasks first (bypass movie/series round-robin and shard lock)
 	item, err := d.scanQueueRow(d.conn.QueryRow(`
-		SELECT id, item_type, item_id, action, priority, sort_key, status, attempts, last_error, created_at, updated_at
+		SELECT `+cols+`
 		FROM sync_queue
 		WHERE status = 'pending' AND priority >= ?
 		ORDER BY priority DESC, sort_key DESC, id ASC
@@ -48,10 +62,31 @@ func (d *DB) PopNextTask(preferredType string) (*models.QueueItem, error) {
 		return nil, err
 	}
 
-	// 2. Round-robin by preferredType among highest remaining priority tier
+	// 2. When anchored to an active shard batch, pull strictly from the locked (item_type, shard)
+	if item == nil && shardLocked && lockedType != "" {
+		item, err = d.scanQueueRow(d.conn.QueryRow(`
+			SELECT `+cols+`
+			FROM sync_queue
+			WHERE status = 'pending'
+			  AND priority = (SELECT MAX(priority) FROM sync_queue WHERE status = 'pending')
+			  AND item_type = ?
+			  AND shard = ?
+			ORDER BY sort_key DESC, id ASC
+			LIMIT 1
+		`, lockedType, lockedShard))
+		if err != nil && err != sql.ErrNoRows {
+			return nil, err
+		}
+		if item == nil {
+			// Anchor shard drained for this tier; let caller flush current batch before switching shards/types
+			return nil, nil
+		}
+	}
+
+	// 3. Round-robin by preferredType among highest remaining priority tier (picks global #1 sort_key)
 	if item == nil && preferredType != "" {
 		item, err = d.scanQueueRow(d.conn.QueryRow(`
-			SELECT id, item_type, item_id, action, priority, sort_key, status, attempts, last_error, created_at, updated_at
+			SELECT `+cols+`
 			FROM sync_queue
 			WHERE status = 'pending'
 			  AND priority = (SELECT MAX(priority) FROM sync_queue WHERE status = 'pending')
@@ -64,10 +99,10 @@ func (d *DB) PopNextTask(preferredType string) (*models.QueueItem, error) {
 		}
 	}
 
-	// 3. Fallback to any pending task
+	// 4. Fallback to any pending task
 	if item == nil {
 		item, err = d.scanQueueRow(d.conn.QueryRow(`
-			SELECT id, item_type, item_id, action, priority, sort_key, status, attempts, last_error, created_at, updated_at
+			SELECT `+cols+`
 			FROM sync_queue
 			WHERE status = 'pending'
 			ORDER BY priority DESC, sort_key DESC, id ASC
@@ -90,7 +125,7 @@ func (d *DB) PopNextTask(preferredType string) (*models.QueueItem, error) {
 		return nil, uErr
 	}
 	if ra, _ := res.RowsAffected(); ra == 0 {
-		return d.PopNextTask(preferredType)
+		return d.PopNextTaskForBatch(preferredType, lockedType, lockedShard, shardLocked)
 	}
 
 	item.Status = "in_progress"
@@ -102,7 +137,7 @@ func (d *DB) scanQueueRow(row *sql.Row) (*models.QueueItem, error) {
 	var item models.QueueItem
 	var lastErr sql.NullString
 	err := row.Scan(
-		&item.ID, &item.ItemType, &item.ItemID, &item.Action, &item.Priority, &item.SortKey,
+		&item.ID, &item.ItemType, &item.ItemID, &item.Action, &item.Priority, &item.SortKey, &item.Shard,
 		&item.Status, &item.Attempts, &lastErr, &item.CreatedAt, &item.UpdatedAt,
 	)
 	if err != nil {
@@ -283,6 +318,16 @@ func (d *DB) CountActiveTasksByTier() (higherPriority, drip int, err error) {
 	return int(higherNull.Int64), int(dripNull.Int64), nil
 }
 
+// HasPendingUrgentTasks returns true when any VIP, Reconcile, or Airing task is active in the queue.
+func (d *DB) HasPendingUrgentTasks() (bool, error) {
+	var count int
+	err := d.conn.QueryRow(
+		`SELECT COUNT(*) FROM sync_queue WHERE status IN ('pending', 'in_progress') AND priority >= ?`,
+		models.PriorityAiring,
+	).Scan(&count)
+	return count > 0, err
+}
+
 func (d *DB) GetQueuedItemIDsMap(itemType string) (map[int]bool, error) {
 	rows, err := d.conn.Query(`SELECT item_id FROM sync_queue WHERE item_type = ? AND status IN ('pending', 'in_progress')`, itemType)
 	if err != nil {
@@ -395,10 +440,10 @@ func (d *DB) GetRecentQueueTasks(limit int, statusFilter string) ([]models.Queue
 	var rows *sql.Rows
 	var err error
 	if statusFilter != "" {
-		query = `SELECT id, item_type, item_id, action, priority, sort_key, status, attempts, last_error, created_at, updated_at FROM sync_queue WHERE status = ? ORDER BY updated_at DESC LIMIT ?`
+		query = `SELECT id, item_type, item_id, action, priority, sort_key, shard, status, attempts, last_error, created_at, updated_at FROM sync_queue WHERE status = ? ORDER BY updated_at DESC LIMIT ?`
 		rows, err = d.conn.Query(query, statusFilter, limit)
 	} else {
-		query = `SELECT id, item_type, item_id, action, priority, sort_key, status, attempts, last_error, created_at, updated_at FROM sync_queue ORDER BY updated_at DESC LIMIT ?`
+		query = `SELECT id, item_type, item_id, action, priority, sort_key, shard, status, attempts, last_error, created_at, updated_at FROM sync_queue ORDER BY updated_at DESC LIMIT ?`
 		rows, err = d.conn.Query(query, limit)
 	}
 	if err != nil {
@@ -410,7 +455,7 @@ func (d *DB) GetRecentQueueTasks(limit int, statusFilter string) ([]models.Queue
 	for rows.Next() {
 		var item models.QueueItem
 		var lastErr sql.NullString
-		if err := rows.Scan(&item.ID, &item.ItemType, &item.ItemID, &item.Action, &item.Priority, &item.SortKey, &item.Status, &item.Attempts, &lastErr, &item.CreatedAt, &item.UpdatedAt); err == nil {
+		if err := rows.Scan(&item.ID, &item.ItemType, &item.ItemID, &item.Action, &item.Priority, &item.SortKey, &item.Shard, &item.Status, &item.Attempts, &lastErr, &item.CreatedAt, &item.UpdatedAt); err == nil {
 			if lastErr.Valid {
 				item.LastError = lastErr.String
 			}

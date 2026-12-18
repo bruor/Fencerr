@@ -102,6 +102,31 @@ func (d *DB) Close() error {
 	return d.conn.Close()
 }
 
+// GetSchemaMeta fetches a persistent key-value metadata string from schema_meta.
+func (d *DB) GetSchemaMeta(key string) (string, bool, error) {
+	if d == nil || d.conn == nil {
+		return "", false, nil
+	}
+	var val string
+	err := d.conn.QueryRow(`SELECT value FROM schema_meta WHERE key = ?`, key).Scan(&val)
+	if err == sql.ErrNoRows {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return val, true, nil
+}
+
+// SetSchemaMeta stores or updates a key-value metadata string in schema_meta.
+func (d *DB) SetSchemaMeta(key, value string) error {
+	if d == nil || d.conn == nil {
+		return nil
+	}
+	_, err := d.conn.Exec(`INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?);`, key, value)
+	return err
+}
+
 const dbTimeFormat = "2006-01-02 15:04:05.000000000-07:00"
 
 func formatDBTime(t time.Time) string {

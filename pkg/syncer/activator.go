@@ -149,17 +149,16 @@ func (s *Syncer) ResolveSeriesStreamVariants(
 	// Layer 1 proactive Emby invalidation when an existing activated episode's backing stream shifted
 	if isUpdate && len(changedEpKeys) > 0 && s.healer != nil && st.FolderName != "" {
 		safeShow := sanitizer.SanitizeFileName(sanitizer.CleanTitle(st.Title))
+		seriesDir := models.ItemFolderDir(s.cfg.OutputDir, "series", st.Shard, st.FolderName)
 		for _, ep := range episodes {
 			k := fmt.Sprintf("%d:%d", ep.SeasonNumber, ep.EpisodeNumber)
 			if changedEpKeys[k] {
 				strmPath := filepath.Join(
-					s.cfg.OutputDir,
-					"TV Shows",
-					st.FolderName,
+					seriesDir,
 					fmt.Sprintf("Season %02d", ep.SeasonNumber),
 					fmt.Sprintf("%s - S%02dE%02d.strm", safeShow, ep.SeasonNumber, ep.EpisodeNumber),
 				)
-				_ = s.healer.InvalidateItem(ctx, "series", st.TMDBID, st.IMDBID, st.Title, st.FolderName, ep.SeasonNumber, ep.EpisodeNumber, strmPath)
+				_ = s.healer.InvalidateItemInShard(ctx, "series", st.Shard, st.TMDBID, st.IMDBID, st.Title, st.FolderName, ep.SeasonNumber, ep.EpisodeNumber, strmPath)
 			}
 		}
 	}
@@ -183,13 +182,14 @@ func (s *Syncer) PopulateActivatedSeries(ctx context.Context, seriesID int, isUp
 	return newEpisodes, err
 }
 
-func (s *Syncer) loadSeriesEmbyLookup(ctx context.Context, seriesID int) (tmdbID, imdbID, title, folderName, embyItemID string, lastEpisodeCount int) {
+func (s *Syncer) loadSeriesEmbyLookup(ctx context.Context, seriesID int) (tmdbID, imdbID, title, folderName, shard, embyItemID string, lastEpisodeCount int) {
 	if s.database != nil {
 		if st, _ := s.database.GetSeriesState(seriesID); st != nil {
 			tmdbID = st.TMDBID
 			imdbID = st.IMDBID
 			title = st.Title
 			folderName = st.FolderName
+			shard = st.Shard
 			lastEpisodeCount = st.LastEpisodeCount
 		}
 	}
@@ -200,7 +200,7 @@ func (s *Syncer) loadSeriesEmbyLookup(ctx context.Context, seriesID int) (tmdbID
 			log.Printf("[Emby] Error finding series Item ID for %q: %v", title, err)
 		}
 	}
-	return tmdbID, imdbID, title, folderName, embyItemID, lastEpisodeCount
+	return tmdbID, imdbID, title, folderName, shard, embyItemID, lastEpisodeCount
 }
 
 // TriggerTargetedEmbySeriesRefresh pauses background scans, waits briefly for Emby playback session,
@@ -214,14 +214,14 @@ func (s *Syncer) TriggerTargetedEmbySeriesRefresh(ctx context.Context, seriesID 
 
 	_, _ = s.embyClient.CancelRunningLibraryScan(ctx)
 
-	tmdbID, imdbID, title, folderName, embyItemID, lastEpCount := s.loadSeriesEmbyLookup(ctx, seriesID)
+	tmdbID, imdbID, title, folderName, shard, embyItemID, lastEpCount := s.loadSeriesEmbyLookup(ctx, seriesID)
 
 	if s.cfg.ActivationRefreshDelay > 0 {
 		s.embyClient.WaitForPlaybackSessionTarget(ctx, embyItemID, tmdbID, imdbID, title, folderName, s.cfg.ActivationRefreshDelay)
 	}
 
 	if folderName != "" {
-		_ = s.embyClient.NotifyMediaUpdated(ctx, "series", folderName, "Created")
+		_ = s.embyClient.NotifyMediaUpdatedInShard(ctx, "series", shard, folderName, "Created")
 	}
 
 	if embyItemID != "" {
@@ -260,9 +260,9 @@ func (s *Syncer) TriggerEmbyEpisodeUpdateRefresh(ctx context.Context, seriesID i
 		return false
 	}
 
-	_, _, title, folderName, embyItemID, _ := s.loadSeriesEmbyLookup(ctx, seriesID)
+	_, _, title, folderName, shard, embyItemID, _ := s.loadSeriesEmbyLookup(ctx, seriesID)
 	if s.embyClient.HasRealtimeMonitor("series") && folderName != "" && len(createdRelPaths) > 0 {
-		_ = s.embyClient.NotifySeriesSubpathsUpdated(ctx, folderName, createdRelPaths, "Created")
+		_ = s.embyClient.NotifySeriesSubpathsUpdatedInShard(ctx, shard, folderName, createdRelPaths, "Created")
 		log.Printf("[Emby] Notified Emby of %d new episode file(s) for %q (Folder: %q; RTM active)", len(createdRelPaths), title, folderName)
 		return true
 	}
@@ -303,7 +303,7 @@ func (s *Syncer) refreshActivatedSeriesPlaceholders(ctx context.Context, refs []
 			return
 		}
 		s.WaitForVIPActivations(ctx)
-		_, _, title, _, embyItemID, _ := s.loadSeriesEmbyLookup(ctx, ref.SeriesID)
+		_, _, title, _, _, embyItemID, _ := s.loadSeriesEmbyLookup(ctx, ref.SeriesID)
 		if embyItemID == "" {
 			continue
 		}
@@ -423,9 +423,9 @@ func (s *Syncer) EnqueueDripBatch(ctx context.Context) int {
 		var err error
 		if len(sortFields) > 0 {
 			sk := models.ComputeSortKey(sortFields, cand.LastModified, cand.Year, cand.Rating)
-			err = s.database.EnqueueTaskWithSortKey("series", cand.SeriesID, "activate", models.PriorityAutoActivate, sk)
+			err = s.database.EnqueueTaskWithSortKeyAndShard("series", cand.SeriesID, "activate", models.PriorityAutoActivate, sk, cand.Shard)
 		} else {
-			err = s.database.EnqueueTask("series", cand.SeriesID, "activate", models.PriorityAutoActivate)
+			err = s.database.EnqueueTaskWithSortKeyAndShard("series", cand.SeriesID, "activate", models.PriorityAutoActivate, 0, cand.Shard)
 		}
 		if err == nil {
 			enqueued++
@@ -472,7 +472,13 @@ func (s *Syncer) RediscoverMovie(ctx context.Context, movieID int) (int, string,
 
 	cleanTitle := sanitizer.CleanTitle(matched.Name)
 	folderName := sanitizer.BuildFolderName(cleanTitle, matched.Year, matched.TMDBID, matched.IMDBID)
-	_, _, _, _ = s.database.UpsertMovieFromSync(db.MovieState{
+	candShard := ""
+	if stored != nil && stored.Shard != "" {
+		candShard = stored.Shard
+	} else {
+		candShard = s.targetShardForItem("movie", matched.StreamID, matched.TMDBID, matched.IMDBID, cleanTitle, matched.Year)
+	}
+	_, _, effShard, _, _, _ := s.database.UpsertMovieFromSyncDetailed(db.MovieState{
 		MovieID:     matched.StreamID,
 		TMDBID:      matched.TMDBID,
 		IMDBID:      matched.IMDBID,
@@ -482,6 +488,7 @@ func (s *Syncer) RediscoverMovie(ctx context.Context, movieID int) (int, string,
 		Rating:      matched.Rating,
 		AddedAt:     matched.Added,
 		IsActivated: true,
+		Shard:       candShard,
 	}, time.Now())
 
 	targetURL := xc.BuildMovieURL(s.cfg.GetPlaybackBaseURL(), s.cfg.XCUser, s.cfg.XCPassword, matched.StreamID, matched.ContainerExtension)
@@ -496,7 +503,7 @@ func (s *Syncer) RediscoverMovie(ctx context.Context, movieID int) (int, string,
 	})
 	orderFields := models.ParseIngestOrder(s.cfg.IngestOrder)
 	sortKey := models.ComputeSortKey(orderFields, matched.Added, matched.Year, matched.Rating)
-	_ = s.database.EnqueueTaskWithSortKey("movie", matched.StreamID, "reconcile_movie", models.PriorityReconcile, sortKey)
+	_ = s.database.EnqueueTaskWithSortKeyAndShard("movie", matched.StreamID, "reconcile_movie", models.PriorityReconcile, sortKey, effShard)
 
 	log.Printf("[Rediscovery] Recovered soft-deleted movie %q (ID %d -> %d).", cleanTitle, movieID, matched.StreamID)
 	return matched.StreamID, targetURL, nil
@@ -511,17 +518,21 @@ func (s *Syncer) RediscoverSeries(ctx context.Context, seriesID int) (int, error
 	stored, _ := s.database.GetSeriesState(seriesID)
 	if info, err := s.source.GetSeriesInfo(ctx, seriesID); err == nil && len(info.Episodes) > 0 {
 		_ = s.database.ClearSeriesDeleted(seriesID)
-		_, _, _, _ = s.ResolveSeriesStreamVariants(ctx, seriesID, false)
+		_, _, st, _ := s.ResolveSeriesStreamVariants(ctx, seriesID, false)
 		var sortKey int64
+		shard := ""
 		orderFields := models.ParseIngestOrder(s.cfg.IngestOrder)
 		if len(orderFields) > 0 {
-			if st, _ := s.database.GetSeriesState(seriesID); st != nil {
+			if st != nil {
 				sortKey = models.ComputeSortKey(orderFields, st.LastModified, st.Year, st.Rating)
 			} else {
 				sortKey = models.ComputeSortKey(orderFields, info.Series.LastModified, info.Series.Year, info.Series.Rating)
 			}
 		}
-		_ = s.database.EnqueueTaskWithSortKey("series", seriesID, "reconcile_series", models.PriorityReconcile, sortKey)
+		if st != nil {
+			shard = st.Shard
+		}
+		_ = s.database.EnqueueTaskWithSortKeyAndShard("series", seriesID, "reconcile_series", models.PriorityReconcile, sortKey, shard)
 		return seriesID, nil
 	}
 
@@ -537,7 +548,11 @@ func (s *Syncer) RediscoverSeries(ctx context.Context, seriesID int) (int, error
 		if matchesSeriesFingerprint(stored, srs) {
 			cleanTitle := sanitizer.CleanTitle(srs.Name)
 			folderName := sanitizer.BuildFolderName(cleanTitle, srs.Year, srs.TMDBID, srs.IMDBID)
-			_, _, _, _, _ = s.database.UpsertSeriesFromSync(db.SeriesState{
+			candShard := stored.Shard
+			if candShard == "" {
+				candShard = s.targetShardForItem("series", srs.SeriesID, srs.TMDBID, srs.IMDBID, cleanTitle, srs.Year)
+			}
+			_, _, _, effShard, _, _, _ := s.database.UpsertSeriesFromSyncDetailed(db.SeriesState{
 				SeriesID:     srs.SeriesID,
 				TMDBID:       srs.TMDBID,
 				IMDBID:       srs.IMDBID,
@@ -545,11 +560,12 @@ func (s *Syncer) RediscoverSeries(ctx context.Context, seriesID int) (int, error
 				Year:         srs.Year,
 				FolderName:   folderName,
 				LastModified: srs.LastModified,
+				Shard:        candShard,
 			}, time.Now())
 			if _, _, _, rErr := s.ResolveSeriesStreamVariants(ctx, srs.SeriesID, false); rErr == nil {
 				orderFields := models.ParseIngestOrder(s.cfg.IngestOrder)
 				sortKey := models.ComputeSortKey(orderFields, srs.LastModified, srs.Year, srs.Rating)
-				_ = s.database.EnqueueTaskWithSortKey("series", srs.SeriesID, "reconcile_series", models.PriorityReconcile, sortKey)
+				_ = s.database.EnqueueTaskWithSortKeyAndShard("series", srs.SeriesID, "reconcile_series", models.PriorityReconcile, sortKey, effShard)
 				log.Printf("[Rediscovery] Recovered soft-deleted series %q (ID %d -> %d).", cleanTitle, seriesID, srs.SeriesID)
 				return srs.SeriesID, nil
 			}

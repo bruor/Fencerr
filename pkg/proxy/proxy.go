@@ -38,6 +38,7 @@ type Server struct {
 	onPlaybackStarted   func(emby.PlaybackEvent)
 	onSync              func() error
 	embyStatusFn        func() map[string]any
+	shardStatusFn       func() map[string]any
 
 	httpServer *http.Server
 
@@ -73,6 +74,10 @@ func (s *Server) SetSyncCallback(cb func() error) {
 
 func (s *Server) SetEmbyStatusCallback(cb func() map[string]any) {
 	s.embyStatusFn = cb
+}
+
+func (s *Server) SetShardStatusCallback(cb func() map[string]any) {
+	s.shardStatusFn = cb
 }
 
 // Handler builds and returns the HTTP mux with admin auth applied to management endpoints.
@@ -233,6 +238,9 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.embyStatusFn != nil {
 		payload["emby"] = s.embyStatusFn()
+	}
+	if s.shardStatusFn != nil {
+		payload["sharding"] = s.shardStatusFn()
 	}
 	_ = json.NewEncoder(w).Encode(payload)
 }
@@ -564,9 +572,10 @@ func (s *Server) handleMoviePlay(w http.ResponseWriter, r *http.Request) {
 			ev.IMDBID = mst.IMDBID
 			ev.Title = mst.Title
 			ev.FolderName = mst.FolderName
+			ev.Shard = mst.Shard
 			if mst.FolderName != "" && s.cfg != nil && s.cfg.OutputDir != "" {
 				cleanTitle := sanitizer.CleanTitle(mst.Title)
-				ev.STRMPath = filepath.Join(s.cfg.OutputDir, "Movies", mst.FolderName, movieVariantFilename(cleanTitle, mst.Year, effKey, quality))
+				ev.STRMPath = filepath.Join(models.ItemFolderDir(s.cfg.OutputDir, "movie", mst.Shard, mst.FolderName), movieVariantFilename(cleanTitle, mst.Year, effKey, quality))
 			}
 		}
 		go s.onPlaybackStarted(ev)
@@ -733,13 +742,12 @@ func (s *Server) handleSeriesPlay(w http.ResponseWriter, r *http.Request) {
 			ev.IMDBID = st.IMDBID
 			ev.Title = st.Title
 			ev.FolderName = st.FolderName
+			ev.Shard = st.Shard
 			if st.FolderName != "" && s.cfg != nil && s.cfg.OutputDir != "" {
 				cleanTitle := sanitizer.CleanTitle(st.Title)
 				safeShow := sanitizer.SanitizeFileName(cleanTitle)
 				ev.STRMPath = filepath.Join(
-					s.cfg.OutputDir,
-					"TV Shows",
-					st.FolderName,
+					models.ItemFolderDir(s.cfg.OutputDir, "series", st.Shard, st.FolderName),
 					fmt.Sprintf("Season %02d", seasonNum),
 					fmt.Sprintf("%s - S%02dE%02d.strm", safeShow, seasonNum, episodeNum),
 				)

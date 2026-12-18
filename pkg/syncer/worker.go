@@ -13,6 +13,7 @@ import (
 
 type batchSample struct {
 	itemType   string
+	shard      string
 	tmdbID     string
 	imdbID     string
 	title      string
@@ -22,6 +23,7 @@ type batchSample struct {
 type taskSummary struct {
 	Pass1Files      int
 	EpisodeFiles    int
+	Shard           string
 	IsAutoActivate  bool
 	Sample          *batchSample
 	EpisodeSample   *batchSample
@@ -30,6 +32,8 @@ type taskSummary struct {
 
 type ingestBatch struct {
 	itemType        string
+	shard           string
+	shardLocked     bool
 	tasks           []*models.QueueItem
 	pass1Count      int
 	episodeCount    int
@@ -51,6 +55,8 @@ func (b *ingestBatch) isEmpty() bool {
 
 func (b *ingestBatch) reset() {
 	b.itemType = ""
+	b.shard = ""
+	b.shardLocked = false
 	b.tasks = nil
 	b.pass1Count = 0
 	b.episodeCount = 0
@@ -69,8 +75,17 @@ func (b *ingestBatch) popPreference(fallbackType string) string {
 	return fallbackType
 }
 
-func (b *ingestBatch) conflictsWith(itemType string) bool {
-	return b.itemType != "" && itemType != b.itemType && (b.pass1Count > 0 || b.episodeCount > 0)
+func (b *ingestBatch) conflictsWithTask(task *models.QueueItem) bool {
+	if task == nil || (b.pass1Count == 0 && b.episodeCount == 0) {
+		return false
+	}
+	if b.itemType != "" && task.ItemType != b.itemType {
+		return true
+	}
+	if b.shardLocked && task.Shard != b.shard {
+		return true
+	}
+	return false
 }
 
 func (b *ingestBatch) shouldFlush(itemLimit, epLimit int) bool {
@@ -87,8 +102,14 @@ func (b *ingestBatch) addSuccess(task *models.QueueItem, sum *taskSummary) {
 	if sum.IsAutoActivate {
 		b.hadAuto = true
 	}
-	if (sum.Pass1Files > 0 || sum.EpisodeFiles > 0) && b.itemType == "" {
+	if (sum.Pass1Files > 0 || sum.EpisodeFiles > 0) && !b.shardLocked {
 		b.itemType = task.ItemType
+		if sum.Shard != "" {
+			b.shard = sum.Shard
+		} else {
+			b.shard = task.Shard
+		}
+		b.shardLocked = true
 	}
 	if sum.Sample != nil {
 		b.samples = append(b.samples, *sum.Sample)
@@ -147,7 +168,7 @@ func (b *ingestBatch) flush(ctx context.Context, s *Syncer, preferredType *strin
 		if b.hasBeforeCount {
 			beforeCnt = b.beforeCount
 		}
-		s.flushEmbyBatch(ctx, targetType, b.tasks, b.pass1Count, b.episodeCount, beforeCnt, b.samples, b.episodeSample, b.activatedSeries, b.hadAuto, waitCooldown)
+		s.flushEmbyBatch(ctx, targetType, b.shard, b.tasks, b.pass1Count, b.episodeCount, beforeCnt, b.samples, b.episodeSample, b.activatedSeries, b.hadAuto, waitCooldown)
 		if preferredType != nil {
 			*preferredType = oppositeItemType(targetType)
 		}
@@ -166,6 +187,7 @@ func (s *Syncer) embyWorkerLoop(ctx context.Context) {
 	log.Println("[Queue] Coordinated Emby ingestion worker online.")
 
 	preferredType := "series"
+	reshardPreferredType := "series"
 	batch := newIngestBatch()
 	lastMaintenanceFlush := time.Now()
 	loggedEmpty := false
@@ -209,7 +231,7 @@ func (s *Syncer) embyWorkerLoop(ctx context.Context) {
 
 		s.WaitForVIPActivations(ctx)
 
-		task, err := s.database.PopNextTask(batch.popPreference(preferredType))
+		task, err := s.database.PopNextTaskForBatch(batch.popPreference(preferredType), batch.itemType, batch.shard, batch.shardLocked)
 		if err != nil {
 			log.Printf("[Queue] Error polling queue: %v", err)
 			time.Sleep(1 * time.Second)
@@ -218,7 +240,13 @@ func (s *Syncer) embyWorkerLoop(ctx context.Context) {
 
 		if task == nil {
 			if !batch.isEmpty() {
-				batch.flush(ctx, s, &preferredType, &lastMaintenanceFlush, false)
+				wasFileBatch := batch.pass1Count > 0 || batch.episodeCount > 0
+				batch.flush(ctx, s, &preferredType, &lastMaintenanceFlush, wasFileBatch)
+				continue
+			}
+			if s.maybeRunReshardStep(ctx, &reshardPreferredType) {
+				loggedEmpty = false
+				continue
 			}
 			if !loggedEmpty {
 				summary := s.GetQueueProgressSummary()
@@ -232,7 +260,7 @@ func (s *Syncer) embyWorkerLoop(ctx context.Context) {
 		}
 
 		loggedEmpty = false
-		if batch.conflictsWith(task.ItemType) {
+		if batch.conflictsWithTask(task) {
 			_ = s.database.RequeueTask(task.ID)
 			batch.flush(ctx, s, &preferredType, &lastMaintenanceFlush, true)
 			continue
@@ -323,11 +351,13 @@ func (s *Syncer) processQueueTask(ctx context.Context, task *models.QueueItem) (
 		if wErr != nil {
 			return wErr, nil
 		}
+		sum.Shard = mst.Shard
 		if created > 0 {
 			sum.Pass1Files = 1
 			if !migrated {
 				sum.Sample = &batchSample{
 					itemType:   "movie",
+					shard:      mst.Shard,
 					tmdbID:     mst.TMDBID,
 					imdbID:     mst.IMDBID,
 					title:      mst.Title,
@@ -347,11 +377,13 @@ func (s *Syncer) processQueueTask(ctx context.Context, task *models.QueueItem) (
 			if pErr != nil {
 				return pErr, nil
 			}
+			sum.Shard = st.Shard
 			sum.EpisodeFiles = created
 			sum.ActivatedSeries = &activatedSeriesRef{SeriesID: st.SeriesID, ForceS01E01: false}
 			if created > 0 {
 				sum.EpisodeSample = &batchSample{
 					itemType:   "series",
+					shard:      st.Shard,
 					tmdbID:     st.TMDBID,
 					imdbID:     st.IMDBID,
 					title:      st.Title,
@@ -364,11 +396,13 @@ func (s *Syncer) processQueueTask(ctx context.Context, task *models.QueueItem) (
 		if wErr != nil {
 			return wErr, nil
 		}
+		sum.Shard = st.Shard
 		if created > 0 {
 			sum.Pass1Files = 1
 			if !migrated {
 				sum.Sample = &batchSample{
 					itemType:   "series",
+					shard:      st.Shard,
 					tmdbID:     st.TMDBID,
 					imdbID:     st.IMDBID,
 					title:      st.Title,
@@ -387,18 +421,22 @@ func (s *Syncer) processQueueTask(ctx context.Context, task *models.QueueItem) (
 			return err, nil
 		}
 		sum.EpisodeFiles = newEps
+		sum.Shard = task.Shard
+		st, sErr := s.database.GetSeriesState(task.ItemID)
+		if sErr == nil && st != nil {
+			sum.Shard = st.Shard
+		}
 		if task.Priority < models.PriorityVIP {
 			sum.IsAutoActivate = true
 			sum.ActivatedSeries = &activatedSeriesRef{SeriesID: task.ItemID, ForceS01E01: true}
-			if newEps > 0 {
-				if st, sErr := s.database.GetSeriesState(task.ItemID); sErr == nil && st != nil {
-					sum.EpisodeSample = &batchSample{
-						itemType:   "series",
-						tmdbID:     st.TMDBID,
-						imdbID:     st.IMDBID,
-						title:      st.Title,
-						folderName: st.FolderName,
-					}
+			if newEps > 0 && st != nil {
+				sum.EpisodeSample = &batchSample{
+					itemType:   "series",
+					shard:      st.Shard,
+					tmdbID:     st.TMDBID,
+					imdbID:     st.IMDBID,
+					title:      st.Title,
+					folderName: st.FolderName,
 				}
 			}
 			_ = s.database.RecordActivationAudit(task.ItemID, "auto")
@@ -416,6 +454,10 @@ func (s *Syncer) processQueueTask(ctx context.Context, task *models.QueueItem) (
 		newEps, createdPaths, err := s.PopulateActivatedSeriesDetailed(ctx, task.ItemID, true)
 		if err != nil {
 			return err, nil
+		}
+		sum.Shard = task.Shard
+		if st, sErr := s.database.GetSeriesState(task.ItemID); sErr == nil && st != nil {
+			sum.Shard = st.Shard
 		}
 		sum.EpisodeFiles = newEps
 		if newEps > 0 {
@@ -438,11 +480,13 @@ func (s *Syncer) processQueueTask(ctx context.Context, task *models.QueueItem) (
 		if wErr != nil {
 			return wErr, nil
 		}
+		sum.Shard = mst.Shard
 		if created > 0 {
 			sum.Pass1Files = 1
 			if !migrated {
 				sum.Sample = &batchSample{
 					itemType:   "movie",
+					shard:      mst.Shard,
 					tmdbID:     mst.TMDBID,
 					imdbID:     mst.IMDBID,
 					title:      mst.Title,
@@ -462,11 +506,13 @@ func (s *Syncer) processQueueTask(ctx context.Context, task *models.QueueItem) (
 			if wErr != nil {
 				return wErr, nil
 			}
+			sum.Shard = st.Shard
 			if created > 0 {
 				sum.Pass1Files = 1
 				if !migrated {
 					sum.Sample = &batchSample{
 						itemType:   "series",
+						shard:      st.Shard,
 						tmdbID:     st.TMDBID,
 						imdbID:     st.IMDBID,
 						title:      st.Title,
@@ -479,11 +525,13 @@ func (s *Syncer) processQueueTask(ctx context.Context, task *models.QueueItem) (
 			if pErr != nil {
 				return pErr, nil
 			}
+			sum.Shard = st.Shard
 			sum.EpisodeFiles = newEps
 			sum.ActivatedSeries = &activatedSeriesRef{SeriesID: st.SeriesID, ForceS01E01: false}
 			if newEps > 0 {
 				sum.EpisodeSample = &batchSample{
 					itemType:   "series",
+					shard:      st.Shard,
 					tmdbID:     st.TMDBID,
 					imdbID:     st.IMDBID,
 					title:      st.Title,
@@ -522,6 +570,7 @@ func (s *Syncer) flushMaintenanceBatch(ctx context.Context, tasks []*models.Queu
 func (s *Syncer) flushEmbyBatch(
 	ctx context.Context,
 	batchType string,
+	batchShard string,
 	tasks []*models.QueueItem,
 	pass1Count, episodeCount int,
 	beforeCount int,
@@ -589,6 +638,9 @@ func (s *Syncer) flushEmbyBatch(
 	if pass1Count > 0 && len(samples) > 0 {
 		lastSample := samples[len(samples)-1]
 		sampleCheckFn = func(cctx context.Context) bool {
+			if lastSample.shard != "" {
+				return s.embyClient.HasItemAtShardPath(cctx, lastSample.itemType, lastSample.shard, lastSample.tmdbID, lastSample.imdbID, lastSample.title, lastSample.folderName)
+			}
 			return s.embyClient.HasItemAtFolder(cctx, lastSample.itemType, lastSample.tmdbID, lastSample.imdbID, lastSample.title, lastSample.folderName)
 		}
 	} else if pass1Count == 0 && episodeCount > 0 && episodeSample != nil {
@@ -616,9 +668,14 @@ func (s *Syncer) flushEmbyBatch(
 		modeAction = "Waiting for Emby Real-Time Monitor..."
 	}
 
+	shardTag := ""
+	if batchShard != "" {
+		shardTag = fmt.Sprintf(" | Shard: %s", batchShard)
+	}
+
 	summaryBefore := s.GetQueueProgressSummary()
-	log.Printf("[Ingest] Batch ready (%d item(s), %d episode file(s) [%s]). %s | %s | %s",
-		pass1Count, episodeCount, strings.Join(sections, " | "), modeAction, summaryBefore.ProgressString(), summaryBefore.EstimateString())
+	log.Printf("[Ingest] Batch ready (%d item(s), %d episode file(s) [%s]%s). %s | %s | %s",
+		pass1Count, episodeCount, strings.Join(sections, " | "), shardTag, modeAction, summaryBefore.ProgressString(), summaryBefore.EstimateString())
 
 	res := s.embyClient.WaitForLibraryBatchSync(ctx, targetType, beforeCount, pass1Count, sampleCheckFn, s.IsVIPActivationInProgress)
 	if res.InterruptedByVIP {

@@ -334,6 +334,9 @@ func (s *Syncer) stageMovies(ctx context.Context, movies []models.Movie, exclude
 	}
 
 	playbackBase := s.cfg.GetPlaybackBaseURL()
+	movieSharding := s.IsShardingEnabledFor("movie")
+	var legacyMovieFolders map[string]bool
+	var legacyMoviesLoaded bool
 
 	for _, gk := range groupOrder {
 		grp := groupsMap[gk]
@@ -350,7 +353,18 @@ func (s *Syncer) stageMovies(ctx context.Context, movies []models.Movie, exclude
 		existingVariantsBefore, _ := s.database.GetMovieStreamVariants(canonicalID)
 		isNew := existingBefore == nil
 
-		oldFolder, supersededID, folderChanged, err := s.database.UpsertMovieFromSync(db.MovieState{
+		candidateShard := ""
+		if isNew && movieSharding {
+			if !legacyMoviesLoaded {
+				legacyMovieFolders = readFolderSet(filepath.Join(s.cfg.OutputDir, models.LegacyMoviesDir))
+				legacyMoviesLoaded = true
+			}
+			if !folderExistsInSet(legacyMovieFolders, folderName, grp.cleanTitle, grp.year) {
+				candidateShard = s.targetShardForItem("movie", canonicalID, grp.tmdbID, grp.imdbID, grp.cleanTitle, grp.year)
+			}
+		}
+
+		oldFolder, oldShard, effectiveShard, supersededID, folderChanged, err := s.database.UpsertMovieFromSyncDetailed(db.MovieState{
 			MovieID:      canonicalID,
 			TMDBID:       grp.tmdbID,
 			IMDBID:       grp.imdbID,
@@ -361,6 +375,7 @@ func (s *Syncer) stageMovies(ctx context.Context, movies []models.Movie, exclude
 			Rating:       grp.rating,
 			AddedAt:      grp.added,
 			IsActivated:  true,
+			Shard:        candidateShard,
 		}, now)
 		if err != nil {
 			log.Printf("[Stager] Error staging movie %q (ID %d): %v", grp.cleanTitle, canonicalID, err)
@@ -368,7 +383,7 @@ func (s *Syncer) stageMovies(ctx context.Context, movies []models.Movie, exclude
 		}
 
 		if supersededID > 0 && oldFolder != "" && oldFolder != folderName {
-			oldDir := filepath.Join(s.cfg.OutputDir, "Movies", oldFolder)
+			oldDir := models.ItemFolderDir(s.cfg.OutputDir, "movie", oldShard, oldFolder)
 			if _, statErr := os.Stat(oldDir); statErr == nil {
 				_ = os.RemoveAll(oldDir)
 				log.Printf("[Stager] Fingerprint Healing: Purged superseded Movie directory %q -> %q (ID %d -> %d)", oldFolder, folderName, supersededID, canonicalID)
@@ -398,10 +413,10 @@ func (s *Syncer) stageMovies(ctx context.Context, movies []models.Movie, exclude
 		variantCountChanged := len(existingVariantsBefore) != len(versions)
 
 		if anyStreamChanged && !isNew {
-			movieDir := filepath.Join(s.cfg.OutputDir, "Movies", folderName)
+			movieDir := models.ItemFolderDir(s.cfg.OutputDir, "movie", effectiveShard, folderName)
 			strmPath := filepath.Join(movieDir, sanitizer.BuildMovieFilename(grp.cleanTitle, grp.year))
 			if s.healer != nil {
-				_ = s.healer.InvalidateItem(ctx, "movie", grp.tmdbID, grp.imdbID, grp.cleanTitle, folderName, 0, 0, strmPath)
+				_ = s.healer.InvalidateItemInShard(ctx, "movie", effectiveShard, grp.tmdbID, grp.imdbID, grp.cleanTitle, folderName, 0, 0, strmPath)
 			}
 		}
 
@@ -410,7 +425,7 @@ func (s *Syncer) stageMovies(ctx context.Context, movies []models.Movie, exclude
 			if folderChanged {
 				prio = models.PriorityReconcile
 			}
-			_ = s.database.EnqueueTaskWithSortKey("movie", canonicalID, "write_movie", prio, grp.sortKey)
+			_ = s.database.EnqueueTaskWithSortKeyAndShard("movie", canonicalID, "write_movie", prio, grp.sortKey, effectiveShard)
 		}
 	}
 
@@ -445,6 +460,10 @@ func (s *Syncer) stageSeries(ctx context.Context, seriesList []models.Series, ex
 		})
 	}
 
+	tvSharding := s.IsShardingEnabledFor("series")
+	var legacyTVFolders map[string]bool
+	var legacyTVLoaded bool
+
 	for _, entry := range entries {
 		srs := entry.series
 		stagedCount++
@@ -453,7 +472,21 @@ func (s *Syncer) stageSeries(ctx context.Context, seriesList []models.Series, ex
 		cleanTitle := sanitizer.CleanTitle(srs.Name)
 		folderName := sanitizer.BuildFolderName(cleanTitle, srs.Year, srs.TMDBID, srs.IMDBID)
 
-		existing, oldFolder, supersededID, isNew, err := s.database.UpsertSeriesFromSync(db.SeriesState{
+		candidateShard := ""
+		if tvSharding {
+			existingQuick, _ := s.database.GetSeriesState(srs.SeriesID)
+			if existingQuick == nil {
+				if !legacyTVLoaded {
+					legacyTVFolders = readFolderSet(filepath.Join(s.cfg.OutputDir, models.LegacyTVDir))
+					legacyTVLoaded = true
+				}
+				if !folderExistsInSet(legacyTVFolders, folderName, cleanTitle, srs.Year) {
+					candidateShard = s.targetShardForItem("series", srs.SeriesID, srs.TMDBID, srs.IMDBID, cleanTitle, srs.Year)
+				}
+			}
+		}
+
+		existing, oldFolder, oldShard, effectiveShard, supersededID, isNew, err := s.database.UpsertSeriesFromSyncDetailed(db.SeriesState{
 			SeriesID:     srs.SeriesID,
 			TMDBID:       srs.TMDBID,
 			IMDBID:       srs.IMDBID,
@@ -463,6 +496,7 @@ func (s *Syncer) stageSeries(ctx context.Context, seriesList []models.Series, ex
 			CategoryName: srs.CategoryName,
 			Rating:       srs.Rating,
 			LastModified: srs.LastModified,
+			Shard:        candidateShard,
 		}, now)
 		if err != nil {
 			log.Printf("[Stager] Error staging series %q (ID %d): %v", cleanTitle, srs.SeriesID, err)
@@ -470,7 +504,7 @@ func (s *Syncer) stageSeries(ctx context.Context, seriesList []models.Series, ex
 		}
 
 		if supersededID > 0 && oldFolder != "" && oldFolder != folderName {
-			oldDir := filepath.Join(s.cfg.OutputDir, "TV Shows", oldFolder)
+			oldDir := models.ItemFolderDir(s.cfg.OutputDir, "series", oldShard, oldFolder)
 			if _, statErr := os.Stat(oldDir); statErr == nil {
 				_ = os.RemoveAll(oldDir)
 				log.Printf("[Stager] Fingerprint Healing: Purged superseded Series directory %q -> %q (ID %d -> %d)", oldFolder, folderName, supersededID, srs.SeriesID)
@@ -480,7 +514,7 @@ func (s *Syncer) stageSeries(ctx context.Context, seriesList []models.Series, ex
 		folderChanged := oldFolder != "" && oldFolder != folderName
 
 		if isNew {
-			_ = s.database.EnqueueTaskWithSortKey("series", srs.SeriesID, "write_series_shell", models.PriorityBatch, entry.sortKey)
+			_ = s.database.EnqueueTaskWithSortKeyAndShard("series", srs.SeriesID, "write_series_shell", models.PriorityBatch, entry.sortKey, effectiveShard)
 			continue
 		}
 
@@ -496,13 +530,13 @@ func (s *Syncer) stageSeries(ctx context.Context, seriesList []models.Series, ex
 				} else {
 					log.Printf("[Stager] Active Series %q (ID %d) 24h TTL recheck due; queueing episode sync.", cleanTitle, srs.SeriesID)
 				}
-				_ = s.database.EnqueueTaskWithSortKey("series", srs.SeriesID, "update_episodes", models.PriorityAiring, entry.sortKey)
+				_ = s.database.EnqueueTaskWithSortKeyAndShard("series", srs.SeriesID, "update_episodes", models.PriorityAiring, entry.sortKey, effectiveShard)
 			}
 			if folderChanged {
-				_ = s.database.EnqueueTaskWithSortKey("series", srs.SeriesID, "reconcile_series", models.PriorityReconcile, entry.sortKey)
+				_ = s.database.EnqueueTaskWithSortKeyAndShard("series", srs.SeriesID, "reconcile_series", models.PriorityReconcile, entry.sortKey, effectiveShard)
 			}
 		} else if folderChanged {
-			_ = s.database.EnqueueTaskWithSortKey("series", srs.SeriesID, "reconcile_series", models.PriorityReconcile, entry.sortKey)
+			_ = s.database.EnqueueTaskWithSortKeyAndShard("series", srs.SeriesID, "reconcile_series", models.PriorityReconcile, entry.sortKey, effectiveShard)
 		}
 	}
 
@@ -530,12 +564,14 @@ func (s *Syncer) detectDisappearedMovies(passStart time.Time, seenIDs map[int]bo
 		return
 	}
 
-	moviesRoot := filepath.Join(s.cfg.OutputDir, "Movies")
 	now := time.Now()
 	for _, m := range missing {
 		if s.cfg.RetentionGraceDays <= 0 {
 			if m.FolderName != "" {
-				_ = os.RemoveAll(filepath.Join(moviesRoot, m.FolderName))
+				_ = os.RemoveAll(models.ItemFolderDir(s.cfg.OutputDir, "movie", m.Shard, m.FolderName))
+			}
+			if m.LegacyPath != "" && !filepath.IsAbs(m.LegacyPath) {
+				_ = os.RemoveAll(filepath.Join(s.cfg.OutputDir, m.LegacyPath))
 			}
 			_ = s.database.DeleteMovieWithCleanup(m.MovieID)
 			log.Printf("[Stager] Pruned disappeared movie %q (ID %d) immediately (grace=0).", m.Title, m.MovieID)
@@ -567,12 +603,14 @@ func (s *Syncer) detectDisappearedSeries(passStart time.Time, seenIDs map[int]bo
 		return
 	}
 
-	tvRoot := filepath.Join(s.cfg.OutputDir, "TV Shows")
 	now := time.Now()
 	for _, srs := range missing {
 		if s.cfg.RetentionGraceDays <= 0 {
 			if srs.FolderName != "" {
-				_ = os.RemoveAll(filepath.Join(tvRoot, srs.FolderName))
+				_ = os.RemoveAll(models.ItemFolderDir(s.cfg.OutputDir, "series", srs.Shard, srs.FolderName))
+			}
+			if srs.LegacyPath != "" && !filepath.IsAbs(srs.LegacyPath) {
+				_ = os.RemoveAll(filepath.Join(s.cfg.OutputDir, srs.LegacyPath))
 			}
 			_ = s.database.DeleteSeriesWithCleanup(srs.SeriesID)
 			log.Printf("[Stager] Pruned disappeared series %q (ID %d) immediately (grace=0).", srs.Title, srs.SeriesID)
@@ -650,7 +688,10 @@ func (s *Syncer) purgeAdultMovie(movieID int) {
 		return
 	}
 	if st.FolderName != "" {
-		_ = os.RemoveAll(filepath.Join(s.cfg.OutputDir, "Movies", st.FolderName))
+		_ = os.RemoveAll(models.ItemFolderDir(s.cfg.OutputDir, "movie", st.Shard, st.FolderName))
+	}
+	if st.LegacyPath != "" && !filepath.IsAbs(st.LegacyPath) {
+		_ = os.RemoveAll(filepath.Join(s.cfg.OutputDir, st.LegacyPath))
 	}
 	_ = s.database.DeleteMovieWithCleanup(movieID)
 	log.Printf("[Stager] Purged adult movie %q (ID %d).", st.Title, movieID)
@@ -665,8 +706,26 @@ func (s *Syncer) purgeAdultSeries(seriesID int) {
 		return
 	}
 	if st.FolderName != "" {
-		_ = os.RemoveAll(filepath.Join(s.cfg.OutputDir, "TV Shows", st.FolderName))
+		_ = os.RemoveAll(models.ItemFolderDir(s.cfg.OutputDir, "series", st.Shard, st.FolderName))
+	}
+	if st.LegacyPath != "" && !filepath.IsAbs(st.LegacyPath) {
+		_ = os.RemoveAll(filepath.Join(s.cfg.OutputDir, st.LegacyPath))
 	}
 	_ = s.database.DeleteSeriesWithCleanup(seriesID)
 	log.Printf("[Stager] Purged adult series %q (ID %d).", st.Title, seriesID)
+}
+
+func folderExistsInSet(folders map[string]bool, canonicalFolder, cleanTitle string, year int) bool {
+	if len(folders) == 0 {
+		return false
+	}
+	if canonicalFolder != "" && folders[canonicalFolder] {
+		return true
+	}
+	for _, cand := range sanitizer.GetLegacyFolderCandidates(cleanTitle, year) {
+		if folders[cand] {
+			return true
+		}
+	}
+	return false
 }

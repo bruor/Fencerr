@@ -63,6 +63,8 @@ func DefaultConfig() *models.Config {
 		EmbyPlaybackHeal:              true,
 		EmbyHealCooldown:              10 * time.Minute,
 		EmbyHardPurgeOnRepeatFail:     false,
+		ShardCount:                    models.ShardCountAuto,
+		ShardMigrateWindow:            models.DefaultShardMigrateWindow,
 	}
 }
 
@@ -273,6 +275,14 @@ func LoadConfig() *models.Config {
 		cfg.EmbyHardPurgeOnRepeatFail = v
 	}
 
+	// Library Sharding & Overnight Resharding
+	if n, ok := parseShardCountEnv("SHARD_COUNT"); ok {
+		cfg.ShardCount = n
+	}
+	if w, ok := parseShardMigrateWindowEnv("SHARD_MIGRATE_WINDOW"); ok {
+		cfg.ShardMigrateWindow = w
+	}
+
 	// Normalize paths & URLs
 	if absDir, err := filepath.Abs(cfg.OutputDir); err == nil {
 		cfg.OutputDir = absDir
@@ -406,4 +416,41 @@ func parseMonitorDelayEnv(name string, defaultSeconds int) (int, bool) {
 	}
 	log.Printf("[Config] Warning: Ignoring invalid %s %q; keeping default (%ds).", name, raw, defaultSeconds)
 	return 0, false
+}
+
+func parseShardCountEnv(name string) (int, bool) {
+	raw, ok := os.LookupEnv(name)
+	if !ok {
+		return 0, false
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.EqualFold(trimmed, "auto") {
+		return models.ShardCountAuto, true
+	}
+	switch strings.ToLower(trimmed) {
+	case "0", "off", "none", "disabled", "false":
+		return models.ShardCountDisabled, true
+	}
+	if n, err := strconv.Atoi(trimmed); err == nil && models.IsValidShardCount(n) {
+		return n, true
+	}
+	log.Printf("[Config] Warning: Ignoring invalid %s %q (expected auto, 0/off, or power of 2 between 2 and %d); keeping default (auto).",
+		name, raw, models.MaxShardCount)
+	return 0, false
+}
+
+func parseShardMigrateWindowEnv(name string) (string, bool) {
+	raw, ok := os.LookupEnv(name)
+	if !ok {
+		return "", false
+	}
+	trimmed := strings.TrimSpace(raw)
+	if _, enabled, err := models.ParseTimeWindow(trimmed); err != nil {
+		log.Printf("[Config] Warning: Ignoring invalid %s %q (%v); keeping default (%s).",
+			name, raw, err, models.DefaultShardMigrateWindow)
+		return "", false
+	} else if !enabled {
+		return "", true
+	}
+	return trimmed, true
 }

@@ -108,6 +108,7 @@ func main() {
 	if embyClient := syncEngine.EmbyClient(); embyClient != nil {
 		proxyServer.SetEmbyStatusCallback(embyClient.StatusSnapshot)
 	}
+	proxyServer.SetShardStatusCallback(syncEngine.ShardStatusSnapshot)
 	proxyServer.Start()
 
 	ctx, cancel := context.WithCancel(context.Background())

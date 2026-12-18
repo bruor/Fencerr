@@ -27,11 +27,21 @@ type Client struct {
 	mu         sync.RWMutex
 
 	tvLibraryID           string
+	tvLibraryName         string
+	tvLibraryGUID         string
 	tvLibraryPath         string
+	tvLocations           []string
+	tvMediaRoot           string
 	tvRealtimeMonitor     bool
+	tvShardsReady         bool
 	moviesLibraryID       string
+	moviesLibraryName     string
+	moviesLibraryGUID     string
 	moviesLibraryPath     string
+	moviesLocations       []string
+	moviesMediaRoot       string
 	moviesRealtimeMonitor bool
+	moviesShardsReady     bool
 	discovered            bool
 
 	monitorDelaySeconds int
@@ -182,8 +192,12 @@ func (c *Client) StatusSnapshot() map[string]any {
 		"monitor_delay_seconds":   c.monitorDelaySeconds,
 		"movies_library_id":       c.moviesLibraryID,
 		"movies_realtime_monitor": c.moviesRealtimeMonitor,
+		"movies_locations_count":  len(c.moviesLocations),
+		"movies_shards_ready":     c.moviesShardsReady,
 		"tv_library_id":           c.tvLibraryID,
 		"tv_realtime_monitor":     c.tvRealtimeMonitor,
+		"tv_locations_count":      len(c.tvLocations),
+		"tv_shards_ready":         c.tvShardsReady,
 	}
 	if c.monitorDelaySeconds <= 0 {
 		if c.cfg != nil && c.cfg.EmbyMonitorDelaySeconds > 0 {
@@ -236,6 +250,7 @@ type virtualFolderInfo struct {
 	Name            string   `json:"Name"`
 	CollectionType  string   `json:"CollectionType"`
 	ItemID          string   `json:"ItemId"`
+	GUID            string   `json:"Guid"`
 	Locations       []string `json:"Locations"`
 	RefreshProgress *float64 `json:"RefreshProgress"`
 	LibraryOptions  struct {
@@ -266,6 +281,105 @@ func (c *Client) fetchVirtualFolders(ctx context.Context) ([]virtualFolderInfo, 
 	return virtualFolders, nil
 }
 
+func pickPrimaryLibraryLocation(locations []string, itemType string) string {
+	want := models.LegacyDirName(itemType)
+	for _, loc := range locations {
+		if filepath.Base(filepath.Clean(loc)) == want {
+			return loc
+		}
+	}
+	for _, loc := range locations {
+		if strings.EqualFold(filepath.Base(filepath.Clean(loc)), want) {
+			return loc
+		}
+	}
+	if len(locations) > 0 {
+		return locations[0]
+	}
+	return ""
+}
+
+func deriveMediaRoot(cfgEmbyMediaPath string, locations []string, itemType string) string {
+	if trimmed := strings.TrimSpace(cfgEmbyMediaPath); trimmed != "" {
+		return filepath.Clean(trimmed)
+	}
+	wantLegacy := models.LegacyDirName(itemType)
+	wantShardedBase := models.ShardedBaseDirName(itemType)
+	for _, loc := range locations {
+		cleaned := filepath.Clean(loc)
+		if strings.EqualFold(filepath.Base(cleaned), wantLegacy) {
+			return filepath.Dir(cleaned)
+		}
+	}
+	for _, loc := range locations {
+		cleaned := filepath.Clean(loc)
+		parent := filepath.Dir(cleaned)
+		if strings.EqualFold(filepath.Base(parent), wantShardedBase) {
+			return filepath.Dir(parent)
+		}
+	}
+	if len(locations) > 0 {
+		return filepath.Dir(filepath.Clean(locations[0]))
+	}
+	return ""
+}
+
+func (c *Client) applyVirtualFoldersLocked(virtualFolders []virtualFolderInfo, logDiscovery bool) {
+	seenTV := false
+	seenMovies := false
+	for _, folder := range virtualFolders {
+		locs := append([]string(nil), folder.Locations...)
+		primaryLoc := pickPrimaryLibraryLocation(locs, "movie")
+
+		isTV := folder.CollectionType == "tvshows"
+		if c.cfg != nil && c.cfg.EmbyTVLibrary != "" && strings.EqualFold(folder.Name, c.cfg.EmbyTVLibrary) {
+			isTV = true
+		}
+		if isTV && (!seenTV || (c.cfg != nil && c.cfg.EmbyTVLibrary != "" && strings.EqualFold(folder.Name, c.cfg.EmbyTVLibrary))) {
+			seenTV = true
+			primaryTV := pickPrimaryLibraryLocation(locs, "series")
+			c.tvLibraryID = folder.ItemID
+			c.tvLibraryName = folder.Name
+			c.tvLibraryGUID = folder.GUID
+			c.tvLocations = locs
+			c.tvLibraryPath = primaryTV
+			mediaPathOverride := ""
+			if c.cfg != nil {
+				mediaPathOverride = c.cfg.EmbyMediaPath
+			}
+			c.tvMediaRoot = deriveMediaRoot(mediaPathOverride, locs, "series")
+			c.tvRealtimeMonitor = folder.LibraryOptions.EnableRealtimeMonitor
+			if logDiscovery {
+				log.Printf("[Emby] Auto-discovered TV library %q (ID: %s, Mount: %q, Locations: %d, RealtimeMonitor: %v)",
+					folder.Name, folder.ItemID, primaryTV, len(locs), c.tvRealtimeMonitor)
+			}
+		}
+
+		isMovies := folder.CollectionType == "movies"
+		if c.cfg != nil && c.cfg.EmbyMoviesLibrary != "" && strings.EqualFold(folder.Name, c.cfg.EmbyMoviesLibrary) {
+			isMovies = true
+		}
+		if isMovies && (!seenMovies || (c.cfg != nil && c.cfg.EmbyMoviesLibrary != "" && strings.EqualFold(folder.Name, c.cfg.EmbyMoviesLibrary))) {
+			seenMovies = true
+			c.moviesLibraryID = folder.ItemID
+			c.moviesLibraryName = folder.Name
+			c.moviesLibraryGUID = folder.GUID
+			c.moviesLocations = locs
+			c.moviesLibraryPath = primaryLoc
+			mediaPathOverride := ""
+			if c.cfg != nil {
+				mediaPathOverride = c.cfg.EmbyMediaPath
+			}
+			c.moviesMediaRoot = deriveMediaRoot(mediaPathOverride, locs, "movie")
+			c.moviesRealtimeMonitor = folder.LibraryOptions.EnableRealtimeMonitor
+			if logDiscovery {
+				log.Printf("[Emby] Auto-discovered Movies library %q (ID: %s, Mount: %q, Locations: %d, RealtimeMonitor: %v)",
+					folder.Name, folder.ItemID, primaryLoc, len(locs), c.moviesRealtimeMonitor)
+			}
+		}
+	}
+}
+
 // DiscoverLibraries queries Emby's VirtualFolders and System/Configuration APIs to detect
 // library IDs, Real-Time Monitoring status, LibraryMonitorDelaySeconds, and initial item counts.
 func (c *Client) DiscoverLibraries(ctx context.Context) error {
@@ -279,38 +393,7 @@ func (c *Client) DiscoverLibraries(ctx context.Context) error {
 	}
 
 	c.mu.Lock()
-	seenTV := false
-	seenMovies := false
-	for _, folder := range virtualFolders {
-		loc := ""
-		if len(folder.Locations) > 0 {
-			loc = folder.Locations[0]
-		}
-
-		isTV := folder.CollectionType == "tvshows"
-		if c.cfg.EmbyTVLibrary != "" && strings.EqualFold(folder.Name, c.cfg.EmbyTVLibrary) {
-			isTV = true
-		}
-		if isTV && (!seenTV || (c.cfg.EmbyTVLibrary != "" && strings.EqualFold(folder.Name, c.cfg.EmbyTVLibrary))) {
-			seenTV = true
-			c.tvLibraryID = folder.ItemID
-			c.tvLibraryPath = loc
-			c.tvRealtimeMonitor = folder.LibraryOptions.EnableRealtimeMonitor
-			log.Printf("[Emby] Auto-discovered TV library %q (ID: %s, Mount: %q, RealtimeMonitor: %v)", folder.Name, folder.ItemID, loc, c.tvRealtimeMonitor)
-		}
-
-		isMovies := folder.CollectionType == "movies"
-		if c.cfg.EmbyMoviesLibrary != "" && strings.EqualFold(folder.Name, c.cfg.EmbyMoviesLibrary) {
-			isMovies = true
-		}
-		if isMovies && (!seenMovies || (c.cfg.EmbyMoviesLibrary != "" && strings.EqualFold(folder.Name, c.cfg.EmbyMoviesLibrary))) {
-			seenMovies = true
-			c.moviesLibraryID = folder.ItemID
-			c.moviesLibraryPath = loc
-			c.moviesRealtimeMonitor = folder.LibraryOptions.EnableRealtimeMonitor
-			log.Printf("[Emby] Auto-discovered Movies library %q (ID: %s, Mount: %q, RealtimeMonitor: %v)", folder.Name, folder.ItemID, loc, c.moviesRealtimeMonitor)
-		}
-	}
+	c.applyVirtualFoldersLocked(virtualFolders, true)
 
 	if c.cfg.EmbyMediaPath != "" {
 		log.Printf("[Emby] Using explicit EMBY_MEDIA_PATH override: %q", c.cfg.EmbyMediaPath)
@@ -581,24 +664,307 @@ func (c *Client) WaitForAnyRefreshIdle(ctx context.Context) bool {
 	}
 }
 
-// GetTVLibraryPath returns the active TV library path in Emby.
+// GetTVLibraryPath returns the active primary/legacy TV library path in Emby.
 func (c *Client) GetTVLibraryPath() string {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	if c.cfg.EmbyMediaPath != "" {
-		return filepath.Join(c.cfg.EmbyMediaPath, "TV Shows")
-	}
-	return c.tvLibraryPath
+	return c.GetItemEmbyRootPath("series", "")
 }
 
-// GetMoviesLibraryPath returns the active Movies library path in Emby.
+// GetMoviesLibraryPath returns the active primary/legacy Movies library path in Emby.
 func (c *Client) GetMoviesLibraryPath() string {
+	return c.GetItemEmbyRootPath("movie", "")
+}
+
+// GetItemEmbyRootPath resolves the Emby-visible library root directory for an itemType and shard
+// (e.g. "/media/strm/TV Shows" when shard == "", or "/media/strm/TV Shards/07" when sharded).
+func (c *Client) GetItemEmbyRootPath(itemType, shard string) string {
+	c.mu.RLock()
+	cfgMediaPath := ""
+	if c.cfg != nil {
+		cfgMediaPath = strings.TrimSpace(c.cfg.EmbyMediaPath)
+	}
+	primary := c.moviesLibraryPath
+	mediaRoot := c.moviesMediaRoot
+	if itemType == "series" {
+		primary = c.tvLibraryPath
+		mediaRoot = c.tvMediaRoot
+	}
+	c.mu.RUnlock()
+
+	trimmedShard := strings.TrimSpace(shard)
+	if cfgMediaPath != "" {
+		return models.ItemRootDir(cfgMediaPath, itemType, trimmedShard)
+	}
+	if trimmedShard == "" {
+		if primary != "" {
+			if strings.EqualFold(filepath.Base(filepath.Dir(filepath.Clean(primary))), models.ShardedBaseDirName(itemType)) && mediaRoot != "" {
+				return models.ItemRootDir(mediaRoot, itemType, "")
+			}
+			return primary
+		}
+		if mediaRoot != "" {
+			return models.ItemRootDir(mediaRoot, itemType, "")
+		}
+		return ""
+	}
+	if mediaRoot == "" && primary != "" {
+		mediaRoot = deriveMediaRoot("", []string{primary}, itemType)
+	}
+	if mediaRoot == "" {
+		return ""
+	}
+	return models.ItemRootDir(mediaRoot, itemType, trimmedShard)
+}
+
+// GetAllLibraryPaths returns all Emby VirtualFolder locations discovered for itemType.
+func (c *Client) GetAllLibraryPaths(itemType string) []string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	if c.cfg.EmbyMediaPath != "" {
-		return filepath.Join(c.cfg.EmbyMediaPath, "Movies")
+	var raw []string
+	if itemType == "series" {
+		raw = append(raw, c.tvLocations...)
+	} else {
+		raw = append(raw, c.moviesLocations...)
 	}
-	return c.moviesLibraryPath
+	primary := c.moviesLibraryPath
+	if itemType == "series" {
+		primary = c.tvLibraryPath
+	}
+	if primary != "" {
+		raw = append([]string{primary}, raw...)
+	}
+	if c.cfg != nil && strings.TrimSpace(c.cfg.EmbyMediaPath) != "" {
+		raw = append([]string{models.ItemRootDir(c.cfg.EmbyMediaPath, itemType, "")}, raw...)
+	}
+	return dedupeCleanPaths(raw)
+}
+
+func (c *Client) getManagedLibraryPaths(itemType string) []string {
+	primary := c.GetItemEmbyRootPath(itemType, "")
+	c.mu.RLock()
+	locs := append([]string(nil), c.moviesLocations...)
+	mediaRoot := c.moviesMediaRoot
+	if itemType == "series" {
+		locs = append([]string(nil), c.tvLocations...)
+		mediaRoot = c.tvMediaRoot
+	}
+	if c.cfg != nil && strings.TrimSpace(c.cfg.EmbyMediaPath) != "" {
+		mediaRoot = filepath.Clean(c.cfg.EmbyMediaPath)
+	}
+	c.mu.RUnlock()
+
+	var out []string
+	if primary != "" {
+		out = append(out, primary)
+	}
+	shardBase := ""
+	if mediaRoot != "" {
+		shardBase = filepath.Clean(filepath.Join(mediaRoot, models.ShardedBaseDirName(itemType)))
+	}
+	for _, loc := range locs {
+		cleaned := filepath.Clean(loc)
+		if shardBase != "" && strings.EqualFold(filepath.Dir(cleaned), shardBase) {
+			out = append(out, loc)
+		}
+	}
+	return dedupeCleanPaths(out)
+}
+
+func dedupeCleanPaths(in []string) []string {
+	seen := make(map[string]bool, len(in))
+	out := make([]string, 0, len(in))
+	for _, p := range in {
+		trimmed := strings.TrimSpace(p)
+		if trimmed == "" {
+			continue
+		}
+		cleaned := filepath.Clean(trimmed)
+		if seen[cleaned] {
+			continue
+		}
+		seen[cleaned] = true
+		out = append(out, trimmed)
+	}
+	return out
+}
+
+// AddLibraryPath adds a media location to the discovered TV or Movies library via
+// POST /Library/VirtualFolders/Paths with RefreshLibrary=false.
+func (c *Client) AddLibraryPath(ctx context.Context, itemType, path string) error {
+	if !c.IsConfigured() {
+		return nil
+	}
+	libID := c.GetLibraryID(itemType)
+	if libID == "" {
+		return fmt.Errorf("Emby %s library ID unknown; run DiscoverLibraries first", itemType)
+	}
+	cleanedPath := strings.TrimSpace(path)
+	if cleanedPath == "" {
+		return fmt.Errorf("empty media path")
+	}
+
+	payload := map[string]any{
+		"Id":             libID,
+		"Path":           cleanedPath,
+		"PathInfo":       map[string]string{"Path": cleanedPath},
+		"RefreshLibrary": false,
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+
+	addURL := fmt.Sprintf("%s/Library/VirtualFolders/Paths", strings.TrimRight(c.cfg.EmbyURL, "/"))
+	req, err := c.newRequest(ctx, http.MethodPost, addURL, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("AddLibraryPath(%q) request failed: %w", cleanedPath, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		errSnippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("AddLibraryPath(%q) returned status %d: %s", cleanedPath, resp.StatusCode, strings.TrimSpace(string(errSnippet)))
+	}
+	return nil
+}
+
+// RemoveLibraryPath removes a media location from the discovered TV or Movies library via
+// POST /Library/VirtualFolders/Paths/Delete with RefreshLibrary=false.
+func (c *Client) RemoveLibraryPath(ctx context.Context, itemType, path string) error {
+	if !c.IsConfigured() {
+		return nil
+	}
+	libID := c.GetLibraryID(itemType)
+	if libID == "" {
+		return fmt.Errorf("Emby %s library ID unknown; run DiscoverLibraries first", itemType)
+	}
+	cleanedPath := strings.TrimSpace(path)
+	if cleanedPath == "" {
+		return fmt.Errorf("empty media path")
+	}
+
+	payload := map[string]any{
+		"Id":             libID,
+		"Path":           cleanedPath,
+		"RefreshLibrary": false,
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+
+	delURL := fmt.Sprintf("%s/Library/VirtualFolders/Paths/Delete", strings.TrimRight(c.cfg.EmbyURL, "/"))
+	req, err := c.newRequest(ctx, http.MethodPost, delURL, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("RemoveLibraryPath(%q) request failed: %w", cleanedPath, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		errSnippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("RemoveLibraryPath(%q) returned status %d: %s", cleanedPath, resp.StatusCode, strings.TrimSpace(string(errSnippet)))
+	}
+	return nil
+}
+
+// EnsureShardLocations ensures every shard folder for itemType is registered as a Location
+// on its Emby VirtualFolder (with RefreshLibrary=false).
+func (c *Client) EnsureShardLocations(ctx context.Context, itemType string, shardNames []string) (int, error) {
+	if !c.IsConfigured() || len(shardNames) == 0 {
+		return 0, nil
+	}
+	libID := c.GetLibraryID(itemType)
+	if libID == "" {
+		return 0, fmt.Errorf("%s library not discovered in Emby", itemType)
+	}
+
+	c.mu.RLock()
+	var existing []string
+	var mediaRoot string
+	if itemType == "series" {
+		existing = append(existing, c.tvLocations...)
+		mediaRoot = c.tvMediaRoot
+	} else {
+		existing = append(existing, c.moviesLocations...)
+		mediaRoot = c.moviesMediaRoot
+	}
+	if c.cfg != nil && strings.TrimSpace(c.cfg.EmbyMediaPath) != "" {
+		mediaRoot = filepath.Clean(c.cfg.EmbyMediaPath)
+	}
+	c.mu.RUnlock()
+
+	if mediaRoot == "" {
+		return 0, fmt.Errorf("could not determine Emby media root for %s library (set EMBY_MEDIA_PATH)", itemType)
+	}
+
+	existingSet := make(map[string]bool, len(existing))
+	for _, loc := range existing {
+		existingSet[filepath.Clean(loc)] = true
+	}
+
+	expected := make([]string, 0, len(shardNames))
+	var missing []string
+	for _, sh := range shardNames {
+		p := filepath.Clean(models.ItemRootDir(mediaRoot, itemType, sh))
+		expected = append(expected, p)
+		if !existingSet[p] {
+			missing = append(missing, p)
+		}
+	}
+
+	added := 0
+	for _, p := range missing {
+		if err := c.AddLibraryPath(ctx, itemType, p); err != nil {
+			return added, err
+		}
+		added++
+	}
+
+	if added > 0 {
+		vfs, err := c.fetchVirtualFolders(ctx)
+		if err != nil {
+			return added, fmt.Errorf("added %d shard location(s) but failed to verify VirtualFolders: %w", added, err)
+		}
+		c.mu.Lock()
+		c.applyVirtualFoldersLocked(vfs, false)
+		existing = nil
+		if itemType == "series" {
+			existing = append(existing, c.tvLocations...)
+		} else {
+			existing = append(existing, c.moviesLocations...)
+		}
+		c.mu.Unlock()
+
+		verifiedSet := make(map[string]bool, len(existing))
+		for _, loc := range existing {
+			verifiedSet[filepath.Clean(loc)] = true
+		}
+		for _, exp := range expected {
+			if !verifiedSet[exp] {
+				return added, fmt.Errorf("Emby did not retain shard location %q after registration", exp)
+			}
+		}
+	}
+
+	c.mu.Lock()
+	if itemType == "series" {
+		c.tvShardsReady = true
+	} else {
+		c.moviesShardsReady = true
+	}
+	c.mu.Unlock()
+	return added, nil
 }
 
 // HasRealtimeMonitor returns whether the specified media library has RealtimeMonitor active.
@@ -635,10 +1001,10 @@ func (c *Client) FindSeriesItemID(ctx context.Context, tmdbID, imdbID, title str
 	if len(expectedFolderName) > 0 {
 		folderName = expectedFolderName[0]
 	}
-	tvDir := c.GetTVLibraryPath()
+	tvDirs := c.getManagedLibraryPaths("series")
 
 	for _, qp := range buildItemLookupQueries("Series", tmdbID, imdbID, title) {
-		if id := c.queryItemID(ctx, qp, folderName, tvDir); id != "" {
+		if id := c.queryItemID(ctx, qp, folderName, tvDirs); id != "" {
 			return id, nil
 		}
 	}
@@ -651,10 +1017,10 @@ func (c *Client) FindMovieItemID(ctx context.Context, tmdbID, imdbID, title stri
 	if len(expectedFolderName) > 0 {
 		folderName = expectedFolderName[0]
 	}
-	movieDir := c.GetMoviesLibraryPath()
+	movieDirs := c.getManagedLibraryPaths("movie")
 
 	for _, qp := range buildItemLookupQueries("Movie", tmdbID, imdbID, title) {
-		if id := c.queryItemID(ctx, qp, folderName, movieDir); id != "" {
+		if id := c.queryItemID(ctx, qp, folderName, movieDirs); id != "" {
 			return id, nil
 		}
 	}
@@ -669,30 +1035,97 @@ func (c *Client) HasItemAtFolder(ctx context.Context, itemType, tmdbID, imdbID, 
 		return false
 	}
 	includeType := "Movie"
-	baseDir := c.GetMoviesLibraryPath()
 	if itemType == "series" {
 		includeType = "Series"
-		baseDir = c.GetTVLibraryPath()
 	}
+	baseDirs := c.getManagedLibraryPaths(itemType)
 
 	for _, qp := range buildItemLookupQueries(includeType, tmdbID, imdbID, title) {
-		if c.queryItemHasExactFolder(ctx, qp, expectedFolderName, baseDir) {
+		if c.queryItemHasExactFolder(ctx, qp, expectedFolderName, baseDirs) {
 			return true
 		}
 	}
 	return false
 }
 
+// HasItemAtShardPath reports whether Emby has indexed the item inside the exact shard folder,
+// inspecting MediaSources (multi-version merged movies) and child episodes (auto-grouped series).
+func (c *Client) HasItemAtShardPath(ctx context.Context, itemType, shard, tmdbID, imdbID, title, expectedFolderName string) bool {
+	if !c.IsConfigured() || strings.TrimSpace(expectedFolderName) == "" {
+		return false
+	}
+	includeType := "Movie"
+	if itemType == "series" {
+		includeType = "Series"
+	}
+
+	rootPath := c.GetItemEmbyRootPath(itemType, shard)
+	expectedDir := ""
+	if rootPath != "" {
+		expectedDir = filepath.Clean(filepath.Join(rootPath, expectedFolderName))
+	}
+	relSuffix := filepath.Clean(models.ItemRelFolderPath(itemType, shard, expectedFolderName))
+
+	matchesExpectedDir := func(p string) bool {
+		if p == "" {
+			return false
+		}
+		cleaned := filepath.Clean(p)
+		if expectedDir != "" {
+			return cleaned == expectedDir || strings.HasPrefix(cleaned, expectedDir+string(filepath.Separator))
+		}
+		return relSuffix != "" && relSuffix != "." &&
+			(strings.HasSuffix(cleaned, string(filepath.Separator)+relSuffix) ||
+				strings.Contains(cleaned, string(filepath.Separator)+relSuffix+string(filepath.Separator)))
+	}
+
+	checkedSeries := make(map[string]bool)
+	for _, qp := range buildItemLookupQueries(includeType, tmdbID, imdbID, title) {
+		items := c.queryItemEntries(ctx, qp)
+		for _, it := range items {
+			if matchesExpectedDir(it.Path) {
+				return true
+			}
+			for _, ms := range it.MediaSources {
+				if matchesExpectedDir(ms.Path) {
+					return true
+				}
+			}
+			if itemType == "series" && it.ID != "" && !checkedSeries[it.ID] {
+				checkedSeries[it.ID] = true
+				eps, err := c.GetSeriesSeasonEpisodes(ctx, it.ID, 1, "Path", "MediaSources")
+				if err == nil && len(eps) == 0 {
+					eps, err = c.GetSeriesEpisodes(ctx, it.ID, "Path", "MediaSources")
+				}
+				if err == nil {
+					for _, ep := range eps {
+						if matchesExpectedDir(ep.Path) {
+							return true
+						}
+						for _, ms := range ep.MediaSources {
+							if matchesExpectedDir(ms.Path) {
+								return true
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
 type itemPathEntry struct {
-	ID   string `json:"Id"`
-	Path string `json:"Path"`
+	ID           string            `json:"Id"`
+	Path         string            `json:"Path"`
+	MediaSources []MediaSourceInfo `json:"MediaSources"`
 }
 
 func (c *Client) queryItemEntries(ctx context.Context, queryParam string) []itemPathEntry {
 	if !c.IsConfigured() {
 		return nil
 	}
-	searchURL := fmt.Sprintf("%s/Items?%s&Recursive=true&Fields=Path", strings.TrimRight(c.cfg.EmbyURL, "/"), queryParam)
+	searchURL := fmt.Sprintf("%s/Items?%s&Recursive=true&Fields=Path,MediaSources", strings.TrimRight(c.cfg.EmbyURL, "/"), queryParam)
 	req, err := c.newRequest(ctx, http.MethodGet, searchURL, nil)
 	if err != nil {
 		return nil
@@ -726,7 +1159,37 @@ func pathMatchesExactFolder(itemPath, expectedFolderName string) bool {
 		strings.HasSuffix(cleaned, string(filepath.Separator)+expectedFolderName)
 }
 
-func (c *Client) queryItemHasExactFolder(ctx context.Context, queryParam, expectedFolderName, expectedBaseDir string) bool {
+func pathHasAnyBaseDir(p string, baseDirs []string) bool {
+	if p == "" || len(baseDirs) == 0 {
+		return false
+	}
+	cleaned := filepath.Clean(p)
+	for _, base := range baseDirs {
+		b := filepath.Clean(base)
+		if b == "" || b == "." {
+			continue
+		}
+		if cleaned == b || strings.HasPrefix(cleaned, b+string(filepath.Separator)) || strings.Contains(cleaned, b) {
+			return true
+		}
+	}
+	return false
+}
+
+func itemPaths(it itemPathEntry) []string {
+	paths := make([]string, 0, 1+len(it.MediaSources))
+	if it.Path != "" {
+		paths = append(paths, it.Path)
+	}
+	for _, ms := range it.MediaSources {
+		if ms.Path != "" {
+			paths = append(paths, ms.Path)
+		}
+	}
+	return paths
+}
+
+func (c *Client) queryItemHasExactFolder(ctx context.Context, queryParam, expectedFolderName string, expectedBaseDirs []string) bool {
 	if expectedFolderName == "" {
 		return false
 	}
@@ -734,53 +1197,61 @@ func (c *Client) queryItemHasExactFolder(ctx context.Context, queryParam, expect
 	if len(items) == 0 {
 		return false
 	}
-	if expectedBaseDir != "" {
+	if len(expectedBaseDirs) > 0 {
 		for _, it := range items {
-			if it.Path != "" && (strings.HasPrefix(it.Path, expectedBaseDir) || strings.Contains(it.Path, expectedBaseDir)) &&
-				pathMatchesExactFolder(it.Path, expectedFolderName) {
-				return true
+			for _, p := range itemPaths(it) {
+				if pathHasAnyBaseDir(p, expectedBaseDirs) && pathMatchesExactFolder(p, expectedFolderName) {
+					return true
+				}
 			}
 		}
 	}
 	for _, it := range items {
-		if pathMatchesExactFolder(it.Path, expectedFolderName) {
-			return true
+		for _, p := range itemPaths(it) {
+			if pathMatchesExactFolder(p, expectedFolderName) {
+				return true
+			}
 		}
 	}
 	return false
 }
 
-func (c *Client) queryItemID(ctx context.Context, queryParam, expectedFolderName, expectedBaseDir string) string {
+func (c *Client) queryItemID(ctx context.Context, queryParam, expectedFolderName string, expectedBaseDirs []string) string {
 	items := c.queryItemEntries(ctx, queryParam)
 	if len(items) == 0 {
 		return ""
 	}
 
-	if len(items) == 1 && expectedFolderName == "" && expectedBaseDir == "" {
+	if len(items) == 1 && expectedFolderName == "" && len(expectedBaseDirs) == 0 {
 		return items[0].ID
 	}
 
-	if expectedFolderName != "" && expectedBaseDir != "" {
+	if expectedFolderName != "" && len(expectedBaseDirs) > 0 {
 		for _, it := range items {
-			if it.Path != "" && (strings.HasPrefix(it.Path, expectedBaseDir) || strings.Contains(it.Path, expectedBaseDir)) &&
-				(filepath.Base(it.Path) == expectedFolderName || strings.HasSuffix(filepath.Clean(it.Path), expectedFolderName)) {
-				return it.ID
+			for _, p := range itemPaths(it) {
+				if pathHasAnyBaseDir(p, expectedBaseDirs) && pathMatchesExactFolder(p, expectedFolderName) {
+					return it.ID
+				}
 			}
 		}
 	}
 
 	if expectedFolderName != "" {
 		for _, it := range items {
-			if it.Path != "" && (filepath.Base(it.Path) == expectedFolderName || strings.HasSuffix(filepath.Clean(it.Path), expectedFolderName)) {
-				return it.ID
+			for _, p := range itemPaths(it) {
+				if pathMatchesExactFolder(p, expectedFolderName) {
+					return it.ID
+				}
 			}
 		}
 	}
 
-	if expectedBaseDir != "" {
+	if len(expectedBaseDirs) > 0 {
 		for _, it := range items {
-			if it.Path != "" && (strings.HasPrefix(it.Path, expectedBaseDir) || strings.Contains(it.Path, expectedBaseDir)) {
-				return it.ID
+			for _, p := range itemPaths(it) {
+				if pathHasAnyBaseDir(p, expectedBaseDirs) {
+					return it.ID
+				}
 			}
 		}
 	}
@@ -1372,16 +1843,18 @@ func (c *Client) NotifyPathsUpdated(ctx context.Context, paths []string, updateT
 	return nil
 }
 
-// NotifyMediaUpdated sends POST /Library/Media/Updated to Emby for a specific item folder.
-// updateType defaults to "Created" when omitted ("Created", "Modified", or "Deleted").
+// NotifyMediaUpdated sends POST /Library/Media/Updated to Emby for a legacy item folder.
 func (c *Client) NotifyMediaUpdated(ctx context.Context, itemType, folderName string, updateTypes ...string) error {
+	return c.NotifyMediaUpdatedInShard(ctx, itemType, "", folderName, updateTypes...)
+}
+
+// NotifyMediaUpdatedInShard sends POST /Library/Media/Updated to Emby for a specific item folder
+// inside either the legacy root (shard == "") or a sharded root.
+func (c *Client) NotifyMediaUpdatedInShard(ctx context.Context, itemType, shard, folderName string, updateTypes ...string) error {
 	if !c.IsConfigured() || folderName == "" {
 		return nil
 	}
-	basePath := c.GetMoviesLibraryPath()
-	if itemType == "series" {
-		basePath = c.GetTVLibraryPath()
-	}
+	basePath := c.GetItemEmbyRootPath(itemType, shard)
 	if basePath == "" {
 		return nil
 	}
@@ -1389,12 +1862,18 @@ func (c *Client) NotifyMediaUpdated(ctx context.Context, itemType, folderName st
 }
 
 // NotifySeriesSubpathsUpdated sends POST /Library/Media/Updated scoped to specific newly added
-// episode relative paths (coalescing to Season folders if more than 50 paths).
+// episode relative paths in the legacy TV folder (coalescing to Season folders if >50 paths).
 func (c *Client) NotifySeriesSubpathsUpdated(ctx context.Context, folderName string, relSubpaths []string, updateTypes ...string) error {
+	return c.NotifySeriesSubpathsUpdatedInShard(ctx, "", folderName, relSubpaths, updateTypes...)
+}
+
+// NotifySeriesSubpathsUpdatedInShard sends POST /Library/Media/Updated scoped to specific newly added
+// episode relative paths inside either the legacy TV root or a sharded TV folder.
+func (c *Client) NotifySeriesSubpathsUpdatedInShard(ctx context.Context, shard, folderName string, relSubpaths []string, updateTypes ...string) error {
 	if !c.IsConfigured() || folderName == "" {
 		return nil
 	}
-	basePath := c.GetTVLibraryPath()
+	basePath := c.GetItemEmbyRootPath("series", shard)
 	if basePath == "" {
 		return nil
 	}

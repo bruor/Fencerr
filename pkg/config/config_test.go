@@ -276,3 +276,53 @@ func TestEmbyMonitorDelaySecondsParsing(t *testing.T) {
 		t.Errorf("invalid EMBY_MONITOR_DELAY_SECONDS = %d; want fallback default 10", got)
 	}
 }
+
+func TestShardingConfigParsing(t *testing.T) {
+	unsetEnvForTest(t, "SHARD_COUNT")
+	unsetEnvForTest(t, "SHARD_MIGRATE_WINDOW")
+	cfg := LoadConfig()
+	if cfg.ShardCount != -1 {
+		t.Errorf("default ShardCount = %d; want -1 (auto)", cfg.ShardCount)
+	}
+	if cfg.ShardMigrateWindow != "02:00-05:00" {
+		t.Errorf("default ShardMigrateWindow = %q; want 02:00-05:00", cfg.ShardMigrateWindow)
+	}
+
+	for _, off := range []string{"0", "off", "NONE", "disabled"} {
+		t.Setenv("SHARD_COUNT", off)
+		if got := LoadConfig().ShardCount; got != 0 {
+			t.Errorf("SHARD_COUNT=%q = %d; want 0", off, got)
+		}
+	}
+
+	for _, val := range []string{"16", "32", "64"} {
+		t.Setenv("SHARD_COUNT", val)
+		got := LoadConfig().ShardCount
+		if (val == "16" && got != 16) || (val == "32" && got != 32) || (val == "64" && got != 64) {
+			t.Errorf("SHARD_COUNT=%q = %d", val, got)
+		}
+	}
+
+	for _, bad := range []string{"15", "24", "1", "512", "bogus"} {
+		t.Setenv("SHARD_COUNT", bad)
+		if got := LoadConfig().ShardCount; got != -1 {
+			t.Errorf("invalid SHARD_COUNT=%q = %d; want fallback -1 (auto)", bad, got)
+		}
+	}
+
+	t.Setenv("SHARD_COUNT", "auto")
+	t.Setenv("SHARD_MIGRATE_WINDOW", "01:30-04:30")
+	if got := LoadConfig().ShardMigrateWindow; got != "01:30-04:30" {
+		t.Errorf("SHARD_MIGRATE_WINDOW=01:30-04:30 -> %q", got)
+	}
+
+	t.Setenv("SHARD_MIGRATE_WINDOW", "off")
+	if got := LoadConfig().ShardMigrateWindow; got != "" {
+		t.Errorf("SHARD_MIGRATE_WINDOW=off -> %q; want empty", got)
+	}
+
+	t.Setenv("SHARD_MIGRATE_WINDOW", "invalid")
+	if got := LoadConfig().ShardMigrateWindow; got != "02:00-05:00" {
+		t.Errorf("invalid SHARD_MIGRATE_WINDOW -> %q; want default 02:00-05:00", got)
+	}
+}

@@ -1613,3 +1613,532 @@ func TestMigratedMovieFolderDoesNotTriggerZeroSecondBatchExit(t *testing.T) {
 		t.Fatalf("expected 0 fallback movie refreshes, got %d", movieFallbackCalls.Load())
 	}
 }
+
+func TestInitializeShardingAutoPersistAndFallback(t *testing.T) {
+	tempDir := t.TempDir()
+	database, err := db.Open(filepath.Join(tempDir, "fencerr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	var failAdd atomic.Bool
+	var vMu sync.Mutex
+	mLocs := []string{filepath.Join(tempDir, "Movies")}
+	tLocs := []string{filepath.Join(tempDir, "TV Shows")}
+	mockEmby := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/Library/VirtualFolders":
+			vMu.Lock()
+			ml := append([]string(nil), mLocs...)
+			tl := append([]string(nil), tLocs...)
+			vMu.Unlock()
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"Name": "Movies", "CollectionType": "movies", "ItemId": "45715",
+					"Locations": ml, "LibraryOptions": map[string]any{"EnableRealtimeMonitor": true},
+				},
+				{
+					"Name": "TV shows", "CollectionType": "tvshows", "ItemId": "70525",
+					"Locations": tl, "LibraryOptions": map[string]any{"EnableRealtimeMonitor": true},
+				},
+			})
+		case r.URL.Path == "/Library/VirtualFolders/Paths" && r.Method == http.MethodPost:
+			if failAdd.Load() {
+				http.Error(w, "directory does not exist", http.StatusNotFound)
+				return
+			}
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			id, _ := body["Id"].(string)
+			p, _ := body["Path"].(string)
+			vMu.Lock()
+			if id == "45715" {
+				mLocs = append(mLocs, p)
+			} else if id == "70525" {
+				tLocs = append(tLocs, p)
+			}
+			vMu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		case r.URL.Path == "/System/Configuration":
+			_, _ = w.Write([]byte(`{"LibraryMonitorDelaySeconds": 10}`))
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"TotalRecordCount": 0, "Items": []any{}})
+		}
+	}))
+	defer mockEmby.Close()
+
+	// 1. Auto with 128 inotify instances -> resolves & persists 16 shards, and Emby rejection safely falls back to legacy
+	failAdd.Store(true)
+	cfg1 := &models.Config{
+		OutputDir:          tempDir,
+		URL:                "http://fencerr:8080",
+		EmbyURL:            mockEmby.URL,
+		EmbyAPIKey:         "key",
+		ShardCount:         models.ShardCountAuto,
+		ShardMigrateWindow: models.DefaultShardMigrateWindow,
+	}
+	s1 := NewSyncer(cfg1, nil, database)
+	s1.SetTestInotifyReader(func() (int, bool) { return 128, true })
+	ctx := context.Background()
+	_ = s1.EmbyClient().DiscoverLibraries(ctx)
+	s1.InitializeSharding(ctx)
+
+	if s1.EffectiveShardCount() != 16 {
+		t.Fatalf("expected 16 shards for 128 instances, got %d", s1.EffectiveShardCount())
+	}
+	if s1.IsShardingEnabledFor("movie") || s1.IsShardingEnabledFor("series") {
+		t.Fatalf("expected sharding disabled for both libraries when Emby AddLibraryPath fails")
+	}
+
+	// 2. Reboot with fixed Emby mount & host max_user_instances=512 on 'auto': keeps persisted 16 (logs upgrade hint) & registers locations
+	failAdd.Store(false)
+	s2 := NewSyncer(cfg1, nil, database)
+	s2.SetTestInotifyReader(func() (int, bool) { return 512, true })
+	_ = s2.EmbyClient().DiscoverLibraries(ctx)
+	s2.InitializeSharding(ctx)
+	if s2.EffectiveShardCount() != 16 || !s2.IsShardingEnabledFor("movie") || !s2.IsShardingEnabledFor("series") {
+		t.Fatalf("expected persisted 16 shards active across reboot under auto, got count=%d m=%v tv=%v",
+			s2.EffectiveShardCount(), s2.IsShardingEnabledFor("movie"), s2.IsShardingEnabledFor("series"))
+	}
+
+	// 3. Explicit SHARD_COUNT=32 overrides persisted value and persists 32
+	cfg32 := &models.Config{
+		OutputDir:          tempDir,
+		URL:                "http://fencerr:8080",
+		ShardCount:         32,
+		ShardMigrateWindow: models.DefaultShardMigrateWindow,
+	}
+	s3 := NewSyncer(cfg32, nil, database)
+	s3.SetTestInotifyReader(func() (int, bool) { return 128, true })
+	s3.InitializeSharding(ctx)
+	if s3.EffectiveShardCount() != 32 || !s3.IsShardingEnabledFor("movie") || !s3.IsShardingEnabledFor("series") {
+		t.Fatalf("expected explicit SHARD_COUNT=32 active without Emby, got count=%d", s3.EffectiveShardCount())
+	}
+	if _, err := os.Stat(filepath.Join(tempDir, "TV Shards", "31")); err != nil {
+		t.Fatalf("expected TV Shards/31 created on disk: %v", err)
+	}
+}
+
+func TestAnchorFirstSingleShardBatchingAndInPlaceLegacyActivation(t *testing.T) {
+	tempDir := t.TempDir()
+	database, err := db.Open(filepath.Join(tempDir, "fencerr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	// Seed 1 existing legacy unactivated series in TV Shows/ (must stay in-place on activation!)
+	legacyShowDir := filepath.Join(tempDir, "TV Shows", "Legacy Show (2020) [tmdbid=999]", "Season 01")
+	_ = os.MkdirAll(legacyShowDir, 0777)
+	_ = os.WriteFile(filepath.Join(legacyShowDir, "Legacy Show - S01E01.strm"), []byte("http://fencerr:8080/play/series/tmdb:999/1/1"), 0666)
+	_, _, _, _, _ = database.UpsertSeriesFromSync(db.SeriesState{
+		SeriesID: 999, TMDBID: "999", Title: "Legacy Show", Year: 2020, FolderName: "Legacy Show (2020) [tmdbid=999]",
+	}, time.Now())
+
+	// Mock XC returning 4 new movies + 4 new series + get_series_info for 999
+	mockXC := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		action := r.URL.Query().Get("action")
+		w.Header().Set("Content-Type", "application/json")
+		switch action {
+		case "get_vod_categories", "get_series_categories":
+			_, _ = w.Write([]byte(`[]`))
+		case "get_vod_streams":
+			_, _ = w.Write([]byte(`[
+				{"stream_id": 1, "name": "Movie Alpha", "year": "2026", "tmdb_id": "10001", "added": "1700001000", "container_extension": "mkv"},
+				{"stream_id": 2, "name": "Movie Beta",  "year": "2026", "tmdb_id": "10002", "added": "1700002000", "container_extension": "mkv"},
+				{"stream_id": 3, "name": "Movie Gamma", "year": "2026", "tmdb_id": "10003", "added": "1700003000", "container_extension": "mkv"},
+				{"stream_id": 4, "name": "Movie Delta", "year": "2026", "tmdb_id": "10004", "added": "1700004000", "container_extension": "mkv"}
+			]`))
+		case "get_series":
+			_, _ = w.Write([]byte(`[
+				{"series_id": 999, "name": "Legacy Show", "year": "2020", "tmdb_id": "999", "last_modified": "1700000000"},
+				{"series_id": 11,  "name": "Show One",    "year": "2026", "tmdb_id": "20001", "last_modified": "1700001000"},
+				{"series_id": 12,  "name": "Show Two",    "year": "2026", "tmdb_id": "20002", "last_modified": "1700002000"},
+				{"series_id": 13,  "name": "Show Three",  "year": "2026", "tmdb_id": "20003", "last_modified": "1700003000"},
+				{"series_id": 14,  "name": "Show Four",   "year": "2026", "tmdb_id": "20004", "last_modified": "1700004000"}
+			]`))
+		case "get_series_info":
+			_, _ = w.Write([]byte(`{
+				"info": {"name": "Legacy Show", "year": "2020", "tmdb_id": "999", "last_modified": "1700000000"},
+				"episodes": {"1": [
+					{"id": "5001", "episode_num": 1, "season": 1, "container_extension": "mkv"},
+					{"id": "5002", "episode_num": 2, "season": 1, "container_extension": "mkv"}
+				]}
+			}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer mockXC.Close()
+
+	var mu sync.Mutex
+	var movieRefreshes, tvRefreshes int
+	mLocs := []string{filepath.Join(tempDir, "Movies")}
+	tLocs := []string{filepath.Join(tempDir, "TV Shows")}
+	mockEmby := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/Library/VirtualFolders":
+			mu.Lock()
+			ml := append([]string(nil), mLocs...)
+			tl := append([]string(nil), tLocs...)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"Name": "Movies", "CollectionType": "movies", "ItemId": "45715",
+					"Locations": ml, "LibraryOptions": map[string]any{"EnableRealtimeMonitor": false},
+				},
+				{
+					"Name": "TV shows", "CollectionType": "tvshows", "ItemId": "70525",
+					"Locations": tl, "LibraryOptions": map[string]any{"EnableRealtimeMonitor": false},
+				},
+			})
+		case r.URL.Path == "/Library/VirtualFolders/Paths" && r.Method == http.MethodPost:
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			id, _ := body["Id"].(string)
+			p, _ := body["Path"].(string)
+			mu.Lock()
+			if id == "45715" {
+				mLocs = append(mLocs, p)
+			} else if id == "70525" {
+				tLocs = append(tLocs, p)
+			}
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		case r.URL.Path == "/System/Configuration":
+			_, _ = w.Write([]byte(`{"LibraryMonitorDelaySeconds": 10}`))
+		case r.URL.Path == "/ScheduledTasks":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"Key": "RefreshLibrary", "State": "Idle"}})
+		case r.URL.Path == "/Items/45715/Refresh":
+			mu.Lock()
+			movieRefreshes++
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		case r.URL.Path == "/Items/70525/Refresh":
+			mu.Lock()
+			tvRefreshes++
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"TotalRecordCount": 0, "Items": []any{}})
+		}
+	}))
+	defer mockEmby.Close()
+
+	cfg := &models.Config{
+		OutputDir:          tempDir,
+		URL:                "http://fencerr:8080",
+		XCURL:              mockXC.URL,
+		XCUser:             "u",
+		XCPassword:         "p",
+		EmbyURL:            mockEmby.URL,
+		EmbyAPIKey:         "key",
+		EmbyBatchSize:      50,
+		EmbyBatchCooldown:  0,
+		IngestOrder:        models.DefaultIngestOrder,
+		ShardCount:         4,
+		ShardMigrateWindow: models.DefaultShardMigrateWindow,
+	}
+	s := NewSyncer(cfg, xc.NewClient(cfg.XCURL, "u", "p", true), database)
+	s.EmbyClient().SetTestTimings(5*time.Millisecond, 20*time.Millisecond, 200*time.Millisecond)
+	s.EmbyClient().SetTestMonitorDelay(0)
+
+	ctx := context.Background()
+	if err := s.RunOnce(ctx, false, 0); err != nil {
+		t.Fatalf("RunOnce failed: %v", err)
+	}
+
+	// Verify brand-new shows were written to TV Shards/<shard>/ and NOT to legacy TV Shows/
+	distinctSeriesShards := make(map[string]bool)
+	for _, id := range []int{11, 12, 13, 14} {
+		st, _ := database.GetSeriesState(id)
+		if st == nil || st.Shard == "" {
+			t.Fatalf("expected series %d assigned a shard, got %+v", id, st)
+		}
+		distinctSeriesShards[st.Shard] = true
+		shardFolder := models.ItemFolderDir(tempDir, "series", st.Shard, st.FolderName)
+		if _, err := os.Stat(shardFolder); err != nil {
+			t.Fatalf("expected series %d written inside shard %q: %v", id, shardFolder, err)
+		}
+		legacyDup := filepath.Join(tempDir, "TV Shows", st.FolderName)
+		if _, err := os.Stat(legacyDup); err == nil {
+			t.Fatalf("did not expect brand-new series %d inside legacy TV Shows/", id)
+		}
+	}
+	distinctMovieShards := make(map[string]bool)
+	for _, id := range []int{1, 2, 3, 4} {
+		mst, _ := database.GetMovieState(id)
+		if mst == nil || mst.Shard == "" {
+			t.Fatalf("expected movie %d assigned a shard, got %+v", id, mst)
+		}
+		distinctMovieShards[mst.Shard] = true
+	}
+	mu.Lock()
+	gotMRefreshes, gotTVRefreshes := movieRefreshes, tvRefreshes
+	mu.Unlock()
+	if gotMRefreshes != len(distinctMovieShards) || gotTVRefreshes != len(distinctSeriesShards) {
+		t.Fatalf("expected 1 Emby refresh per distinct shard (movies %d vs shards %d, series %d vs shards %d)",
+			gotMRefreshes, len(distinctMovieShards), gotTVRefreshes, len(distinctSeriesShards))
+	}
+
+	// Verify existing legacy unactivated show stays in-place in TV Shows/ upon episode activation
+	if _, err := s.PopulateActivatedSeries(ctx, 999, false); err != nil {
+		t.Fatalf("PopulateActivatedSeries failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(legacyShowDir, "Legacy Show - S01E02.strm")); err != nil {
+		t.Fatalf("expected legacy show S01E02 written in-place in TV Shows/: %v", err)
+	}
+}
+
+func TestOvernightPlaybackGatedCopyFirstReshardAndPostWindowCleanup(t *testing.T) {
+	tempDir := t.TempDir()
+	database, err := db.Open(filepath.Join(tempDir, "fencerr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	// Seed 1 legacy movie and 1 legacy activated series (with stray S01E01.nfo that must NOT be copied!)
+	mLegacyDir := filepath.Join(tempDir, "Movies", "Old Film (2015) [tmdbid=101]")
+	_ = os.MkdirAll(mLegacyDir, 0777)
+	_ = os.WriteFile(filepath.Join(mLegacyDir, "Old Film (2015).strm"), []byte("http://fencerr:8080/play/movie/tmdb:101"), 0666)
+
+	sLegacyDir := filepath.Join(tempDir, "TV Shows", "Old Show (2018) [tmdbid=202]", "Season 01")
+	_ = os.MkdirAll(sLegacyDir, 0777)
+	_ = os.WriteFile(filepath.Join(sLegacyDir, "Old Show - S01E01.strm"), []byte("http://fencerr:8080/play/series/tmdb:202/1/1"), 0666)
+	_ = os.WriteFile(filepath.Join(sLegacyDir, "Old Show - S01E01.nfo"), []byte("<episodedetails/>"), 0666)
+
+	now := time.Now()
+	_, _, _, _ = database.UpsertMovieFromSync(db.MovieState{
+		MovieID: 101, TMDBID: "101", Title: "Old Film", Year: 2015, FolderName: "Old Film (2015) [tmdbid=101]", IsActivated: true,
+	}, now)
+	_, _, _, _, _ = database.UpsertSeriesFromSync(db.SeriesState{
+		SeriesID: 202, TMDBID: "202", Title: "Old Show", Year: 2018, FolderName: "Old Show (2018) [tmdbid=202]", IsActivated: true, LastEpisodeCount: 1,
+	}, now)
+	_ = database.SetSeriesActivated(202, "202", "Old Show")
+
+	mTargetShard := models.ComputeShard("movie", 101, "101", "", "Old Film", 2015, 4)
+	sTargetShard := models.ComputeShard("series", 202, "202", "", "Old Show", 2018, 4)
+	mShardPath := filepath.Join(tempDir, "Movie Shards", mTargetShard, "Old Film (2015) [tmdbid=101]")
+	sShardEpPath := filepath.Join(tempDir, "TV Shards", sTargetShard, "Old Show (2018) [tmdbid=202]", "Season 01", "Old Show - S01E01.strm")
+
+	var activePlayback atomic.Bool
+	var sessionsCalls, unverifiedMovieLookups atomic.Int32
+	var vMu sync.Mutex
+	mLocs := []string{filepath.Join(tempDir, "Movies")}
+	tLocs := []string{filepath.Join(tempDir, "TV Shows")}
+	mockEmby := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/Library/VirtualFolders":
+			vMu.Lock()
+			ml := append([]string(nil), mLocs...)
+			tl := append([]string(nil), tLocs...)
+			vMu.Unlock()
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"Name": "Movies", "CollectionType": "movies", "ItemId": "45715",
+					"Locations": ml, "LibraryOptions": map[string]any{"EnableRealtimeMonitor": false},
+				},
+				{
+					"Name": "TV shows", "CollectionType": "tvshows", "ItemId": "70525",
+					"Locations": tl, "LibraryOptions": map[string]any{"EnableRealtimeMonitor": false},
+				},
+			})
+		case r.URL.Path == "/Library/VirtualFolders/Paths" && r.Method == http.MethodPost:
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			id, _ := body["Id"].(string)
+			p, _ := body["Path"].(string)
+			vMu.Lock()
+			if id == "45715" {
+				mLocs = append(mLocs, p)
+			} else if id == "70525" {
+				tLocs = append(tLocs, p)
+			}
+			vMu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		case r.URL.Path == "/System/Configuration":
+			_, _ = w.Write([]byte(`{"LibraryMonitorDelaySeconds": 10}`))
+		case r.URL.Path == "/ScheduledTasks":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"Key": "RefreshLibrary", "State": "Idle"}})
+		case r.URL.Path == "/Sessions":
+			sessionsCalls.Add(1)
+			if activePlayback.Load() {
+				_ = json.NewEncoder(w).Encode([]map[string]any{{"Id": "s1", "NowPlayingItem": map[string]any{"Id": "playing-1"}}})
+				return
+			}
+			_ = json.NewEncoder(w).Encode([]map[string]any{})
+		case r.URL.Path == "/Items" && r.URL.Query().Get("AnyProviderIdEquals") == "tmdb.101":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Items": []map[string]any{{
+					"Id":           "emby-m-101",
+					"Path":         mLegacyDir,
+					"MediaSources": []map[string]any{{"Path": filepath.Join(mShardPath, "Old Film (2015).strm")}},
+				}},
+			})
+		case r.URL.Path == "/Items" && r.URL.Query().Get("AnyProviderIdEquals") == "tmdb.102":
+			unverifiedMovieLookups.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"Items": []any{}})
+		case r.URL.Path == "/Items" && r.URL.Query().Get("AnyProviderIdEquals") == "tmdb.202":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Items": []map[string]any{{"Id": "emby-s-202", "Path": filepath.Join(tempDir, "TV Shows", "Old Show (2018) [tmdbid=202]")}},
+			})
+		case r.URL.Path == "/Shows/emby-s-202/Episodes":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Items": []map[string]any{{
+					"Id":                "ep-202-1",
+					"ParentIndexNumber": 1,
+					"IndexNumber":       1,
+					"Path":              filepath.Join(sLegacyDir, "Old Show - S01E01.strm"),
+					"MediaSources":      []map[string]any{{"Path": sShardEpPath}},
+				}},
+			})
+		case r.URL.Path == "/Items/45715/Refresh" || r.URL.Path == "/Items/70525/Refresh":
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"TotalRecordCount": 1, "Items": []any{}})
+		}
+	}))
+	defer mockEmby.Close()
+
+	cfg := &models.Config{
+		OutputDir:          tempDir,
+		URL:                "http://fencerr:8080",
+		EmbyURL:            mockEmby.URL,
+		EmbyAPIKey:         "key",
+		EmbyBatchSize:      50,
+		EmbyBatchCooldown:  0,
+		TZ:                 "UTC",
+		ShardCount:         4,
+		ShardMigrateWindow: "02:00-05:00",
+	}
+	s := NewSyncer(cfg, nil, database)
+	s.EmbyClient().SetTestTimings(5*time.Millisecond, 20*time.Millisecond, 200*time.Millisecond)
+	s.EmbyClient().SetTestMonitorDelay(0)
+
+	var fakeClock time.Time
+	s.SetTestClock(func() time.Time { return fakeClock })
+
+	ctx := context.Background()
+	_ = s.EmbyClient().DiscoverLibraries(ctx)
+	s.InitializeSharding(ctx)
+
+	pref := "series"
+
+	// Verify embyPathForLegacyRel resolves both legacy and expansion shard paths
+	wantLegacyMovieEmby := filepath.Join(tempDir, "Movies", "Old Film (2015) [tmdbid=101]")
+	if got := s.embyPathForLegacyRel("movie", "Movies/Old Film (2015) [tmdbid=101]"); got != wantLegacyMovieEmby {
+		t.Fatalf("embyPathForLegacyRel legacy movie = %q; want %q", got, wantLegacyMovieEmby)
+	}
+	wantExpMovieEmby := filepath.Join(tempDir, "Movie Shards", "01", "Old Film (2015) [tmdbid=101]")
+	if got := s.embyPathForLegacyRel("movie", "Movie Shards/01/Old Film (2015) [tmdbid=101]"); got != wantExpMovieEmby {
+		t.Fatalf("embyPathForLegacyRel expansion movie = %q; want %q", got, wantExpMovieEmby)
+	}
+	wantExpSeriesEmby := filepath.Join(tempDir, "TV Shards", "02", "Old Show (2018) [tmdbid=202]")
+	if got := s.embyPathForLegacyRel("series", "TV Shards/02/Old Show (2018) [tmdbid=202]"); got != wantExpSeriesEmby {
+		t.Fatalf("embyPathForLegacyRel expansion series = %q; want %q", got, wantExpSeriesEmby)
+	}
+
+	// 1. Daytime (14:00): does nothing
+	fakeClock = time.Date(2026, 12, 18, 14, 0, 0, 0, time.UTC)
+	if s.maybeRunReshardStep(ctx, &pref) {
+		t.Fatalf("expected resharding inactive outside window at 14:00")
+	}
+
+	// 2. Inside window (02:30) WITH active playback: hard-gated & /Sessions check throttled for 15s
+	fakeClock = time.Date(2026, 12, 18, 2, 30, 0, 0, time.UTC)
+	activePlayback.Store(true)
+	if s.maybeRunReshardStep(ctx, &pref) {
+		t.Fatalf("expected resharding paused while Emby playback active")
+	}
+	fakeClock = time.Date(2026, 12, 18, 2, 30, 5, 0, time.UTC)
+	if s.maybeRunReshardStep(ctx, &pref) {
+		t.Fatalf("expected resharding still paused inside 15s throttle window")
+	}
+	if sessionsCalls.Load() != 1 {
+		t.Fatalf("expected /Sessions polled once inside 15s throttle window, got %d", sessionsCalls.Load())
+	}
+
+	// 3. Inside window (03:00) idle: re-checks /Sessions, copies series first (no stray NFO!), legacy folder intact until post-window
+	fakeClock = time.Date(2026, 12, 18, 3, 0, 0, 0, time.UTC)
+	activePlayback.Store(false)
+	if !s.maybeRunReshardStep(ctx, &pref) {
+		t.Fatalf("expected first reshard copy step (series) to run")
+	}
+	if sessionsCalls.Load() != 2 {
+		t.Fatalf("expected /Sessions re-checked after advancing clock to 03:00, got %d", sessionsCalls.Load())
+	}
+	if _, err := os.Stat(sShardEpPath); err != nil {
+		t.Fatalf("expected copied episode STRM at %q: %v", sShardEpPath, err)
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(sShardEpPath), "Old Show - S01E01.nfo")); !os.IsNotExist(err) {
+		t.Fatalf("expected stray S01E01.nfo skipped during activated series reshard copy")
+	}
+	if _, err := os.Stat(sLegacyDir); err != nil {
+		t.Fatalf("expected legacy folder retained before bulk cleanup: %v", err)
+	}
+
+	// 4. Inside window (03:05) idle: copies movie batch
+	fakeClock = time.Date(2026, 12, 18, 3, 5, 0, 0, time.UTC)
+	if !s.maybeRunReshardStep(ctx, &pref) {
+		t.Fatalf("expected second reshard copy step (movie) to run")
+	}
+	if _, err := os.Stat(filepath.Join(mShardPath, "Old Film (2015).strm")); err != nil {
+		t.Fatalf("expected copied movie STRM at shard path: %v", err)
+	}
+
+	// 5. Post-window (05:05) WITH active playback: cleanup sweep must STILL wait for viewer!
+	fakeClock = time.Date(2026, 12, 18, 5, 5, 0, 0, time.UTC)
+	activePlayback.Store(true)
+	if s.maybeRunReshardStep(ctx, &pref) {
+		t.Fatalf("expected post-window legacy cleanup paused while Emby playback active")
+	}
+
+	// 6. Post-window (05:10) idle: runs bulk legacy cleanup once playback finishes
+	fakeClock = time.Date(2026, 12, 18, 5, 10, 0, 0, time.UTC)
+	activePlayback.Store(false)
+	if !s.maybeRunReshardStep(ctx, &pref) {
+		t.Fatalf("expected post-window bulk legacy cleanup to run once idle")
+	}
+	if _, err := os.Stat(mLegacyDir); !os.IsNotExist(err) {
+		t.Errorf("expected legacy movie folder removed after bulk cleanup")
+	}
+	if _, err := os.Stat(filepath.Join(tempDir, "TV Shows", "Old Show (2018) [tmdbid=202]")); !os.IsNotExist(err) {
+		t.Errorf("expected legacy series folder removed after bulk cleanup")
+	}
+	stats, _ := database.GetShardStats()
+	if stats.LegacyMovies != 0 || stats.LegacySeries != 0 || stats.PendingCleanupMovies != 0 || stats.PendingCleanupSeries != 0 || stats.ShardedMovies != 1 || stats.ShardedSeries != 1 {
+		t.Fatalf("unexpected final ShardStats after bulk cleanup: %+v", stats)
+	}
+
+	// 7. Unverified movie in Emby must be deferred (2h) so subsequent reshard steps do not loop endlessly
+	mUnverifiedDir := filepath.Join(tempDir, "Movies", "Slow Index Film (2020) [tmdbid=102]")
+	_ = os.MkdirAll(mUnverifiedDir, 0777)
+	_ = os.WriteFile(filepath.Join(mUnverifiedDir, "Slow Index Film (2020).strm"), []byte("http://fencerr:8080/play/movie/tmdb:102"), 0666)
+	_, _, _, _ = database.UpsertMovieFromSync(db.MovieState{
+		MovieID: 102, TMDBID: "102", Title: "Slow Index Film", Year: 2020, FolderName: "Slow Index Film (2020) [tmdbid=102]", IsActivated: true,
+	}, now)
+
+	fakeClock = time.Date(2026, 12, 19, 3, 0, 0, 0, time.UTC)
+	if s.maybeRunReshardStep(ctx, &pref) {
+		t.Fatalf("expected unverified movie copy step to return false and defer retry")
+	}
+	firstLookups := unverifiedMovieLookups.Load()
+	if firstLookups == 0 {
+		t.Fatalf("expected mock Emby lookup for unverified movie tmdb.102")
+	}
+	fakeClock = time.Date(2026, 12, 19, 3, 1, 0, 0, time.UTC)
+	if s.maybeRunReshardStep(ctx, &pref) {
+		t.Fatalf("expected deferred movie to remain skipped on immediate next step")
+	}
+	if unverifiedMovieLookups.Load() != firstLookups {
+		t.Fatalf("expected no repeated Emby lookups while movie 102 is deferred (%d -> %d)", firstLookups, unverifiedMovieLookups.Load())
+	}
+	if _, err := os.Stat(mUnverifiedDir); err != nil {
+		t.Fatalf("expected legacy folder for unverified movie preserved: %v", err)
+	}
+}

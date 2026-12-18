@@ -42,6 +42,8 @@ func (d *DB) initAndMigrateSchema() error {
 		title TEXT NOT NULL DEFAULT '',
 		year INTEGER DEFAULT 0,
 		folder_name TEXT NOT NULL DEFAULT '',
+		shard TEXT NOT NULL DEFAULT '',
+		legacy_path TEXT NOT NULL DEFAULT '',
 		category_name TEXT NOT NULL DEFAULT '',
 		rating TEXT NOT NULL DEFAULT '',
 		added_at INTEGER NOT NULL DEFAULT 0,
@@ -58,6 +60,8 @@ func (d *DB) initAndMigrateSchema() error {
 		title TEXT NOT NULL DEFAULT '',
 		year INTEGER DEFAULT 0,
 		folder_name TEXT NOT NULL DEFAULT '',
+		shard TEXT NOT NULL DEFAULT '',
+		legacy_path TEXT NOT NULL DEFAULT '',
 		category_name TEXT NOT NULL DEFAULT '',
 		rating TEXT NOT NULL DEFAULT '',
 		is_activated BOOLEAN NOT NULL DEFAULT 0,
@@ -93,6 +97,7 @@ func (d *DB) initAndMigrateSchema() error {
 		action TEXT NOT NULL,
 		priority INTEGER NOT NULL DEFAULT 10,
 		sort_key INTEGER NOT NULL DEFAULT 0,
+		shard TEXT NOT NULL DEFAULT '',
 		status TEXT NOT NULL DEFAULT 'pending',
 		attempts INTEGER NOT NULL DEFAULT 0,
 		last_error TEXT DEFAULT '',
@@ -123,6 +128,9 @@ func (d *DB) initAndMigrateSchema() error {
 	if err := d.ensureSyncQueueSortKeySchema(); err != nil {
 		return err
 	}
+	if err := d.ensureShardingSchema(); err != nil {
+		return err
+	}
 
 	// Ensure v2 indexes exist (after any legacy index referencing dropped v1 columns has been replaced).
 	indexes := `
@@ -131,13 +139,18 @@ func (d *DB) initAndMigrateSchema() error {
 	CREATE INDEX IF NOT EXISTS idx_series_state_tmdb ON series_state(tmdb_id);
 	CREATE INDEX IF NOT EXISTS idx_series_state_imdb ON series_state(imdb_id);
 	CREATE INDEX IF NOT EXISTS idx_series_state_title_year ON series_state(title, year);
+	CREATE INDEX IF NOT EXISTS idx_series_state_shard ON series_state(shard, deleted_at);
+	CREATE INDEX IF NOT EXISTS idx_series_state_legacy_cleanup ON series_state(legacy_path) WHERE legacy_path != '';
 	CREATE INDEX IF NOT EXISTS idx_movie_state_deleted ON movie_state(deleted_at);
 	CREATE INDEX IF NOT EXISTS idx_movie_state_tmdb ON movie_state(tmdb_id);
 	CREATE INDEX IF NOT EXISTS idx_movie_state_imdb ON movie_state(imdb_id);
 	CREATE INDEX IF NOT EXISTS idx_movie_state_title_year ON movie_state(title, year);
+	CREATE INDEX IF NOT EXISTS idx_movie_state_shard ON movie_state(shard, deleted_at);
+	CREATE INDEX IF NOT EXISTS idx_movie_state_legacy_cleanup ON movie_state(legacy_path) WHERE legacy_path != '';
 	CREATE INDEX IF NOT EXISTS idx_stream_variants_lookup ON stream_variants(item_id, item_type, season_num, episode_num, variant_key);
 	CREATE INDEX IF NOT EXISTS idx_sync_queue_poll ON sync_queue(status, priority DESC, sort_key DESC, id ASC);
 	CREATE INDEX IF NOT EXISTS idx_sync_queue_type_poll ON sync_queue(status, priority DESC, item_type, sort_key DESC, id ASC);
+	CREATE INDEX IF NOT EXISTS idx_sync_queue_shard_poll ON sync_queue(status, priority DESC, item_type, shard, sort_key DESC, id ASC);
 	CREATE INDEX IF NOT EXISTS idx_activation_audit_time ON activation_audit(source, activated_at);
 	`
 	if _, err := d.conn.Exec(indexes); err != nil {
@@ -181,6 +194,48 @@ func (d *DB) ensureSyncQueueSortKeySchema() error {
 		if qErr == nil && idxSQL.Valid && !strings.Contains(strings.ToLower(idxSQL.String), "sort_key") {
 			if _, dErr := d.conn.Exec(`DROP INDEX IF EXISTS ` + idxName); dErr != nil {
 				return dErr
+			}
+		}
+	}
+	return nil
+}
+
+func (d *DB) ensureShardingSchema() error {
+	textDef := `TEXT NOT NULL DEFAULT ''`
+	if err := d.ensureTableColumns("movie_state", [][2]string{{"shard", textDef}, {"legacy_path", textDef}}); err != nil {
+		return err
+	}
+	if err := d.ensureTableColumns("series_state", [][2]string{{"shard", textDef}, {"legacy_path", textDef}}); err != nil {
+		return err
+	}
+	return d.ensureTableColumns("sync_queue", [][2]string{{"shard", textDef}})
+}
+
+func (d *DB) ensureTableColumns(table string, cols [][2]string) error {
+	rows, err := d.conn.Query(fmt.Sprintf(`PRAGMA table_info(%s);`, table))
+	if err != nil {
+		return err
+	}
+	existing := make(map[string]bool)
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, colType string
+		var dflt sql.NullString
+		if sErr := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); sErr == nil {
+			existing[strings.ToLower(name)] = true
+		}
+	}
+	rErr := rows.Err()
+	rows.Close()
+	if rErr != nil {
+		return rErr
+	}
+
+	for _, col := range cols {
+		if !existing[strings.ToLower(col[0])] {
+			stmt := fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s %s;`, table, col[0], col[1])
+			if _, err := d.conn.Exec(stmt); err != nil {
+				return err
 			}
 		}
 	}

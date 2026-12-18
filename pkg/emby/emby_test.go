@@ -981,3 +981,170 @@ func TestRefreshStaleActivationPlaceholdersSeasonScoped(t *testing.T) {
 		t.Fatalf("expected bumper S01E01 to refresh, got cnt=%d err=%v", cntBumper, err)
 	}
 }
+
+func TestEnsureShardLocationsAndHasItemAtShardPath(t *testing.T) {
+	var mu sync.Mutex
+	movieLocs := []string{"/media/strm/Movies"}
+	tvLocs := []string{"/media/strm/TV Shows"}
+	var addedRequests []map[string]any
+	var notifiedPaths []string
+
+	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/Library/VirtualFolders":
+			mu.Lock()
+			mLocs := append([]string(nil), movieLocs...)
+			tLocs := append([]string(nil), tvLocs...)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"Name": "Movies", "CollectionType": "movies", "ItemId": "45715", "Guid": "m-guid",
+					"Locations": mLocs, "LibraryOptions": map[string]any{"EnableRealtimeMonitor": true},
+				},
+				{
+					"Name": "TV shows", "CollectionType": "tvshows", "ItemId": "70525", "Guid": "t-guid",
+					"Locations": tLocs, "LibraryOptions": map[string]any{"EnableRealtimeMonitor": true},
+				},
+			})
+		case r.URL.Path == "/System/Configuration":
+			_, _ = w.Write([]byte(`{"LibraryMonitorDelaySeconds": 10}`))
+		case r.URL.Path == "/Library/VirtualFolders/Paths" && r.Method == http.MethodPost:
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			id, _ := body["Id"].(string)
+			path, _ := body["Path"].(string)
+			mu.Lock()
+			addedRequests = append(addedRequests, body)
+			if id == "45715" {
+				movieLocs = append(movieLocs, path)
+			} else if id == "70525" {
+				tvLocs = append(tvLocs, path)
+			}
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		case r.URL.Path == "/Library/VirtualFolders/Paths/Delete" && r.Method == http.MethodPost:
+			w.WriteHeader(http.StatusNoContent)
+		case r.URL.Path == "/Library/Media/Updated" && r.Method == http.MethodPost:
+			var payload struct {
+				Updates []struct {
+					Path string `json:"Path"`
+				} `json:"Updates"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&payload)
+			mu.Lock()
+			for _, u := range payload.Updates {
+				notifiedPaths = append(notifiedPaths, u.Path)
+			}
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		case r.URL.Path == "/Items" && r.URL.Query().Get("AnyProviderIdEquals") == "tmdb.550":
+			// Merged movie whose primary Path is still legacy, with new MediaSource in Movie Shards/02
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Items": []map[string]any{
+					{
+						"Id":   "mv-550",
+						"Name": "Fight Club",
+						"Path": "/media/strm/Movies/Fight Club (1999) [tmdbid=550]/Fight Club (1999).strm",
+						"MediaSources": []map[string]any{
+							{"Path": "/media/strm/Movies/Fight Club (1999) [tmdbid=550]/Fight Club (1999).strm"},
+							{"Path": "/media/strm/Movie Shards/02/Fight Club (1999) [tmdbid=550]/Fight Club (1999).strm"},
+						},
+					},
+				},
+			})
+		case r.URL.Path == "/Items" && r.URL.Query().Get("AnyProviderIdEquals") == "tmdb.1396":
+			// Auto-grouped series whose top-level Path is still TV Shows, with episodes in TV Shards/01
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Items": []map[string]any{
+					{
+						"Id":   "srs-1396",
+						"Name": "Breaking Bad",
+						"Path": "/media/strm/TV Shows/Breaking Bad (2008) [tmdbid=1396]",
+					},
+				},
+			})
+		case r.URL.Path == "/Shows/srs-1396/Episodes":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Items": []map[string]any{
+					{
+						"Id":                "ep-1",
+						"ParentIndexNumber": 1,
+						"IndexNumber":       1,
+						"Path":              "/media/strm/TV Shows/Breaking Bad (2008) [tmdbid=1396]/Season 01/Breaking Bad - S01E01.strm",
+						"MediaSources": []map[string]any{
+							{"Path": "/media/strm/TV Shards/01/Breaking Bad (2008) [tmdbid=1396]/Season 01/Breaking Bad - S01E01.strm"},
+						},
+					},
+				},
+			})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"TotalRecordCount": 1, "Items": []any{}})
+		}
+	}))
+	defer mockServer.Close()
+
+	client := NewClient(&models.Config{EmbyURL: mockServer.URL, EmbyAPIKey: "k"})
+	ctx := context.Background()
+	if err := client.DiscoverLibraries(ctx); err != nil {
+		t.Fatalf("DiscoverLibraries failed: %v", err)
+	}
+
+	shards := []string{"00", "01", "02"}
+	addedM, err := client.EnsureShardLocations(ctx, "movie", shards)
+	if err != nil || addedM != 3 {
+		t.Fatalf("EnsureShardLocations movie = added %d err=%v; want 3", addedM, err)
+	}
+	// Idempotent re-run adds 0 more
+	addedM2, err := client.EnsureShardLocations(ctx, "movie", shards)
+	if err != nil || addedM2 != 0 {
+		t.Fatalf("EnsureShardLocations idempotent = added %d err=%v; want 0", addedM2, err)
+	}
+	addedTV, err := client.EnsureShardLocations(ctx, "series", shards)
+	if err != nil || addedTV != 3 {
+		t.Fatalf("EnsureShardLocations series = added %d err=%v; want 3", addedTV, err)
+	}
+
+	mu.Lock()
+	if len(addedRequests) != 6 {
+		t.Fatalf("expected 6 AddMediaPath POSTs total, got %d", len(addedRequests))
+	}
+	for _, req := range addedRequests {
+		if req["RefreshLibrary"] != false {
+			t.Fatalf("expected RefreshLibrary=false in AddMediaPath payload, got %+v", req)
+		}
+	}
+	mu.Unlock()
+
+	if snap := client.StatusSnapshot(); snap["movies_locations_count"] != 4 || snap["tv_locations_count"] != 4 ||
+		snap["movies_shards_ready"] != true || snap["tv_shards_ready"] != true {
+		t.Fatalf("unexpected StatusSnapshot shard fields: %+v", snap)
+	}
+
+	// Verify MediaSources / Episode shard detection
+	if !client.HasItemAtShardPath(ctx, "movie", "02", "550", "", "Fight Club", "Fight Club (1999) [tmdbid=550]") {
+		t.Fatalf("expected HasItemAtShardPath movie in shard 02 via MediaSources")
+	}
+	if client.HasItemAtShardPath(ctx, "movie", "01", "550", "", "Fight Club", "Fight Club (1999) [tmdbid=550]") {
+		t.Fatalf("did not expect movie 550 in shard 01")
+	}
+	if !client.HasItemAtShardPath(ctx, "series", "01", "1396", "", "Breaking Bad", "Breaking Bad (2008) [tmdbid=1396]") {
+		t.Fatalf("expected HasItemAtShardPath series in shard 01 via Episode MediaSources")
+	}
+	if client.HasItemAtShardPath(ctx, "series", "02", "1396", "", "Breaking Bad", "Breaking Bad (2008) [tmdbid=1396]") {
+		t.Fatalf("did not expect series 1396 in shard 02")
+	}
+
+	// Verify shard-scoped NotifyMediaUpdatedInShard
+	if err := client.NotifyMediaUpdatedInShard(ctx, "series", "01", "Breaking Bad (2008) [tmdbid=1396]", "Created"); err != nil {
+		t.Fatalf("NotifyMediaUpdatedInShard failed: %v", err)
+	}
+	mu.Lock()
+	if len(notifiedPaths) != 1 || notifiedPaths[0] != "/media/strm/TV Shards/01/Breaking Bad (2008) [tmdbid=1396]" {
+		t.Fatalf("unexpected shard notification paths: %v", notifiedPaths)
+	}
+	mu.Unlock()
+}

@@ -703,3 +703,234 @@ func TestDripCandidatesCSVOrdering(t *testing.T) {
 		t.Fatalf("unexpected provider order: %+v err=%v", got, err)
 	}
 }
+
+func TestV2ShardingSchemaMigrationAndMeta(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "fencerr.db")
+	rawConn, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	_, err = rawConn.Exec(`
+		CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+		INSERT INTO schema_meta (key, value) VALUES ('version', '2');
+		CREATE TABLE movie_state (
+			movie_id INTEGER PRIMARY KEY,
+			tmdb_id TEXT NOT NULL DEFAULT '',
+			imdb_id TEXT NOT NULL DEFAULT '',
+			title TEXT NOT NULL DEFAULT '',
+			year INTEGER DEFAULT 0,
+			folder_name TEXT NOT NULL DEFAULT '',
+			category_name TEXT NOT NULL DEFAULT '',
+			rating TEXT NOT NULL DEFAULT '',
+			added_at INTEGER NOT NULL DEFAULT 0,
+			is_activated BOOLEAN NOT NULL DEFAULT 0,
+			activated_at DATETIME,
+			last_checked_at DATETIME,
+			deleted_at DATETIME
+		);
+		CREATE TABLE series_state (
+			series_id INTEGER PRIMARY KEY,
+			tmdb_id TEXT NOT NULL DEFAULT '',
+			imdb_id TEXT NOT NULL DEFAULT '',
+			title TEXT NOT NULL DEFAULT '',
+			year INTEGER DEFAULT 0,
+			folder_name TEXT NOT NULL DEFAULT '',
+			category_name TEXT NOT NULL DEFAULT '',
+			rating TEXT NOT NULL DEFAULT '',
+			is_activated BOOLEAN NOT NULL DEFAULT 0,
+			activated_at DATETIME,
+			last_episode_count INTEGER DEFAULT 0,
+			last_modified INTEGER DEFAULT 0,
+			last_checked_at DATETIME,
+			last_refreshed_at DATETIME,
+			activation_retry_after DATETIME,
+			pending_recheck_after DATETIME,
+			deleted_at DATETIME
+		);
+		CREATE TABLE stream_variants (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			item_id INTEGER NOT NULL,
+			item_type TEXT NOT NULL,
+			season_num INTEGER DEFAULT 0,
+			episode_num INTEGER DEFAULT 0,
+			variant_key TEXT NOT NULL DEFAULT 'base',
+			target_url TEXT NOT NULL,
+			quality TEXT NOT NULL DEFAULT '',
+			stream_id TEXT NOT NULL DEFAULT '',
+			container_extension TEXT NOT NULL DEFAULT 'mkv',
+			updated_at DATETIME NOT NULL,
+			UNIQUE(item_id, item_type, season_num, episode_num, variant_key)
+		);
+		CREATE TABLE sync_queue (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			item_type TEXT NOT NULL,
+			item_id INTEGER NOT NULL,
+			action TEXT NOT NULL,
+			priority INTEGER NOT NULL DEFAULT 10,
+			sort_key INTEGER NOT NULL DEFAULT 0,
+			status TEXT NOT NULL DEFAULT 'pending',
+			attempts INTEGER NOT NULL DEFAULT 0,
+			last_error TEXT DEFAULT '',
+			created_at DATETIME NOT NULL,
+			updated_at DATETIME NOT NULL,
+			UNIQUE(item_type, item_id, action)
+		);
+		INSERT INTO movie_state (movie_id, title, year, folder_name) VALUES (1, 'Legacy Movie', 2020, 'Legacy Movie (2020)');
+	`)
+	if err != nil {
+		t.Fatalf("seed pre-shard v2 db: %v", err)
+	}
+	_ = rawConn.Close()
+
+	database, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open(migrated sharding db) failed: %v", err)
+	}
+	defer database.Close()
+
+	m1, err := database.GetMovieState(1)
+	if err != nil || m1 == nil || m1.Shard != "" || m1.LegacyPath != "" {
+		t.Fatalf("unexpected migrated movie state: %+v err=%v", m1, err)
+	}
+
+	if err := database.SetSchemaMeta("active_shard_count", "16"); err != nil {
+		t.Fatalf("SetSchemaMeta failed: %v", err)
+	}
+	val, ok, err := database.GetSchemaMeta("active_shard_count")
+	if err != nil || !ok || val != "16" {
+		t.Fatalf("GetSchemaMeta = %q ok=%v err=%v", val, ok, err)
+	}
+
+	// Verify shard poll query plan uses idx_sync_queue_shard_poll without TEMP B-TREE
+	rows, err := database.conn.Query(`EXPLAIN QUERY PLAN
+		SELECT id, item_type, item_id, action, priority, sort_key, shard, status, attempts, last_error, created_at, updated_at
+		FROM sync_queue
+		WHERE status = 'pending'
+		  AND priority = (SELECT MAX(priority) FROM sync_queue WHERE status = 'pending')
+		  AND item_type = 'series'
+		  AND shard = '03'
+		ORDER BY sort_key DESC, id ASC
+		LIMIT 1`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plan strings.Builder
+	for rows.Next() {
+		var a, b, c int
+		var d string
+		_ = rows.Scan(&a, &b, &c, &d)
+		plan.WriteString(d)
+		plan.WriteByte('\n')
+	}
+	rows.Close()
+	if !strings.Contains(plan.String(), "idx_sync_queue_shard_poll") || strings.Contains(strings.ToUpper(plan.String()), "TEMP B-TREE") {
+		t.Fatalf("expected idx_sync_queue_shard_poll without TEMP B-TREE, got:\n%s", plan.String())
+	}
+}
+
+func TestAnchorFirstShardQueueUpsertsBackfillAndReshardQueries(t *testing.T) {
+	database, err := Open(filepath.Join(t.TempDir(), "fencerr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	now := time.Now()
+	// 1. Preserve existing shard and inherit superseded shard
+	_, _, effShard, _, _, err := database.UpsertMovieFromSyncDetailed(MovieState{
+		MovieID: 100, TMDBID: "", Title: "Sharded Sup", Year: 2024, FolderName: "Sharded Sup (2024)", Shard: "04", IsActivated: true,
+	}, now)
+	if err != nil || effShard != "04" {
+		t.Fatalf("initial insert shard = %q err=%v", effShard, err)
+	}
+	_, oldShard, effShard2, supID, _, err := database.UpsertMovieFromSyncDetailed(MovieState{
+		MovieID: 101, TMDBID: "5555", Title: "Sharded Sup", Year: 2024, FolderName: "Sharded Sup (2024) [tmdbid=5555]", Shard: "09", IsActivated: true,
+	}, now)
+	if err != nil || supID != 100 || oldShard != "04" || effShard2 != "04" {
+		t.Fatalf("expected inherited shard '04', got old=%q eff=%q sup=%d err=%v", oldShard, effShard2, supID, err)
+	}
+	// Re-syncing existing legacy movie must NOT overwrite empty shard
+	_, _, _, _, _, _ = database.UpsertMovieFromSyncDetailed(MovieState{
+		MovieID: 102, TMDBID: "6666", Title: "Legacy Film", Year: 2020, FolderName: "Legacy Film (2020) [tmdbid=6666]", Shard: "", IsActivated: true,
+	}, now)
+	_, _, effLegacy, _, _, _ := database.UpsertMovieFromSyncDetailed(MovieState{
+		MovieID: 102, TMDBID: "6666", Title: "Legacy Film", Year: 2020, FolderName: "Legacy Film (2020) [tmdbid=6666]", Shard: "07", IsActivated: true,
+	}, now)
+	if effLegacy != "" {
+		t.Fatalf("expected existing legacy movie shard preserved as empty, got %q", effLegacy)
+	}
+
+	// 2. Anchor-first batch queue popping + VIP override
+	_ = database.EnqueueTaskWithSortKeyAndShard("series", 1, "write_series_shell", models.PriorityBatch, 500, "02")
+	_ = database.EnqueueTaskWithSortKeyAndShard("series", 2, "write_series_shell", models.PriorityBatch, 400, "07")
+	_ = database.EnqueueTaskWithSortKeyAndShard("series", 3, "write_series_shell", models.PriorityBatch, 300, "02")
+	_ = database.EnqueueTaskWithSortKeyAndShard("series", 99, "activate", models.PriorityVIP, 0, "")
+
+	tVIP, _ := database.PopNextTaskForBatch("series", "series", "02", true)
+	if tVIP == nil || tVIP.ItemID != 99 || tVIP.Priority != models.PriorityVIP {
+		t.Fatalf("expected VIP task to bypass shard lock, got %+v", tVIP)
+	}
+	t1, _ := database.PopNextTaskForBatch("series", "", "", false)
+	if t1 == nil || t1.ItemID != 1 || t1.Shard != "02" {
+		t.Fatalf("expected global #1 anchor series 1 in shard 02, got %+v", t1)
+	}
+	t2, _ := database.PopNextTaskForBatch("series", t1.ItemType, t1.Shard, true)
+	if t2 == nil || t2.ItemID != 3 || t2.Shard != "02" {
+		t.Fatalf("expected series 3 in locked shard 02, got %+v", t2)
+	}
+	t3, _ := database.PopNextTaskForBatch("series", t1.ItemType, t1.Shard, true)
+	if t3 != nil {
+		t.Fatalf("expected nil once shard 02 drained under lock, got %+v", t3)
+	}
+	tNext, _ := database.PopNextTaskForBatch("series", "", "", false)
+	if tNext == nil || tNext.ItemID != 2 || tNext.Shard != "07" {
+		t.Fatalf("expected remaining shard 07 task after unlock, got %+v", tNext)
+	}
+	_ = database.MarkTasksComplete([]int{tVIP.ID, t1.ID, t2.ID, tNext.ID})
+
+	// 3. BackfillUnwrittenQueueShards
+	_, _, _, _, _ = database.UpsertSeriesFromSync(SeriesState{
+		SeriesID: 201, TMDBID: "111", Title: "On Legacy Disk", Year: 2022, FolderName: "On Legacy Disk (2022) [tmdbid=111]",
+	}, now)
+	_, _, _, _, _ = database.UpsertSeriesFromSync(SeriesState{
+		SeriesID: 202, TMDBID: "222", Title: "Not On Disk Yet", Year: 2025, FolderName: "Not On Disk Yet (2025) [tmdbid=222]",
+	}, now)
+	_ = database.EnqueueTask("series", 201, "write_series_shell", models.PriorityBatch)
+	_ = database.EnqueueTask("series", 202, "write_series_shell", models.PriorityBatch)
+	existingLegacy := map[string]bool{"On Legacy Disk (2022) [tmdbid=111]": true}
+	assigned, err := database.BackfillUnwrittenQueueShards("series", existingLegacy, 16)
+	if err != nil || assigned != 1 {
+		t.Fatalf("BackfillUnwrittenQueueShards assigned=%d err=%v; want 1", assigned, err)
+	}
+	s201, _ := database.GetSeriesState(201)
+	s202, _ := database.GetSeriesState(202)
+	if s201.Shard != "" || s202.Shard == "" {
+		t.Fatalf("unexpected shards after backfill: s201=%q s202=%q", s201.Shard, s202.Shard)
+	}
+	// Verify pending queue task for 202 also got its shard updated
+	pTask, _ := database.PopNextTaskForBatch("series", "series", s202.Shard, true)
+	if pTask == nil || pTask.ItemID != 202 {
+		t.Fatalf("expected queued task 202 backfilled with shard %q, got %+v", s202.Shard, pTask)
+	}
+	_ = database.MarkTaskComplete(pTask.ID)
+
+	// 4. Reshard batch queries, MarkResharded, ClearLegacyPath, and GetShardStats
+	// Legacy movie 102 should be returned for resharding; MarkResharded transitions it cleanly.
+	wantM102 := models.ComputeShard("movie", 102, "6666", "", "Legacy Film", 2020, 16)
+	mShard, mItems, err := database.GetReshardMovieBatch(16, 10)
+	if err != nil || mShard != wantM102 || len(mItems) != 1 || mItems[0].MovieID != 102 {
+		t.Fatalf("GetReshardMovieBatch = shard=%q items=%+v err=%v", mShard, mItems, err)
+	}
+	if err := database.MarkMovieResharded(102, wantM102, filepath.Join("Movies", mItems[0].FolderName)); err != nil {
+		t.Fatalf("MarkMovieResharded failed: %v", err)
+	}
+	stats, err := database.GetShardStats()
+	if err != nil || stats.PendingCleanupMovies != 1 || stats.LegacyMovies != 0 || stats.ShardedMovies != 2 {
+		t.Fatalf("unexpected ShardStats after MarkMovieResharded: %+v err=%v", stats, err)
+	}
+	_ = database.ClearMovieLegacyPath(102)
+	stats2, _ := database.GetShardStats()
+	if stats2.PendingCleanupMovies != 0 {
+		t.Fatalf("expected PendingCleanupMovies=0 after Clear, got %+v", stats2)
+	}
+}

@@ -507,3 +507,83 @@ func TestLegacyProxyVodSeriesTriggersImmediateRefreshAndDynamicConfigURL(t *test
 		t.Fatalf("expected live config host/password in redirect location, got %q", loc)
 	}
 }
+
+func TestShardedPlaybackEventPathsAndStatusCallback(t *testing.T) {
+	database, dir := openTestProxyDB(t)
+	now := time.Now()
+
+	_, _, _, err := database.UpsertMovieFromSync(db.MovieState{
+		MovieID:    7001,
+		TMDBID:     "7001",
+		Title:      "Sharded Film",
+		Year:       2025,
+		FolderName: "Sharded Film (2025) [tmdbid=7001]",
+		Shard:      "05",
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = database.SaveStreamVariant(&db.StreamVariant{
+		ItemID: 7001, ItemType: "movie", VariantKey: "base", TargetURL: "http://xc.local/movie/u/p/7001.mkv", ContainerExtension: "mkv",
+	})
+
+	_, _, _, _, err = database.UpsertSeriesFromSync(db.SeriesState{
+		SeriesID:    8001,
+		TMDBID:      "8001",
+		Title:       "Sharded Show",
+		Year:        2026,
+		FolderName:  "Sharded Show (2026) [tmdbid=8001]",
+		Shard:       "11",
+		IsActivated: true,
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = database.SetSeriesActivated(8001, "8001", "Sharded Show")
+	_, _ = database.SaveStreamVariant(&db.StreamVariant{
+		ItemID: 8001, ItemType: "series", SeasonNum: 1, EpisodeNum: 2, VariantKey: "base", TargetURL: "http://xc.local/series/u/p/8001.mkv", ContainerExtension: "mkv",
+	})
+
+	events := make(chan emby.PlaybackEvent, 4)
+	srv := NewServer(&models.Config{OutputDir: dir}, database, nil)
+	srv.SetPlaybackCallback(func(ev emby.PlaybackEvent) {
+		events <- ev
+	})
+	srv.SetShardStatusCallback(func() map[string]any {
+		return map[string]any{"enabled": true, "shard_count": 16}
+	})
+	h := srv.Handler()
+
+	recM := httptest.NewRecorder()
+	h.ServeHTTP(recM, httptest.NewRequest(http.MethodGet, "/play/movie/tmdb:7001", nil))
+	if recM.Code != http.StatusFound {
+		t.Fatalf("movie GET failed: %d", recM.Code)
+	}
+	evM := <-events
+	wantMoviePath := filepath.Join(dir, "Movie Shards", "05", "Sharded Film (2025) [tmdbid=7001]", "Sharded Film (2025).strm")
+	if evM.Shard != "05" || evM.STRMPath != wantMoviePath {
+		t.Fatalf("unexpected sharded movie PlaybackEvent: got shard=%q path=%q (want %q)", evM.Shard, evM.STRMPath, wantMoviePath)
+	}
+
+	recS := httptest.NewRecorder()
+	h.ServeHTTP(recS, httptest.NewRequest(http.MethodGet, "/play/series/tmdb:8001/1/2", nil))
+	if recS.Code != http.StatusFound {
+		t.Fatalf("series GET failed: %d", recS.Code)
+	}
+	evS := <-events
+	wantSeriesPath := filepath.Join(dir, "TV Shards", "11", "Sharded Show (2026) [tmdbid=8001]", "Season 01", "Sharded Show - S01E02.strm")
+	if evS.Shard != "11" || evS.STRMPath != wantSeriesPath {
+		t.Fatalf("unexpected sharded series PlaybackEvent: got shard=%q path=%q (want %q)", evS.Shard, evS.STRMPath, wantSeriesPath)
+	}
+
+	recSt := httptest.NewRecorder()
+	h.ServeHTTP(recSt, httptest.NewRequest(http.MethodGet, "/status", nil))
+	var statusPayload map[string]any
+	if err := json.Unmarshal(recSt.Body.Bytes(), &statusPayload); err != nil {
+		t.Fatal(err)
+	}
+	shardingMap, ok := statusPayload["sharding"].(map[string]any)
+	if !ok || shardingMap["enabled"] != true || shardingMap["shard_count"] != float64(16) {
+		t.Fatalf("expected sharding telemetry in /status, got %+v", statusPayload["sharding"])
+	}
+}
