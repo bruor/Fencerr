@@ -121,6 +121,8 @@ func (s *Syncer) ReconcileDiskState(ctx context.Context) error {
 	orderFields := models.ParseIngestOrder(s.cfg.IngestOrder)
 	var seriesToReconcile []reconcileCandidate
 	var moviesToReconcile []reconcileCandidate
+	currentBase := strm.BaseProxyURL(s.cfg)
+	urlMismatchMap := make(map[urlMigrateLocation]bool)
 
 	// 2. Audit TV Shows (legacy root or assigned shard)
 	var activatedSeries []*db.SeriesState
@@ -172,8 +174,14 @@ func (s *Syncer) ReconcileDiskState(ctx context.Context) error {
 				expectedIdent := strm.FormatSeriesIdentifier(st.TMDBID, st.IMDBID, st.SeriesID)
 				expectedActURL := strm.GenerateSeriesProxyURL(s.cfg, expectedIdent, models.ActivationSeasonNumber, models.ActivationEpisodeNumber, "base")
 
-				if b, rErr := os.ReadFile(actStrm); rErr != nil || strings.TrimSpace(string(b)) != strings.TrimSpace(expectedActURL) {
+				if b, rErr := os.ReadFile(actStrm); rErr != nil {
 					needsReconcile = true
+				} else if strings.TrimSpace(string(b)) != strings.TrimSpace(expectedActURL) {
+					if strm.IsOnlyBaseURLMismatch(string(b), expectedActURL) {
+						urlMismatchMap[urlMigrateLocation{itemType: "series", shard: st.Shard}] = true
+					} else {
+						needsReconcile = true
+					}
 				}
 				if _, nErr := os.Stat(actNFO); os.IsNotExist(nErr) {
 					needsReconcile = true
@@ -183,12 +191,32 @@ func (s *Syncer) ReconcileDiskState(ctx context.Context) error {
 				}
 			} else {
 				hasContent := false
+				checkedFirstSTRM := false
 				if entries, dErr := os.ReadDir(seriesDir); dErr == nil {
 					for _, ent := range entries {
 						if ent.IsDir() && strings.HasPrefix(ent.Name(), "Season ") {
 							if eps, eErr := os.ReadDir(filepath.Join(seriesDir, ent.Name())); eErr == nil && len(eps) > 0 {
 								hasContent = true
-								break
+								if !checkedFirstSTRM && currentBase != "" {
+									for _, ep := range eps {
+										if !ep.IsDir() && strings.HasSuffix(strings.ToLower(ep.Name()), ".strm") {
+											checkedFirstSTRM = true
+											epPath := filepath.Join(seriesDir, ent.Name(), ep.Name())
+											if b, rErr := os.ReadFile(epPath); rErr == nil {
+												if _, needed := strm.NeedsBaseURLRewrite(string(b), currentBase); needed {
+													urlMismatchMap[urlMigrateLocation{itemType: "series", shard: st.Shard}] = true
+													if st.LegacyPath != "" {
+														urlMismatchMap[urlMigrateLocation{itemType: "series", shard: shardForLegacyRel("series", st.LegacyPath)}] = true
+													}
+												}
+											}
+											break
+										}
+									}
+								}
+								if checkedFirstSTRM || currentBase == "" {
+									break
+								}
 							}
 						}
 					}
@@ -248,8 +276,14 @@ func (s *Syncer) ReconcileDiskState(ctx context.Context) error {
 			expectedURL := strm.GenerateMovieProxyURL(s.cfg, expectedIdent, "base")
 			strmFilename := sanitizer.BuildMovieFilename(cleanTitle, mst.Year)
 			strmPath := filepath.Join(movieDir, strmFilename)
-			if b, rErr := os.ReadFile(strmPath); rErr != nil || strings.TrimSpace(string(b)) != strings.TrimSpace(expectedURL) {
+			if b, rErr := os.ReadFile(strmPath); rErr != nil {
 				needsReconcile = true
+			} else if strings.TrimSpace(string(b)) != strings.TrimSpace(expectedURL) {
+				if strm.IsOnlyBaseURLMismatch(string(b), expectedURL) {
+					urlMismatchMap[urlMigrateLocation{itemType: "movie", shard: mst.Shard}] = true
+				} else {
+					needsReconcile = true
+				}
 			}
 
 			if needsReconcile {
@@ -286,6 +320,15 @@ func (s *Syncer) ReconcileDiskState(ctx context.Context) error {
 			_ = s.database.EnqueueTaskWithSortKeyAndShard("movie", c.id, "reconcile_movie", models.PriorityReconcile, c.sortKey, c.shard)
 			reconcileCount++
 		}
+	}
+
+	if len(urlMismatchMap) > 0 {
+		locs := make([]urlMigrateLocation, 0, len(urlMismatchMap))
+		for loc := range urlMismatchMap {
+			locs = append(locs, loc)
+		}
+		s.scheduleShardURLMigration(locs)
+		log.Printf("[Reconciler] Detected stale .strm base URLs across %d library location(s); scheduled shard-scoped zero-XC URL rewrite.", len(locs))
 	}
 
 	log.Printf("[Reconciler] Disk audit completed in %v. Enqueued %d reconcile task(s).", time.Since(start).Round(time.Millisecond), reconcileCount)

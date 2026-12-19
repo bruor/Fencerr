@@ -146,3 +146,67 @@ func TestWriteSTRMFileDetailedAndMtimePreservation(t *testing.T) {
 		t.Errorf("mtime changed after in-place URL update! got %v; want %v", infoUpdated.ModTime(), pastTime)
 	}
 }
+
+func TestRewriteSTRMBaseURLAndMismatchHelpers(t *testing.T) {
+	// 1. NeedsBaseURLRewrite
+	if got, needed := NeedsBaseURLRewrite("http://old:8080/play/movie/tmdb:123/4k", "http://new:9199/"); !needed || got != "http://new:9199/play/movie/tmdb:123/4k" {
+		t.Fatalf("movie 4k rewrite = (%q, %v); want (http://new:9199/play/movie/tmdb:123/4k, true)", got, needed)
+	}
+	if got, needed := NeedsBaseURLRewrite("http://old:8080/play/series/tmdb:456/1/2\n", "http://new:9199"); !needed || got != "http://new:9199/play/series/tmdb:456/1/2" {
+		t.Fatalf("series ep rewrite = (%q, %v); want (http://new:9199/play/series/tmdb:456/1/2, true)", got, needed)
+	}
+	if _, needed := NeedsBaseURLRewrite("http://new:9199/play/movie/tmdb:123", "http://new:9199"); needed {
+		t.Fatalf("expected identical base URL to skip rewrite")
+	}
+	if _, needed := NeedsBaseURLRewrite("http://external.example/video.mkv", "http://new:9199"); needed {
+		t.Fatalf("expected non-/play/ URL untouched")
+	}
+
+	// 2. IsOnlyBaseURLMismatch
+	if !IsOnlyBaseURLMismatch("http://old:8080/play/movie/tmdb:123", "http://new:9199/play/movie/tmdb:123") {
+		t.Fatalf("expected true when only base URL differs")
+	}
+	if IsOnlyBaseURLMismatch("http://old:8080/play/movie/123", "http://new:9199/play/movie/tmdb:123") {
+		t.Fatalf("expected false when identifier suffix also differs")
+	}
+	if IsOnlyBaseURLMismatch("http://new:9199/play/movie/tmdb:123", "http://new:9199/play/movie/tmdb:123") {
+		t.Fatalf("expected false when URLs match identically")
+	}
+
+	// 3. RewriteSTRMBaseURL preserves mtime & skips unchanged/non-play files
+	tempDir := t.TempDir()
+	past := time.Now().Add(-2 * time.Hour).Truncate(time.Second)
+
+	mvPath := filepath.Join(tempDir, "movie.strm")
+	if err := os.WriteFile(mvPath, []byte("http://old:8080/play/movie/tmdb:123/4k"), 0666); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(mvPath, past, past)
+
+	status, err := RewriteSTRMBaseURL(mvPath, "http://new:9199")
+	if err != nil || status != STRMUpdated {
+		t.Fatalf("RewriteSTRMBaseURL movie = (%v, %v); want (STRMUpdated, nil)", status, err)
+	}
+	gotBytes, _ := os.ReadFile(mvPath)
+	if string(gotBytes) != "http://new:9199/play/movie/tmdb:123/4k" {
+		t.Fatalf("rewritten content = %q", string(gotBytes))
+	}
+	info, _ := os.Stat(mvPath)
+	if info.ModTime().Unix() != past.Unix() {
+		t.Fatalf("expected mtime preserved: got %v want %v", info.ModTime(), past)
+	}
+
+	// Second call is STRMPreserved
+	status2, err := RewriteSTRMBaseURL(mvPath, "http://new:9199")
+	if err != nil || status2 != STRMPreserved {
+		t.Fatalf("second RewriteSTRMBaseURL = (%v, %v); want (STRMPreserved, nil)", status2, err)
+	}
+
+	// Non-/play/ file preserved untouched
+	extPath := filepath.Join(tempDir, "external.strm")
+	_ = os.WriteFile(extPath, []byte("http://cdn.example/stream.m3u8"), 0666)
+	status3, err := RewriteSTRMBaseURL(extPath, "http://new:9199")
+	if err != nil || status3 != STRMPreserved {
+		t.Fatalf("external RewriteSTRMBaseURL = (%v, %v); want (STRMPreserved, nil)", status3, err)
+	}
+}

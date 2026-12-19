@@ -42,6 +42,11 @@ func FormatSeriesIdentifier(tmdbID, imdbID string, seriesID int) string {
 	return strconv.Itoa(seriesID)
 }
 
+// BaseProxyURL returns the normalized base proxy URL derived from cfg (appending cfg.Port when non-standard).
+func BaseProxyURL(cfg *models.Config) string {
+	return getBaseProxyURL(cfg)
+}
+
 // getBaseProxyURL extracts and normalizes the base URL, appending cfg.Port if missing and non-standard.
 func getBaseProxyURL(cfg *models.Config) string {
 	if cfg == nil {
@@ -121,4 +126,68 @@ func WriteSTRMFileDetailed(filePath string, content string) (STRMWriteStatus, er
 func WriteSTRMFile(filePath string, content string) (bool, error) {
 	status, err := WriteSTRMFileDetailed(filePath, content)
 	return status != STRMPreserved, err
+}
+
+func isPlayPathPrefix(s string) bool {
+	return strings.HasPrefix(s, "/play/movie/") || strings.HasPrefix(s, "/play/series/")
+}
+
+// NeedsBaseURLRewrite checks whether content is a Fencerr /play/movie/ or /play/series/ URL whose
+// base differs from targetBase, returning the rewritten URL when an update is needed.
+func NeedsBaseURLRewrite(content, targetBase string) (rewritten string, needed bool) {
+	trimmed := strings.TrimSpace(content)
+	cleanBase := strings.TrimRight(strings.TrimSpace(targetBase), "/")
+	if trimmed == "" || cleanBase == "" {
+		return "", false
+	}
+	idx := strings.Index(trimmed, "/play/")
+	if idx < 0 || !isPlayPathPrefix(trimmed[idx:]) {
+		return "", false
+	}
+	rewritten = cleanBase + trimmed[idx:]
+	if trimmed == rewritten {
+		return rewritten, false
+	}
+	return rewritten, true
+}
+
+// IsOnlyBaseURLMismatch reports whether existingContent and expectedURL share the exact same
+// /play/movie/... or /play/series/... suffix and differ solely in their base URL prefix.
+func IsOnlyBaseURLMismatch(existingContent, expectedURL string) bool {
+	s1 := strings.TrimSpace(existingContent)
+	s2 := strings.TrimSpace(expectedURL)
+	if s1 == "" || s2 == "" || s1 == s2 {
+		return false
+	}
+	idx1 := strings.Index(s1, "/play/")
+	idx2 := strings.Index(s2, "/play/")
+	if idx1 < 0 || idx2 < 0 {
+		return false
+	}
+	if !isPlayPathPrefix(s1[idx1:]) || !isPlayPathPrefix(s2[idx2:]) {
+		return false
+	}
+	return s1[idx1:] == s2[idx2:] && s1[:idx1] != s2[:idx2]
+}
+
+// RewriteSTRMBaseURL rewrites the base URL prefix of an existing Fencerr .strm file in place while
+// preserving its original mtime. Non-matching or already-current files are left untouched with zero writes.
+func RewriteSTRMBaseURL(filePath, targetBase string) (STRMWriteStatus, error) {
+	existingInfo, err := os.Stat(filePath)
+	if err != nil {
+		return STRMPreserved, err
+	}
+	existingBytes, err := os.ReadFile(filePath)
+	if err != nil {
+		return STRMPreserved, err
+	}
+	rewritten, needed := NeedsBaseURLRewrite(string(existingBytes), targetBase)
+	if !needed {
+		return STRMPreserved, nil
+	}
+	if wErr := os.WriteFile(filePath, []byte(rewritten), 0666); wErr != nil {
+		return STRMPreserved, fmt.Errorf("failed to rewrite strm file %s: %w", filePath, wErr)
+	}
+	_ = os.Chtimes(filePath, existingInfo.ModTime(), existingInfo.ModTime())
+	return STRMUpdated, nil
 }

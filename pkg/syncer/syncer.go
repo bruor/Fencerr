@@ -67,6 +67,12 @@ type Syncer struct {
 	reshardSkipUntil     map[string]time.Time
 	nowFn                func() time.Time
 	readInotifyFn        func() (int, bool)
+
+	// Shard-scoped zero-XC .strm base-URL migration state
+	urlMigrateMu         sync.Mutex
+	urlMigrateAll        bool
+	urlMigrateRoots      map[urlMigrateLocation]bool
+	urlRewriteChunkLimit int
 }
 
 // NewSyncer initializes a unified v2 Syncer.
@@ -266,6 +272,7 @@ func (s *Syncer) StartWorkers(ctx context.Context) {
 		}
 	}
 	s.InitializeSharding(ctx)
+	s.initURLMigrationCheck()
 
 	if s.database != nil {
 		if err := s.database.ResetInProgressTasks(); err != nil {
@@ -342,6 +349,8 @@ func (s *Syncer) RunOnce(ctx context.Context, dryRun bool, limit int) error {
 		}
 	}
 	s.InitializeSharding(ctx)
+	s.initURLMigrationCheck()
+	s.runPendingURLMigration(ctx)
 
 	preferredType := "series"
 	processedNew := 0

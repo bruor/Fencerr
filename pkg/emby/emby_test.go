@@ -1563,3 +1563,209 @@ func TestShardFolderIDCacheTriggerAndCrossLibraryRTMPause(t *testing.T) {
 		}
 	})
 }
+
+func TestWaitForRTMSettleBehavior(t *testing.T) {
+	ctx := context.Background()
+	var rtmEnabled atomic.Bool
+	var tvActive atomic.Bool
+	var refreshCalls atomic.Int32
+
+	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/Library/VirtualFolders":
+			var prog any
+			if tvActive.Load() {
+				prog = 45.0
+			}
+			_ = json.NewEncoder(w).Encode([]map[string]any{{
+				"Name": "TV shows", "CollectionType": "tvshows", "ItemId": "70525",
+				"Locations":       []string{"/media/strm/TV Shows"},
+				"LibraryOptions":  map[string]any{"EnableRealtimeMonitor": rtmEnabled.Load()},
+				"RefreshProgress": prog,
+			}})
+		case r.URL.Path == "/System/Configuration":
+			_, _ = w.Write([]byte(`{"LibraryMonitorDelaySeconds": 10}`))
+		case strings.Contains(r.URL.Path, "Refresh"):
+			refreshCalls.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"TotalRecordCount": 0, "Items": []any{}})
+		}
+	}))
+	defer mockServer.Close()
+
+	// (a) RTM OFF -> returns immediately without waiting or refreshing
+	rtmEnabled.Store(false)
+	tvActive.Store(true)
+	c := NewClient(&models.Config{EmbyURL: mockServer.URL, EmbyAPIKey: "k"})
+	c.SetTestTimings(10*time.Millisecond, 20*time.Millisecond, 200*time.Millisecond)
+	c.SetTestMonitorDelay(15 * time.Millisecond)
+	_ = c.DiscoverLibraries(ctx)
+	start := time.Now()
+	if vip := c.WaitForRTMSettle(ctx, "series", nil); vip || time.Since(start) > 25*time.Millisecond {
+		t.Fatalf("expected immediate return when RTM OFF, vip=%v dur=%v", vip, time.Since(start))
+	}
+
+	// (b) RTM ON & Emby becomes active -> waits for idle with 0 Refresh API calls
+	rtmEnabled.Store(true)
+	tvActive.Store(false)
+	_ = c.DiscoverLibraries(ctx)
+	go func() {
+		time.Sleep(10 * time.Millisecond)
+		tvActive.Store(true)
+		time.Sleep(50 * time.Millisecond)
+		tvActive.Store(false)
+	}()
+	start = time.Now()
+	if vip := c.WaitForRTMSettle(ctx, "series", nil); vip {
+		t.Fatalf("did not expect VIP interruption")
+	}
+	if elapsed := time.Since(start); elapsed < 50*time.Millisecond {
+		t.Fatalf("expected WaitForRTMSettle to wait for active walk to clear (>=50ms), got %v", elapsed)
+	}
+	if refreshCalls.Load() != 0 {
+		t.Fatalf("WaitForRTMSettle must never trigger Refresh calls, got %d", refreshCalls.Load())
+	}
+
+	// (c) Yields immediately when VIP becomes active
+	tvActive.Store(true)
+	var vipFlag atomic.Bool
+	go func() {
+		time.Sleep(15 * time.Millisecond)
+		vipFlag.Store(true)
+	}()
+	start = time.Now()
+	if vip := c.WaitForRTMSettle(ctx, "series", vipFlag.Load); !vip || time.Since(start) > 100*time.Millisecond {
+		t.Fatalf("expected immediate VIP yield, got vip=%v dur=%v", vip, time.Since(start))
+	}
+	if refreshCalls.Load() != 0 {
+		t.Fatalf("expected 0 Refresh calls across all WaitForRTMSettle modes, got %d", refreshCalls.Load())
+	}
+}
+
+func TestWaitForLibraryBatchSyncForShardDeleteOnlyEarlyExit(t *testing.T) {
+	ctx := context.Background()
+
+	newMock := func(moviesCount *atomic.Int32, shardRefreshCalls *atomic.Int32) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.URL.Path == "/Library/VirtualFolders":
+				_ = json.NewEncoder(w).Encode([]map[string]any{{
+					"Name": "Movies", "CollectionType": "movies", "ItemId": "45715",
+					"Locations":      []string{"/media/strm/Movies", "/media/strm/Movie Shards/19"},
+					"LibraryOptions": map[string]any{"EnableRealtimeMonitor": true},
+				}})
+			case r.URL.Path == "/System/Configuration":
+				_, _ = w.Write([]byte(`{"LibraryMonitorDelaySeconds": 10}`))
+			case r.URL.Path == "/ScheduledTasks":
+				_ = json.NewEncoder(w).Encode([]map[string]any{{"Key": "RefreshLibrary", "State": "Idle"}})
+			case r.URL.Path == "/Items" && r.URL.Query().Get("ParentId") == "1":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"Items": []map[string]any{
+						{"Id": "fld-m19", "Path": "/media/strm/Movie Shards/19", "Type": "Folder"},
+					},
+				})
+			case r.URL.Path == "/Items/fld-m19/Refresh":
+				shardRefreshCalls.Add(1)
+				w.WriteHeader(http.StatusNoContent)
+			case strings.HasSuffix(r.URL.Path, "/Refresh"):
+				shardRefreshCalls.Add(1)
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				_ = json.NewEncoder(w).Encode(map[string]any{"TotalRecordCount": moviesCount.Load(), "Items": []any{}})
+			}
+		}))
+	}
+
+	t.Run("FastRTMDeleteExitsEarlyWithoutFallback", func(t *testing.T) {
+		var moviesCount, shardRefreshCalls atomic.Int32
+		moviesCount.Store(100)
+		srv := newMock(&moviesCount, &shardRefreshCalls)
+		defer srv.Close()
+
+		c := NewClient(&models.Config{EmbyURL: srv.URL, EmbyAPIKey: "k"})
+		c.SetTestTimings(5*time.Millisecond, 120*time.Millisecond, 500*time.Millisecond)
+		c.SetTestMonitorDelay(15 * time.Millisecond)
+		if err := c.DiscoverLibraries(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		go func() {
+			time.Sleep(20 * time.Millisecond)
+			moviesCount.Store(99)
+		}()
+
+		res := c.WaitForLibraryBatchSyncForShard(ctx, "movie", "19", 100, -1, nil, nil)
+		if !res.UsedRealtime || res.FallbackScan || !res.Verified || !res.HasAfterCount || res.AfterCount != 99 {
+			t.Fatalf("expected fast RTM delete early exit, got %+v", res)
+		}
+		if shardRefreshCalls.Load() != 0 {
+			t.Fatalf("expected 0 /Refresh calls on RTM delete early exit, got %d", shardRefreshCalls.Load())
+		}
+		if res.Duration >= 120*time.Millisecond {
+			t.Fatalf("expected early exit before pickupDeadline (120ms), got %v", res.Duration)
+		}
+	})
+
+	t.Run("MixedNetNegativeBatchWaitsForSampleCheck", func(t *testing.T) {
+		var moviesCount, shardRefreshCalls atomic.Int32
+		var sampleReady atomic.Bool
+		var exitedEarlyWithoutSample atomic.Bool
+		moviesCount.Store(98) // already dropped by 2 (1 add + 3 deletes = -2 net)
+		srv := newMock(&moviesCount, &shardRefreshCalls)
+		defer srv.Close()
+
+		c := NewClient(&models.Config{EmbyURL: srv.URL, EmbyAPIKey: "k"})
+		c.SetTestTimings(5*time.Millisecond, 150*time.Millisecond, 500*time.Millisecond)
+		c.SetTestMonitorDelay(20 * time.Millisecond)
+		if err := c.DiscoverLibraries(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		go func() {
+			time.Sleep(45 * time.Millisecond)
+			sampleReady.Store(true)
+		}()
+
+		start := time.Now()
+		res := c.WaitForLibraryBatchSyncForShard(ctx, "movie", "19", 100, -2, func(context.Context) bool {
+			if time.Since(start) < 20*time.Millisecond {
+				exitedEarlyWithoutSample.Store(true)
+			}
+			return sampleReady.Load()
+		}, nil)
+		if exitedEarlyWithoutSample.Load() {
+			t.Fatalf("sampleCheckFn must not run before monitorDelay")
+		}
+		if !res.UsedRealtime || res.FallbackScan || !res.Verified || !res.HasAfterCount || res.AfterCount != 98 {
+			t.Fatalf("expected mixed net-negative batch to succeed after sample ready, got %+v", res)
+		}
+		if shardRefreshCalls.Load() != 0 {
+			t.Fatalf("expected 0 /Refresh calls, got %d", shardRefreshCalls.Load())
+		}
+		if res.Duration < 40*time.Millisecond {
+			t.Fatalf("expected batch to wait until sampleReady (~45ms), got %v", res.Duration)
+		}
+	})
+
+	t.Run("UnindexedDeleteFallsBackToShardRefresh", func(t *testing.T) {
+		var moviesCount, shardRefreshCalls atomic.Int32
+		moviesCount.Store(100)
+		srv := newMock(&moviesCount, &shardRefreshCalls)
+		defer srv.Close()
+
+		c := NewClient(&models.Config{EmbyURL: srv.URL, EmbyAPIKey: "k"})
+		c.SetTestTimings(5*time.Millisecond, 35*time.Millisecond, 500*time.Millisecond)
+		c.SetTestMonitorDelay(10 * time.Millisecond)
+		if err := c.DiscoverLibraries(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		res := c.WaitForLibraryBatchSyncForShard(ctx, "movie", "19", 100, -1, nil, nil)
+		if !res.FallbackScan || res.Verified || shardRefreshCalls.Load() != 1 {
+			t.Fatalf("expected clean fallback to shard refresh with Verified=false, got res=%+v calls=%d", res, shardRefreshCalls.Load())
+		}
+	})
+}

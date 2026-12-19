@@ -256,6 +256,11 @@ func (s *Syncer) embyWorkerLoop(ctx context.Context) {
 
 		s.WaitForVIPActivations(ctx)
 
+		if batch.isEmpty() && s.runPendingURLMigration(ctx) {
+			loggedEmpty = false
+			continue
+		}
+
 		task, err := s.database.PopNextTaskForBatchMode(batch.popPreference(preferredType), batch.itemType, batch.shard, batch.shardLocked, batch.isDrip)
 		if err != nil {
 			log.Printf("[Queue] Error polling queue: %v", err)
@@ -866,7 +871,8 @@ func (s *Syncer) flushEmbyBatch(
 	log.Printf("[Ingest] Batch ready (%d item(s), %d episode file(s)%s [%s]%s). %s | %s | %s",
 		pass1Count, episodeCount, delTag, strings.Join(sections, " | "), shardTag, modeAction, summaryBefore.ProgressString(), summaryBefore.EstimateString())
 
-	res := s.embyClient.WaitForLibraryBatchSyncForShard(ctx, targetType, batchShard, beforeCount, pass1Count, sampleCheckFn, s.IsVIPActivationInProgress)
+	expectedDelta := pass1Count - deleteCount
+	res := s.embyClient.WaitForLibraryBatchSyncForShard(ctx, targetType, batchShard, beforeCount, expectedDelta, sampleCheckFn, s.IsVIPActivationInProgress)
 	if res.InterruptedByVIP {
 		after := s.GetQueueProgressSummary()
 		log.Printf("[Ingest] Emby %s scan paused for VIP activation after %s. | %s | %s",

@@ -964,6 +964,82 @@ func (c *Client) WaitForAnyRefreshIdle(ctx context.Context) bool {
 	}
 }
 
+// WaitForRTMSettle observes Emby briefly after in-place .strm edits when Real-Time Monitoring is on,
+// waiting for any triggered library walk to finish without ever issuing a Refresh API call.
+// Returns true if interrupted by an active VIP series activation.
+func (c *Client) WaitForRTMSettle(ctx context.Context, itemType string, isVIPActive func() bool) bool {
+	if !c.IsConfigured() || !c.HasRealtimeMonitor(itemType) {
+		return false
+	}
+
+	poll := c.effectivePollInterval()
+	monitorDelay := c.effectiveMonitorDelay()
+	var observeWindow time.Duration
+	if poll < 500*time.Millisecond {
+		observeWindow = monitorDelay + 2*poll
+	} else {
+		observeWindow = monitorDelay + 2*time.Second
+		if observeWindow > 20*time.Second {
+			observeWindow = 20 * time.Second
+		}
+	}
+
+	sleepPoll := func() bool {
+		t := time.NewTimer(poll)
+		defer t.Stop()
+		select {
+		case <-ctx.Done():
+			return false
+		case <-t.C:
+			return true
+		}
+	}
+
+	deadline := time.Now().Add(observeWindow)
+	sawActive := false
+	for {
+		if ctx.Err() != nil {
+			return false
+		}
+		if isVIPActive != nil && isVIPActive() {
+			return true
+		}
+		_, vfActive := c.GetLibraryRefreshProgress(ctx, itemType)
+		_, _, _, anyActive := c.GetAnyLibraryRefreshProgress(ctx)
+		if vfActive || anyActive {
+			sawActive = true
+			break
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		if !sleepPoll() {
+			return false
+		}
+	}
+
+	if !sawActive {
+		return false
+	}
+
+	for {
+		if ctx.Err() != nil {
+			return false
+		}
+		if isVIPActive != nil && isVIPActive() {
+			return true
+		}
+		if !sleepPoll() {
+			return false
+		}
+		_, vfActive := c.GetLibraryRefreshProgress(ctx, itemType)
+		_, _, _, anyActive := c.GetAnyLibraryRefreshProgress(ctx)
+		if !vfActive && !anyActive {
+			return false
+		}
+	}
+}
+
 // GetTVLibraryPath returns the active primary/legacy TV library path in Emby.
 func (c *Client) GetTVLibraryPath() string {
 	return c.GetItemEmbyRootPath("series", "")
@@ -2594,28 +2670,30 @@ func (c *Client) getRefreshLibraryState(ctx context.Context) (running bool, pct 
 
 // WaitForLibraryBatchSync adapts batch synchronization to the target library's Real-Time
 // Monitoring configuration, waits for Emby pickup and completion with progress/stall telemetry,
-// falls back automatically if RTM does not pick up files, and verifies indexed library growth.
+// falls back automatically if RTM does not pick up files, and verifies indexed library deltas
+// (positive expectedDelta for net additions, negative for net deletions).
 func (c *Client) WaitForLibraryBatchSync(
 	ctx context.Context,
 	itemType string,
 	beforeCount int,
-	expectedNew int,
+	expectedDelta int,
 	sampleCheckFn func(context.Context) bool,
 	isVIPActive func() bool,
 ) BatchSyncResult {
-	return c.WaitForLibraryBatchSyncForShard(ctx, itemType, "", beforeCount, expectedNew, sampleCheckFn, isVIPActive)
+	return c.WaitForLibraryBatchSyncForShard(ctx, itemType, "", beforeCount, expectedDelta, sampleCheckFn, isVIPActive)
 }
 
 // WaitForLibraryBatchSyncForShard adapts batch synchronization for a specific shard or legacy root,
 // pausing RTM pickup timeouts while another Emby library is actively scanning, targeting only the
-// affected shard/location Folder ItemId when triggering explicit or fallback refreshes, and allowing
-// a short multi-poll settle grace after shard refreshes.
+// affected shard/location Folder ItemId when triggering explicit or fallback refreshes, verifying
+// signed count deltas (positive for net additions, negative for net deletions), and allowing a
+// short multi-poll settle grace after shard refreshes.
 func (c *Client) WaitForLibraryBatchSyncForShard(
 	ctx context.Context,
 	itemType string,
 	shard string,
 	beforeCount int,
-	expectedNew int,
+	expectedDelta int,
 	sampleCheckFn func(context.Context) bool,
 	isVIPActive func() bool,
 ) BatchSyncResult {
@@ -2629,6 +2707,19 @@ func (c *Client) WaitForLibraryBatchSyncForShard(
 	scanStart := time.Now()
 	pollInterval := c.effectivePollInterval()
 	sawScan := false
+
+	countDeltaSatisfied := func(after int) bool {
+		if beforeCount < 0 {
+			return false
+		}
+		if expectedDelta > 0 {
+			return after >= beforeCount+expectedDelta
+		}
+		if expectedDelta < 0 {
+			return after <= beforeCount+expectedDelta
+		}
+		return false
+	}
 
 	sleepOrCancel := func(d time.Duration) bool {
 		if d <= 0 {
@@ -2679,14 +2770,19 @@ func (c *Client) WaitForLibraryBatchSyncForShard(
 				break
 			}
 
-			if (expectedNew > 0 || sampleCheckFn != nil) && (pollNum%5 == 0 || pollInterval < 500*time.Millisecond) {
-				if expectedNew > 0 {
-					if after, err := c.GetLibraryItemCount(ctx, itemType); err == nil && beforeCount >= 0 && after >= beforeCount+expectedNew {
-						res.AfterCount = after
-						res.HasAfterCount = true
-						res.Verified = true
-						res.Duration = time.Since(scanStart)
-						return res
+			if (expectedDelta != 0 || sampleCheckFn != nil) &&
+				(pollNum%5 == 0 || (time.Since(scanStart) >= monitorDelay && pollNum%2 == 0) || pollInterval < 500*time.Millisecond) {
+				if expectedDelta != 0 {
+					if after, err := c.GetLibraryItemCount(ctx, itemType); err == nil && countDeltaSatisfied(after) {
+						// For mixed batches with net negative delta (e.g., 1 add + 3 deletes), ensure the added
+						// sample is also indexed before early-exiting on count decrease alone.
+						if expectedDelta > 0 || sampleCheckFn == nil || (time.Since(scanStart) >= monitorDelay && sampleCheckFn(ctx)) {
+							res.AfterCount = after
+							res.HasAfterCount = true
+							res.Verified = true
+							res.Duration = time.Since(scanStart)
+							return res
+						}
 					}
 				}
 				if sampleCheckFn != nil && time.Since(scanStart) >= monitorDelay && sampleCheckFn(ctx) {
@@ -2808,12 +2904,14 @@ func (c *Client) WaitForLibraryBatchSyncForShard(
 			if sawScan {
 				break
 			}
-			if expectedNew > 0 && beforeCount >= 0 {
-				if after, err := c.GetLibraryItemCount(ctx, itemType); err == nil && after >= beforeCount+expectedNew {
-					res.AfterCount = after
-					res.HasAfterCount = true
-					res.Verified = true
-					break
+			if expectedDelta != 0 && beforeCount >= 0 {
+				if after, err := c.GetLibraryItemCount(ctx, itemType); err == nil && countDeltaSatisfied(after) {
+					if expectedDelta > 0 || sampleCheckFn == nil || sampleCheckFn(ctx) {
+						res.AfterCount = after
+						res.HasAfterCount = true
+						res.Verified = true
+						break
+					}
 				}
 			}
 			if sampleCheckFn != nil && sampleCheckFn(ctx) {
@@ -2847,8 +2945,9 @@ func (c *Client) WaitForLibraryBatchSyncForShard(
 			res.HasAfterCount = true
 		}
 	}
-	if expectedNew <= 0 ||
-		(beforeCount >= 0 && res.HasAfterCount && res.AfterCount > beforeCount) ||
+	if expectedDelta == 0 ||
+		(expectedDelta > 0 && beforeCount >= 0 && res.HasAfterCount && res.AfterCount > beforeCount) ||
+		(expectedDelta < 0 && beforeCount >= 0 && res.HasAfterCount && res.AfterCount < beforeCount) ||
 		(sampleCheckFn != nil && sampleCheckFn(ctx)) {
 		res.Verified = true
 	}
