@@ -264,6 +264,8 @@ func (s *Syncer) fetchSeries(ctx context.Context, srsCatNames map[string]string,
 	return all, complete
 }
 
+const stageTxChunkSize = 500
+
 func (s *Syncer) stageMovies(ctx context.Context, movies []models.Movie, excludedVod map[string]bool) (int, map[int]bool) {
 	now := time.Now()
 	seenIDs := make(map[int]bool)
@@ -340,96 +342,149 @@ func (s *Syncer) stageMovies(ctx context.Context, movies []models.Movie, exclude
 	playbackBase := s.cfg.GetPlaybackBaseURL()
 	movieSharding := s.IsShardingEnabledFor("movie")
 	var legacyMovieFolders map[string]bool
-	var legacyMoviesLoaded bool
+	if movieSharding {
+		legacyMovieFolders = readFolderSet(filepath.Join(s.cfg.OutputDir, models.LegacyMoviesDir))
+	}
 
-	for _, gk := range groupOrder {
-		grp := groupsMap[gk]
-		versions := versioning.ClassifyMovieVersions(grp.items, grp.cleanTitle, grp.year)
-		if len(versions) == 0 {
+	type pendingMoviePurge struct {
+		oldDir       string
+		oldFolder    string
+		folderName   string
+		supersededID int
+		canonicalID  int
+	}
+	type pendingMovieInvalidation struct {
+		shard      string
+		tmdbID     string
+		imdbID     string
+		title      string
+		folderName string
+		strmPath   string
+	}
+
+	for start := 0; start < len(groupOrder); start += stageTxChunkSize {
+		end := start + stageTxChunkSize
+		if end > len(groupOrder) {
+			end = len(groupOrder)
+		}
+		var chunkSeen []int
+		var purges []pendingMoviePurge
+		var invalidations []pendingMovieInvalidation
+
+		txErr := s.database.WithStageTx(func(tx *db.StageTx) error {
+			for _, gk := range groupOrder[start:end] {
+				grp := groupsMap[gk]
+				versions := versioning.ClassifyMovieVersions(grp.items, grp.cleanTitle, grp.year)
+				if len(versions) == 0 {
+					continue
+				}
+				canonicalID := versions[0].StreamID
+				chunkSeen = append(chunkSeen, canonicalID)
+
+				folderName := sanitizer.BuildFolderName(grp.cleanTitle, grp.year, grp.tmdbID, grp.imdbID)
+
+				existingBefore, _ := tx.GetMovieState(canonicalID)
+				existingVariantsBefore, _ := tx.GetMovieStreamVariants(canonicalID)
+				isNew := existingBefore == nil
+
+				candidateShard := ""
+				if isNew && movieSharding && !folderExistsInSet(legacyMovieFolders, folderName, grp.cleanTitle, grp.year) {
+					candidateShard = s.targetShardForItem("movie", canonicalID, grp.tmdbID, grp.imdbID, grp.cleanTitle, grp.year)
+				}
+
+				oldFolder, oldShard, effectiveShard, supersededID, folderChanged, err := tx.UpsertMovieFromSyncDetailed(db.MovieState{
+					MovieID:      canonicalID,
+					TMDBID:       grp.tmdbID,
+					IMDBID:       grp.imdbID,
+					Title:        grp.cleanTitle,
+					Year:         grp.year,
+					FolderName:   folderName,
+					CategoryName: grp.catName,
+					Rating:       grp.rating,
+					AddedAt:      grp.added,
+					IsActivated:  true,
+					Shard:        candidateShard,
+				}, now)
+				if err != nil {
+					log.Printf("[Stager] Error staging movie %q (ID %d): %v", grp.cleanTitle, canonicalID, err)
+					continue
+				}
+
+				if supersededID > 0 && oldFolder != "" && oldFolder != folderName {
+					purges = append(purges, pendingMoviePurge{
+						oldDir:       models.ItemFolderDir(s.cfg.OutputDir, "movie", oldShard, oldFolder),
+						oldFolder:    oldFolder,
+						folderName:   folderName,
+						supersededID: supersededID,
+						canonicalID:  canonicalID,
+					})
+				}
+
+				keepKeys := make(map[string]bool, len(versions))
+				anyStreamChanged := false
+				movieDir := models.ItemFolderDir(s.cfg.OutputDir, "movie", effectiveShard, folderName)
+				var changedStrmPaths []string
+				for _, v := range versions {
+					keepKeys[v.VariantKey] = true
+					targetURL := xc.BuildMovieURL(playbackBase, s.cfg.XCUser, s.cfg.XCPassword, v.StreamID, v.Container)
+					changed, vErr := tx.SaveStreamVariant(&db.StreamVariant{
+						ItemID:             canonicalID,
+						ItemType:           "movie",
+						VariantKey:         v.VariantKey,
+						TargetURL:          targetURL,
+						Quality:            string(v.Quality),
+						StreamID:           strconv.Itoa(v.StreamID),
+						ContainerExtension: v.Container,
+					})
+					if vErr == nil && changed {
+						anyStreamChanged = true
+						changedStrmPaths = append(changedStrmPaths, filepath.Join(movieDir, MovieVariantFilename(grp.cleanTitle, grp.year, v.VariantKey, string(v.Quality))))
+					}
+				}
+				_ = tx.DeleteMovieVariantsNotIn(canonicalID, keepKeys)
+
+				variantCountChanged := len(existingVariantsBefore) != len(versions)
+
+				if anyStreamChanged && !isNew && s.healer != nil {
+					for _, strmPath := range changedStrmPaths {
+						invalidations = append(invalidations, pendingMovieInvalidation{
+							shard:      effectiveShard,
+							tmdbID:     grp.tmdbID,
+							imdbID:     grp.imdbID,
+							title:      grp.cleanTitle,
+							folderName: folderName,
+							strmPath:   strmPath,
+						})
+					}
+				}
+
+				if isNew || folderChanged || variantCountChanged || anyStreamChanged {
+					prio := models.PriorityBatch
+					if folderChanged {
+						prio = models.PriorityReconcile
+					}
+					_ = tx.EnqueueTaskWithSortKeyAndShard("movie", canonicalID, "write_movie", prio, grp.sortKey, effectiveShard)
+				}
+			}
+			return nil
+		})
+		if txErr != nil {
+			log.Printf("[Stager] Error committing movie staging chunk [%d:%d]: %v", start, end, txErr)
 			continue
 		}
-		canonicalID := versions[0].StreamID
-		seenIDs[canonicalID] = true
 
-		folderName := sanitizer.BuildFolderName(grp.cleanTitle, grp.year, grp.tmdbID, grp.imdbID)
-
-		existingBefore, _ := s.database.GetMovieState(canonicalID)
-		existingVariantsBefore, _ := s.database.GetMovieStreamVariants(canonicalID)
-		isNew := existingBefore == nil
-
-		candidateShard := ""
-		if isNew && movieSharding {
-			if !legacyMoviesLoaded {
-				legacyMovieFolders = readFolderSet(filepath.Join(s.cfg.OutputDir, models.LegacyMoviesDir))
-				legacyMoviesLoaded = true
-			}
-			if !folderExistsInSet(legacyMovieFolders, folderName, grp.cleanTitle, grp.year) {
-				candidateShard = s.targetShardForItem("movie", canonicalID, grp.tmdbID, grp.imdbID, grp.cleanTitle, grp.year)
+		for _, id := range chunkSeen {
+			seenIDs[id] = true
+		}
+		for _, p := range purges {
+			if removed, rErr := safeRemoveUnderDir(s.cfg.OutputDir, p.oldDir); rErr == nil && removed {
+				log.Printf("[Stager] Fingerprint Healing: Purged superseded Movie directory %q -> %q (ID %d -> %d)", p.oldFolder, p.folderName, p.supersededID, p.canonicalID)
 			}
 		}
-
-		oldFolder, oldShard, effectiveShard, supersededID, folderChanged, err := s.database.UpsertMovieFromSyncDetailed(db.MovieState{
-			MovieID:      canonicalID,
-			TMDBID:       grp.tmdbID,
-			IMDBID:       grp.imdbID,
-			Title:        grp.cleanTitle,
-			Year:         grp.year,
-			FolderName:   folderName,
-			CategoryName: grp.catName,
-			Rating:       grp.rating,
-			AddedAt:      grp.added,
-			IsActivated:  true,
-			Shard:        candidateShard,
-		}, now)
-		if err != nil {
-			log.Printf("[Stager] Error staging movie %q (ID %d): %v", grp.cleanTitle, canonicalID, err)
-			continue
-		}
-
-		if supersededID > 0 && oldFolder != "" && oldFolder != folderName {
-			oldDir := models.ItemFolderDir(s.cfg.OutputDir, "movie", oldShard, oldFolder)
-			if removed, rErr := safeRemoveUnderDir(s.cfg.OutputDir, oldDir); rErr == nil && removed {
-				log.Printf("[Stager] Fingerprint Healing: Purged superseded Movie directory %q -> %q (ID %d -> %d)", oldFolder, folderName, supersededID, canonicalID)
+		if s.healer != nil {
+			for _, inv := range invalidations {
+				_ = s.healer.InvalidateItemInShard(ctx, "movie", inv.shard, inv.tmdbID, inv.imdbID, inv.title, inv.folderName, 0, 0, inv.strmPath)
 			}
-		}
-
-		keepKeys := make(map[string]bool, len(versions))
-		anyStreamChanged := false
-		movieDir := models.ItemFolderDir(s.cfg.OutputDir, "movie", effectiveShard, folderName)
-		var changedStrmPaths []string
-		for _, v := range versions {
-			keepKeys[v.VariantKey] = true
-			targetURL := xc.BuildMovieURL(playbackBase, s.cfg.XCUser, s.cfg.XCPassword, v.StreamID, v.Container)
-			changed, vErr := s.database.SaveStreamVariant(&db.StreamVariant{
-				ItemID:             canonicalID,
-				ItemType:           "movie",
-				VariantKey:         v.VariantKey,
-				TargetURL:          targetURL,
-				Quality:            string(v.Quality),
-				StreamID:           strconv.Itoa(v.StreamID),
-				ContainerExtension: v.Container,
-			})
-			if vErr == nil && changed {
-				anyStreamChanged = true
-				changedStrmPaths = append(changedStrmPaths, filepath.Join(movieDir, MovieVariantFilename(grp.cleanTitle, grp.year, v.VariantKey, string(v.Quality))))
-			}
-		}
-		_ = s.database.DeleteMovieVariantsNotIn(canonicalID, keepKeys)
-
-		variantCountChanged := len(existingVariantsBefore) != len(versions)
-
-		if anyStreamChanged && !isNew && s.healer != nil {
-			for _, strmPath := range changedStrmPaths {
-				_ = s.healer.InvalidateItemInShard(ctx, "movie", effectiveShard, grp.tmdbID, grp.imdbID, grp.cleanTitle, folderName, 0, 0, strmPath)
-			}
-		}
-
-		if isNew || folderChanged || variantCountChanged || anyStreamChanged {
-			prio := models.PriorityBatch
-			if folderChanged {
-				prio = models.PriorityReconcile
-			}
-			_ = s.database.EnqueueTaskWithSortKeyAndShard("movie", canonicalID, "write_movie", prio, grp.sortKey, effectiveShard)
 		}
 	}
 
@@ -466,80 +521,122 @@ func (s *Syncer) stageSeries(ctx context.Context, seriesList []models.Series, ex
 
 	tvSharding := s.IsShardingEnabledFor("series")
 	var legacyTVFolders map[string]bool
-	var legacyTVLoaded bool
+	if tvSharding {
+		legacyTVFolders = readFolderSet(filepath.Join(s.cfg.OutputDir, models.LegacyTVDir))
+	}
 
-	for _, entry := range entries {
-		srs := entry.series
-		stagedCount++
-		seenIDs[srs.SeriesID] = true
+	type pendingSeriesPurge struct {
+		oldDir       string
+		oldFolder    string
+		folderName   string
+		supersededID int
+		seriesID     int
+	}
+	type pendingSeriesMod struct {
+		seriesID int
+		lastMod  int64
+	}
 
-		cleanTitle := sanitizer.CleanTitle(srs.Name)
-		folderName := sanitizer.BuildFolderName(cleanTitle, srs.Year, srs.TMDBID, srs.IMDBID)
+	for start := 0; start < len(entries); start += stageTxChunkSize {
+		end := start + stageTxChunkSize
+		if end > len(entries) {
+			end = len(entries)
+		}
+		var chunkSeen []int
+		chunkStaged := 0
+		var purges []pendingSeriesPurge
+		var pendingMods []pendingSeriesMod
 
-		candidateShard := ""
-		if tvSharding {
-			existingQuick, _ := s.database.GetSeriesState(srs.SeriesID)
-			if existingQuick == nil {
-				if !legacyTVLoaded {
-					legacyTVFolders = readFolderSet(filepath.Join(s.cfg.OutputDir, models.LegacyTVDir))
-					legacyTVLoaded = true
+		txErr := s.database.WithStageTx(func(tx *db.StageTx) error {
+			for _, entry := range entries[start:end] {
+				srs := entry.series
+				chunkStaged++
+				chunkSeen = append(chunkSeen, srs.SeriesID)
+
+				cleanTitle := sanitizer.CleanTitle(srs.Name)
+				folderName := sanitizer.BuildFolderName(cleanTitle, srs.Year, srs.TMDBID, srs.IMDBID)
+
+				candidateShard := ""
+				if tvSharding {
+					existingQuick, _ := tx.GetSeriesState(srs.SeriesID)
+					if existingQuick == nil && !folderExistsInSet(legacyTVFolders, folderName, cleanTitle, srs.Year) {
+						candidateShard = s.targetShardForItem("series", srs.SeriesID, srs.TMDBID, srs.IMDBID, cleanTitle, srs.Year)
+					}
 				}
-				if !folderExistsInSet(legacyTVFolders, folderName, cleanTitle, srs.Year) {
-					candidateShard = s.targetShardForItem("series", srs.SeriesID, srs.TMDBID, srs.IMDBID, cleanTitle, srs.Year)
+
+				existing, oldFolder, oldShard, effectiveShard, supersededID, isNew, err := tx.UpsertSeriesFromSyncDetailed(db.SeriesState{
+					SeriesID:     srs.SeriesID,
+					TMDBID:       srs.TMDBID,
+					IMDBID:       srs.IMDBID,
+					Title:        cleanTitle,
+					Year:         srs.Year,
+					FolderName:   folderName,
+					CategoryName: srs.CategoryName,
+					Rating:       srs.Rating,
+					LastModified: srs.LastModified,
+					Shard:        candidateShard,
+				}, now)
+				if err != nil {
+					log.Printf("[Stager] Error staging series %q (ID %d): %v", cleanTitle, srs.SeriesID, err)
+					continue
+				}
+
+				if supersededID > 0 && oldFolder != "" && oldFolder != folderName {
+					purges = append(purges, pendingSeriesPurge{
+						oldDir:       models.ItemFolderDir(s.cfg.OutputDir, "series", oldShard, oldFolder),
+						oldFolder:    oldFolder,
+						folderName:   folderName,
+						supersededID: supersededID,
+						seriesID:     srs.SeriesID,
+					})
+				}
+
+				folderChanged := oldFolder != "" && oldFolder != folderName
+
+				if isNew {
+					_ = tx.EnqueueTaskWithSortKeyAndShard("series", srs.SeriesID, "write_series_shell", models.PriorityBatch, entry.sortKey, effectiveShard)
+					continue
+				}
+
+				if existing != nil && existing.IsActivated {
+					hasNewerMod := srs.LastModified > existing.LastModified
+					inRecheckCooldown := existing.PendingRecheckAfter != nil && passStart.Before(*existing.PendingRecheckAfter)
+					recheckDue := existing.PendingRecheckAfter != nil && !passStart.Before(*existing.PendingRecheckAfter)
+					if (hasNewerMod && !inRecheckCooldown) || recheckDue {
+						if hasNewerMod {
+							pendingMods = append(pendingMods, pendingSeriesMod{seriesID: srs.SeriesID, lastMod: srs.LastModified})
+							log.Printf("[Stager] Active Series %q (ID %d) last_modified bumped (%d -> %d); queueing episode sync.",
+								cleanTitle, srs.SeriesID, existing.LastModified, srs.LastModified)
+						} else {
+							log.Printf("[Stager] Active Series %q (ID %d) 24h TTL recheck due; queueing episode sync.", cleanTitle, srs.SeriesID)
+						}
+						_ = tx.EnqueueTaskWithSortKeyAndShard("series", srs.SeriesID, "update_episodes", models.PriorityAiring, entry.sortKey, effectiveShard)
+					}
+					if folderChanged {
+						_ = tx.EnqueueTaskWithSortKeyAndShard("series", srs.SeriesID, "reconcile_series", models.PriorityReconcile, entry.sortKey, effectiveShard)
+					}
+				} else if folderChanged {
+					_ = tx.EnqueueTaskWithSortKeyAndShard("series", srs.SeriesID, "reconcile_series", models.PriorityReconcile, entry.sortKey, effectiveShard)
 				}
 			}
-		}
-
-		existing, oldFolder, oldShard, effectiveShard, supersededID, isNew, err := s.database.UpsertSeriesFromSyncDetailed(db.SeriesState{
-			SeriesID:     srs.SeriesID,
-			TMDBID:       srs.TMDBID,
-			IMDBID:       srs.IMDBID,
-			Title:        cleanTitle,
-			Year:         srs.Year,
-			FolderName:   folderName,
-			CategoryName: srs.CategoryName,
-			Rating:       srs.Rating,
-			LastModified: srs.LastModified,
-			Shard:        candidateShard,
-		}, now)
-		if err != nil {
-			log.Printf("[Stager] Error staging series %q (ID %d): %v", cleanTitle, srs.SeriesID, err)
+			return nil
+		})
+		if txErr != nil {
+			log.Printf("[Stager] Error committing series staging chunk [%d:%d]: %v", start, end, txErr)
 			continue
 		}
 
-		if supersededID > 0 && oldFolder != "" && oldFolder != folderName {
-			oldDir := models.ItemFolderDir(s.cfg.OutputDir, "series", oldShard, oldFolder)
-			if removed, rErr := safeRemoveUnderDir(s.cfg.OutputDir, oldDir); rErr == nil && removed {
-				log.Printf("[Stager] Fingerprint Healing: Purged superseded Series directory %q -> %q (ID %d -> %d)", oldFolder, folderName, supersededID, srs.SeriesID)
-			}
+		stagedCount += chunkStaged
+		for _, id := range chunkSeen {
+			seenIDs[id] = true
 		}
-
-		folderChanged := oldFolder != "" && oldFolder != folderName
-
-		if isNew {
-			_ = s.database.EnqueueTaskWithSortKeyAndShard("series", srs.SeriesID, "write_series_shell", models.PriorityBatch, entry.sortKey, effectiveShard)
-			continue
+		for _, pm := range pendingMods {
+			s.setPendingSeriesLastMod(pm.seriesID, pm.lastMod)
 		}
-
-		if existing != nil && existing.IsActivated {
-			hasNewerMod := srs.LastModified > existing.LastModified
-			inRecheckCooldown := existing.PendingRecheckAfter != nil && passStart.Before(*existing.PendingRecheckAfter)
-			recheckDue := existing.PendingRecheckAfter != nil && !passStart.Before(*existing.PendingRecheckAfter)
-			if (hasNewerMod && !inRecheckCooldown) || recheckDue {
-				if hasNewerMod {
-					s.setPendingSeriesLastMod(srs.SeriesID, srs.LastModified)
-					log.Printf("[Stager] Active Series %q (ID %d) last_modified bumped (%d -> %d); queueing episode sync.",
-						cleanTitle, srs.SeriesID, existing.LastModified, srs.LastModified)
-				} else {
-					log.Printf("[Stager] Active Series %q (ID %d) 24h TTL recheck due; queueing episode sync.", cleanTitle, srs.SeriesID)
-				}
-				_ = s.database.EnqueueTaskWithSortKeyAndShard("series", srs.SeriesID, "update_episodes", models.PriorityAiring, entry.sortKey, effectiveShard)
+		for _, p := range purges {
+			if removed, rErr := safeRemoveUnderDir(s.cfg.OutputDir, p.oldDir); rErr == nil && removed {
+				log.Printf("[Stager] Fingerprint Healing: Purged superseded Series directory %q -> %q (ID %d -> %d)", p.oldFolder, p.folderName, p.supersededID, p.seriesID)
 			}
-			if folderChanged {
-				_ = s.database.EnqueueTaskWithSortKeyAndShard("series", srs.SeriesID, "reconcile_series", models.PriorityReconcile, entry.sortKey, effectiveShard)
-			}
-		} else if folderChanged {
-			_ = s.database.EnqueueTaskWithSortKeyAndShard("series", srs.SeriesID, "reconcile_series", models.PriorityReconcile, entry.sortKey, effectiveShard)
 		}
 	}
 

@@ -31,15 +31,13 @@ type EpisodeTarget struct {
 	ContainerExtension string
 }
 
-// SaveStreamVariant inserts or updates a stream target mapping and reports whether
-// the backing stream (stream_id, container_extension, or target_url) changed from a prior value.
-func (d *DB) SaveStreamVariant(v *StreamVariant) (changed bool, err error) {
+func saveStreamVariantWith(q sqlExecer, v *StreamVariant) (changed bool, err error) {
 	if v.VariantKey == "" {
 		v.VariantKey = "base"
 	}
 
 	var prevURL, prevStreamID, prevExt string
-	lookupErr := d.conn.QueryRow(`
+	lookupErr := q.QueryRow(`
 		SELECT target_url, stream_id, container_extension
 		FROM stream_variants
 		WHERE item_id = ? AND item_type = ? AND season_num = ? AND episode_num = ? AND variant_key = ?`,
@@ -67,8 +65,19 @@ func (d *DB) SaveStreamVariant(v *StreamVariant) (changed bool, err error) {
 		container_extension = EXCLUDED.container_extension,
 		updated_at = EXCLUDED.updated_at;
 	`
-	_, err = d.conn.Exec(query, v.ItemID, v.ItemType, v.SeasonNum, v.EpisodeNum, v.VariantKey, v.TargetURL, v.Quality, v.StreamID, v.ContainerExtension, formatDBTime(time.Now()))
+	_, err = q.Exec(query, v.ItemID, v.ItemType, v.SeasonNum, v.EpisodeNum, v.VariantKey, v.TargetURL, v.Quality, v.StreamID, v.ContainerExtension, formatDBTime(time.Now()))
 	return changed, err
+}
+
+// SaveStreamVariant inserts or updates a stream target mapping and reports whether
+// the backing stream (stream_id, container_extension, or target_url) changed from a prior value.
+func (d *DB) SaveStreamVariant(v *StreamVariant) (changed bool, err error) {
+	return saveStreamVariantWith(d.conn, v)
+}
+
+// SaveStreamVariant inserts or updates a stream variant within the active StageTx.
+func (stx *StageTx) SaveStreamVariant(v *StreamVariant) (changed bool, err error) {
+	return saveStreamVariantWith(stx.tx, v)
 }
 
 // GetMovieTargetURL retrieves the target 302 stream URL for a movie and variant key ("base", "4k").
@@ -106,9 +115,8 @@ func (d *DB) GetMovieStreamVariant(movieID int, variantKey string) (*StreamVaria
 	return &v, nil
 }
 
-// GetMovieStreamVariants retrieves all stream variant mappings for a movie.
-func (d *DB) GetMovieStreamVariants(movieID int) ([]*StreamVariant, error) {
-	rows, err := d.conn.Query(
+func getMovieStreamVariantsWith(q sqlExecer, movieID int) ([]*StreamVariant, error) {
+	rows, err := q.Query(
 		`SELECT item_id, item_type, season_num, episode_num, variant_key, target_url, quality, stream_id, container_extension FROM stream_variants WHERE item_id = ? AND item_type = 'movie' ORDER BY id ASC`,
 		movieID,
 	)
@@ -128,20 +136,39 @@ func (d *DB) GetMovieStreamVariants(movieID int) ([]*StreamVariant, error) {
 	return variants, rows.Err()
 }
 
-// DeleteMovieVariantsNotIn prunes movie variants whose variant_key is no longer in keepKeys.
-func (d *DB) DeleteMovieVariantsNotIn(movieID int, keepKeys map[string]bool) error {
-	existing, err := d.GetMovieStreamVariants(movieID)
+// GetMovieStreamVariants retrieves all stream variant mappings for a movie.
+func (d *DB) GetMovieStreamVariants(movieID int) ([]*StreamVariant, error) {
+	return getMovieStreamVariantsWith(d.conn, movieID)
+}
+
+// GetMovieStreamVariants retrieves all stream variant mappings for a movie within the active StageTx.
+func (stx *StageTx) GetMovieStreamVariants(movieID int) ([]*StreamVariant, error) {
+	return getMovieStreamVariantsWith(stx.tx, movieID)
+}
+
+func deleteMovieVariantsNotInWith(q sqlExecer, movieID int, keepKeys map[string]bool) error {
+	existing, err := getMovieStreamVariantsWith(q, movieID)
 	if err != nil {
 		return err
 	}
 	for _, ev := range existing {
 		if !keepKeys[ev.VariantKey] {
-			if _, dErr := d.conn.Exec(`DELETE FROM stream_variants WHERE item_id = ? AND item_type = 'movie' AND variant_key = ?`, movieID, ev.VariantKey); dErr != nil {
+			if _, dErr := q.Exec(`DELETE FROM stream_variants WHERE item_id = ? AND item_type = 'movie' AND variant_key = ?`, movieID, ev.VariantKey); dErr != nil {
 				return dErr
 			}
 		}
 	}
 	return nil
+}
+
+// DeleteMovieVariantsNotIn prunes movie variants whose variant_key is no longer in keepKeys.
+func (d *DB) DeleteMovieVariantsNotIn(movieID int, keepKeys map[string]bool) error {
+	return deleteMovieVariantsNotInWith(d.conn, movieID, keepKeys)
+}
+
+// DeleteMovieVariantsNotIn prunes obsolete movie variants within the active StageTx.
+func (stx *StageTx) DeleteMovieVariantsNotIn(movieID int, keepKeys map[string]bool) error {
+	return deleteMovieVariantsNotInWith(stx.tx, movieID, keepKeys)
 }
 
 // GetSeriesEpisodeVariant retrieves a single series episode variant record.

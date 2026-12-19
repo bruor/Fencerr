@@ -72,6 +72,7 @@ func (d *DB) initAndMigrateSchema() error {
 		last_refreshed_at DATETIME,
 		activation_retry_after DATETIME,
 		pending_recheck_after DATETIME,
+		placeholder_verified_at DATETIME,
 		deleted_at DATETIME
 	);
 
@@ -129,6 +130,9 @@ func (d *DB) initAndMigrateSchema() error {
 		return err
 	}
 	if err := d.ensureShardingSchema(); err != nil {
+		return err
+	}
+	if err := d.ensurePlaceholderVerifiedSchema(); err != nil {
 		return err
 	}
 
@@ -210,6 +214,10 @@ func (d *DB) ensureShardingSchema() error {
 		return err
 	}
 	return d.ensureTableColumns("sync_queue", [][2]string{{"shard", textDef}})
+}
+
+func (d *DB) ensurePlaceholderVerifiedSchema() error {
+	return d.ensureTableColumns("series_state", [][2]string{{"placeholder_verified_at", "DATETIME"}})
 }
 
 func (d *DB) ensureTableColumns(table string, cols [][2]string) error {

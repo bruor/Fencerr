@@ -21,11 +21,22 @@ import (
 func (s *Syncer) reconcilerLoop(ctx context.Context) {
 	defer s.workerWg.Done()
 
+	if s.shouldWaitInitialStage() {
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.initialStageDone:
+		}
+	}
+
 	// Delay initial startup reconciliation briefly so proxy and queue workers start immediately.
 	select {
 	case <-ctx.Done():
 		return
 	case <-time.After(5 * time.Second):
+	}
+	if !s.waitForStagingIdle(ctx) {
+		return
 	}
 	_ = s.ReconcileDiskState(ctx)
 
@@ -365,6 +376,22 @@ func cleanActivatedSeriesStrayNFOs(seriesDir string, st *db.SeriesState) {
 	}
 }
 
+func (s *Syncer) waitForStagingIdle(ctx context.Context) bool {
+	if !s.IsStagingInProgress() {
+		return true
+	}
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
+	for s.IsStagingInProgress() {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-ticker.C:
+		}
+	}
+	return true
+}
+
 func (s *Syncer) reconcileActivatedEmbyPlaceholders(ctx context.Context, activated []*db.SeriesState) {
 	if s.embyClient == nil || !s.embyClient.IsConfigured() || len(activated) == 0 {
 		return
@@ -374,6 +401,9 @@ func (s *Syncer) reconcileActivatedEmbyPlaceholders(ctx context.Context, activat
 	for _, st := range activated {
 		if ctx.Err() != nil {
 			break
+		}
+		if st.PlaceholderVerifiedAt != nil {
+			continue
 		}
 		s.WaitForVIPActivations(ctx)
 		if s.IsSeriesVIPActivationInProgress(st.SeriesID) {
@@ -385,6 +415,12 @@ func (s *Syncer) reconcileActivatedEmbyPlaceholders(ctx context.Context, activat
 		}
 		checked++
 		refreshed, err := s.embyClient.RefreshStaleActivationPlaceholders(ctx, embySeriesID, false)
+		if err == nil && refreshed == 0 {
+			if s.database != nil {
+				_ = s.database.MarkSeriesPlaceholderVerified(st.SeriesID, time.Now())
+			}
+			continue
+		}
 		if err == nil && refreshed > 0 {
 			refreshedTotal += refreshed
 			log.Printf("[Reconciler] Refreshed stale S01E01 placeholder metadata in Emby for activated series %q (Emby ID: %s).", st.Title, embySeriesID)

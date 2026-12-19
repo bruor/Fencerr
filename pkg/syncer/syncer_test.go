@@ -3183,3 +3183,152 @@ func TestInlineActivationZeroNewFilesMulti4KReconcileAndSmallLibGuardrail(t *tes
 		t.Errorf("expected guardrail not to trip for <5 tracked movies")
 	}
 }
+
+func TestPlaceholderVerifiedChunkedStagingAndDeferredReconcile(t *testing.T) {
+	tempDir := t.TempDir()
+	database, err := db.Open(filepath.Join(tempDir, "fencerr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	// 1. ReconcileDiskState persists placeholder_verified_at only on healthy series (0 refreshes)
+	var staleLookups, healthyLookups atomic.Int32
+	tvRoot := filepath.Join(tempDir, "TV Shows")
+	mockEmby := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/Library/VirtualFolders":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"Name": "TV shows", "CollectionType": "tvshows", "ItemId": "70525",
+					"Locations":      []string{tvRoot},
+					"LibraryOptions": map[string]any{"EnableRealtimeMonitor": true},
+				},
+			})
+		case r.URL.Path == "/Items" && r.URL.Query().Get("AnyProviderIdEquals") == "tmdb.111":
+			staleLookups.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Items": []map[string]any{{"Id": "emby-s1", "Path": filepath.Join(tvRoot, "Stale Show (2022) [tmdbid=111]")}},
+			})
+		case r.URL.Path == "/Items" && r.URL.Query().Get("AnyProviderIdEquals") == "tmdb.222":
+			healthyLookups.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Items": []map[string]any{{"Id": "emby-s2", "Path": filepath.Join(tvRoot, "Healthy Show (2023) [tmdbid=222]")}},
+			})
+		case r.URL.Path == "/Shows/emby-s1/Episodes":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Items": []map[string]any{{"Id": "ep-s1-1", "ParentIndexNumber": 1, "IndexNumber": 1, "Name": "▶ Play Episode 1 to Load Full Series"}},
+			})
+		case r.URL.Path == "/Shows/emby-s2/Episodes":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Items": []map[string]any{{"Id": "ep-s2-1", "ParentIndexNumber": 1, "IndexNumber": 1, "Name": "Pilot", "Overview": "Real"}},
+			})
+		case strings.HasSuffix(r.URL.Path, "/Refresh"):
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"Items": []any{}})
+		}
+	}))
+	defer mockEmby.Close()
+
+	// 2. Mock XC returning 550 movies (> 500 chunk size)
+	mockXC := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Query().Get("action") {
+		case "get_vod_categories", "get_series_categories", "get_series":
+			_, _ = w.Write([]byte(`[]`))
+		case "get_vod_streams":
+			items := make([]map[string]any, 0, 550)
+			for i := 1; i <= 550; i++ {
+				items = append(items, map[string]any{
+					"stream_id":           i,
+					"name":                fmt.Sprintf("ChunkMovie %d (2024)", i),
+					"year":                2024,
+					"tmdb_id":             fmt.Sprintf("%d", 10000+i),
+					"container_extension": "mkv",
+				})
+			}
+			_ = json.NewEncoder(w).Encode(items)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockXC.Close()
+
+	now := time.Now()
+	for _, item := range []struct {
+		id     int
+		tmdb   string
+		title  string
+		year   int
+		folder string
+	}{
+		{1, "111", "Stale Show (2022)", 2022, "Stale Show (2022) [tmdbid=111]"},
+		{2, "222", "Healthy Show (2023)", 2023, "Healthy Show (2023) [tmdbid=222]"},
+	} {
+		_, _, _, _, _ = database.UpsertSeriesFromSync(db.SeriesState{
+			SeriesID: item.id, TMDBID: item.tmdb, Title: item.title, Year: item.year,
+			FolderName: item.folder, IsActivated: true,
+		}, now)
+		_ = database.SetSeriesActivated(item.id, item.tmdb, item.title)
+		sDir := filepath.Join(tvRoot, item.folder, "Season 01")
+		_ = os.MkdirAll(sDir, 0777)
+		_ = os.WriteFile(filepath.Join(sDir, "Ep - S01E01.strm"), []byte("http://fencerr:8080/play/series/tmdb:"+item.tmdb+"/1/1"), 0666)
+		_ = os.WriteFile(filepath.Join(sDir, "Ep - S01E02.strm"), []byte("http://fencerr:8080/play/series/tmdb:"+item.tmdb+"/1/2"), 0666)
+	}
+
+	cfg := &models.Config{
+		XCURL:      mockXC.URL,
+		XCUser:     "u",
+		XCPassword: "p",
+		OutputDir:  tempDir,
+		URL:        "http://fencerr:8080",
+		EmbyURL:    mockEmby.URL,
+		EmbyAPIKey: "key",
+	}
+	s := NewSyncer(cfg, xc.NewClient(cfg.XCURL, cfg.XCUser, cfg.XCPassword, true), database)
+	s.SetTestReconcileRefreshPace(0)
+	ctx := context.Background()
+	if err := s.EmbyClient().DiscoverLibraries(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.ReconcileDiskState(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReconcileDiskState(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if healthyLookups.Load() != 1 {
+		t.Fatalf("expected Healthy Show looked up once and skipped on 2nd reconcile, got %d", healthyLookups.Load())
+	}
+	if staleLookups.Load() != 2 {
+		t.Fatalf("expected Stale Show re-checked on 2nd reconcile, got %d", staleLookups.Load())
+	}
+
+	// Stage 550 movies across 2 chunks (500 + 50)
+	if err := s.StageCatalog(ctx); err != nil {
+		t.Fatalf("StageCatalog(550 movies) failed: %v", err)
+	}
+	if cnt, err := database.GetMovieCount(); err != nil || cnt != 550 {
+		t.Fatalf("GetMovieCount = %d, err=%v; want 550", cnt, err)
+	}
+
+	// DeferStartupReconcile blocks until SignalInitialStageComplete
+	s.DeferStartupReconcile()
+	if !s.shouldWaitInitialStage() {
+		t.Fatalf("expected shouldWaitInitialStage() == true")
+	}
+	select {
+	case <-s.initialStageDone:
+		t.Fatalf("initialStageDone must remain open before SignalInitialStageComplete")
+	default:
+	}
+	s.SignalInitialStageComplete()
+	select {
+	case <-s.initialStageDone:
+	default:
+		t.Fatalf("initialStageDone must be closed after SignalInitialStageComplete")
+	}
+}

@@ -18,6 +18,32 @@ type DB struct {
 	conn *sql.DB
 }
 
+type sqlExecer interface {
+	Exec(query string, args ...any) (sql.Result, error)
+	Query(query string, args ...any) (*sql.Rows, error)
+	QueryRow(query string, args ...any) *sql.Row
+}
+
+// StageTx exposes batched catalog-staging reads and writes executed inside one SQLite transaction.
+// Callers must NOT call methods directly on *DB inside WithStageTx because SQLite runs with SetMaxOpenConns(1).
+type StageTx struct {
+	db *DB
+	tx *sql.Tx
+}
+
+// WithStageTx runs fn inside a single SQLite transaction, committing when fn returns nil.
+func (d *DB) WithStageTx(fn func(*StageTx) error) error {
+	tx, err := d.conn.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := fn(&StageTx{db: d, tx: tx}); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // MigrateLegacyDBFile checks if targetPath ends with "fencerr.db" and does not yet exist,
 // and if a sibling "dp2strm.db" exists, checkpoints its WAL cleanly and renames it to targetPath.
 func MigrateLegacyDBFile(targetPath string) error {

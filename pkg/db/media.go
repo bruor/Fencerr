@@ -45,16 +45,17 @@ type SeriesState struct {
 	LastEpisodeCount     int
 	LastModified         int64
 	LastCheckedAt        *time.Time
-	LastRefreshedAt      *time.Time
-	ActivationRetryAfter *time.Time
-	PendingRecheckAfter  *time.Time
-	DeletedAt            *time.Time
-	Shard                string
-	LegacyPath           string
+	LastRefreshedAt       *time.Time
+	ActivationRetryAfter  *time.Time
+	PendingRecheckAfter   *time.Time
+	PlaceholderVerifiedAt *time.Time
+	DeletedAt             *time.Time
+	Shard                 string
+	LegacyPath            string
 }
 
 const movieSelectColumns = `movie_id, tmdb_id, imdb_id, title, year, folder_name, category_name, rating, added_at, is_activated, activated_at, last_checked_at, deleted_at, shard, legacy_path`
-const seriesSelectColumns = `series_id, tmdb_id, imdb_id, title, year, folder_name, category_name, rating, is_activated, activated_at, last_episode_count, last_modified, last_checked_at, last_refreshed_at, activation_retry_after, pending_recheck_after, deleted_at, shard, legacy_path`
+const seriesSelectColumns = `series_id, tmdb_id, imdb_id, title, year, folder_name, category_name, rating, is_activated, activated_at, last_episode_count, last_modified, last_checked_at, last_refreshed_at, activation_retry_after, pending_recheck_after, placeholder_verified_at, deleted_at, shard, legacy_path`
 
 func (d *DB) scanMovieRow(scanner interface{ Scan(...any) error }) (*MovieState, error) {
 	var m MovieState
@@ -84,12 +85,12 @@ func (d *DB) scanMovieRow(scanner interface{ Scan(...any) error }) (*MovieState,
 
 func (d *DB) scanSeriesRow(scanner interface{ Scan(...any) error }) (*SeriesState, error) {
 	var s SeriesState
-	var actAt, chkAt, refAt, retryAt, recheckAt, delAt sql.NullTime
+	var actAt, chkAt, refAt, retryAt, recheckAt, phVerifiedAt, delAt sql.NullTime
 	err := scanner.Scan(
 		&s.SeriesID, &s.TMDBID, &s.IMDBID, &s.Title, &s.Year, &s.FolderName,
 		&s.CategoryName, &s.Rating, &s.IsActivated, &actAt,
 		&s.LastEpisodeCount, &s.LastModified, &chkAt, &refAt,
-		&retryAt, &recheckAt, &delAt, &s.Shard, &s.LegacyPath,
+		&retryAt, &recheckAt, &phVerifiedAt, &delAt, &s.Shard, &s.LegacyPath,
 	)
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -112,6 +113,9 @@ func (d *DB) scanSeriesRow(scanner interface{ Scan(...any) error }) (*SeriesStat
 	if recheckAt.Valid {
 		s.PendingRecheckAfter = &recheckAt.Time
 	}
+	if phVerifiedAt.Valid {
+		s.PlaceholderVerifiedAt = &phVerifiedAt.Time
+	}
 	if delAt.Valid {
 		s.DeletedAt = &delAt.Time
 	}
@@ -120,8 +124,16 @@ func (d *DB) scanSeriesRow(scanner interface{ Scan(...any) error }) (*SeriesStat
 
 // --- Movie Queries ---
 
+func (d *DB) getMovieStateWith(q sqlExecer, movieID int) (*MovieState, error) {
+	return d.scanMovieRow(q.QueryRow(`SELECT `+movieSelectColumns+` FROM movie_state WHERE movie_id = ?`, movieID))
+}
+
 func (d *DB) GetMovieState(movieID int) (*MovieState, error) {
-	return d.scanMovieRow(d.conn.QueryRow(`SELECT `+movieSelectColumns+` FROM movie_state WHERE movie_id = ?`, movieID))
+	return d.getMovieStateWith(d.conn, movieID)
+}
+
+func (stx *StageTx) GetMovieState(movieID int) (*MovieState, error) {
+	return stx.db.getMovieStateWith(stx.tx, movieID)
 }
 
 func (d *DB) GetAllMovieStates() ([]*MovieState, error) {
@@ -198,12 +210,29 @@ func (d *DB) UpsertMovieFromSync(m MovieState, checkedAt time.Time) (oldFolder s
 // UpsertMovieFromSyncDetailed inserts or updates a movie and also returns the superseded/existing
 // shard and effective shard preserved on the winning row.
 func (d *DB) UpsertMovieFromSyncDetailed(m MovieState, checkedAt time.Time) (oldFolder, oldShard, effectiveShard string, supersededID int, folderChanged bool, err error) {
-	nowStr := formatDBTime(checkedAt)
 	tx, err := d.conn.Begin()
 	if err != nil {
 		return "", "", "", 0, false, err
 	}
 	defer tx.Rollback()
+
+	oldFolder, oldShard, effectiveShard, supersededID, folderChanged, err = upsertMovieFromSyncInTx(tx, m, checkedAt)
+	if err != nil {
+		return "", "", "", 0, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return "", "", "", 0, false, err
+	}
+	return oldFolder, oldShard, effectiveShard, supersededID, folderChanged, nil
+}
+
+// UpsertMovieFromSyncDetailed performs a movie upsert within the active StageTx.
+func (stx *StageTx) UpsertMovieFromSyncDetailed(m MovieState, checkedAt time.Time) (oldFolder, oldShard, effectiveShard string, supersededID int, folderChanged bool, err error) {
+	return upsertMovieFromSyncInTx(stx.tx, m, checkedAt)
+}
+
+func upsertMovieFromSyncInTx(tx *sql.Tx, m MovieState, checkedAt time.Time) (oldFolder, oldShard, effectiveShard string, supersededID int, folderChanged bool, err error) {
+	nowStr := formatDBTime(checkedAt)
 
 	// Find any existing row by ID first, else by TMDB / IMDB / (Title + Year).
 	var existingID int
@@ -355,10 +384,6 @@ func (d *DB) UpsertMovieFromSyncDetailed(m MovieState, checkedAt time.Time) (old
 		return "", "", "", 0, false, err
 	}
 
-	if err := tx.Commit(); err != nil {
-		return "", "", "", 0, false, err
-	}
-
 	folderChanged = existingFolder != "" && existingFolder != m.FolderName
 	return existingFolder, oldShard, effectiveShard, supersededID, folderChanged, nil
 }
@@ -459,8 +484,16 @@ func (d *DB) DeleteMovieWithCleanup(movieID int) error {
 
 // --- Series Queries ---
 
+func (d *DB) getSeriesStateWith(q sqlExecer, seriesID int) (*SeriesState, error) {
+	return d.scanSeriesRow(q.QueryRow(`SELECT `+seriesSelectColumns+` FROM series_state WHERE series_id = ?`, seriesID))
+}
+
 func (d *DB) GetSeriesState(seriesID int) (*SeriesState, error) {
-	return d.scanSeriesRow(d.conn.QueryRow(`SELECT `+seriesSelectColumns+` FROM series_state WHERE series_id = ?`, seriesID))
+	return d.getSeriesStateWith(d.conn, seriesID)
+}
+
+func (stx *StageTx) GetSeriesState(seriesID int) (*SeriesState, error) {
+	return stx.db.getSeriesStateWith(stx.tx, seriesID)
 }
 
 func (d *DB) GetAllSeriesStates() ([]*SeriesState, error) {
@@ -538,12 +571,29 @@ func (d *DB) UpsertSeriesFromSync(s SeriesState, checkedAt time.Time) (existing 
 // UpsertSeriesFromSyncDetailed inserts or updates series metadata and returns the prior/superseded
 // shard alongside the effective shard preserved on the winning row.
 func (d *DB) UpsertSeriesFromSyncDetailed(s SeriesState, checkedAt time.Time) (existing *SeriesState, oldFolder, oldShard, effectiveShard string, supersededID int, isNew bool, err error) {
-	nowStr := formatDBTime(checkedAt)
 	tx, err := d.conn.Begin()
 	if err != nil {
 		return nil, "", "", "", 0, false, err
 	}
 	defer tx.Rollback()
+
+	existing, oldFolder, oldShard, effectiveShard, supersededID, isNew, err = d.upsertSeriesFromSyncInTx(tx, s, checkedAt)
+	if err != nil {
+		return nil, "", "", "", 0, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, "", "", "", 0, false, err
+	}
+	return existing, oldFolder, oldShard, effectiveShard, supersededID, isNew, nil
+}
+
+// UpsertSeriesFromSyncDetailed performs a series upsert within the active StageTx.
+func (stx *StageTx) UpsertSeriesFromSyncDetailed(s SeriesState, checkedAt time.Time) (existing *SeriesState, oldFolder, oldShard, effectiveShard string, supersededID int, isNew bool, err error) {
+	return stx.db.upsertSeriesFromSyncInTx(stx.tx, s, checkedAt)
+}
+
+func (d *DB) upsertSeriesFromSyncInTx(tx *sql.Tx, s SeriesState, checkedAt time.Time) (existing *SeriesState, oldFolder, oldShard, effectiveShard string, supersededID int, isNew bool, err error) {
+	nowStr := formatDBTime(checkedAt)
 
 	curRow, err := d.scanSeriesRow(tx.QueryRow(`SELECT `+seriesSelectColumns+` FROM series_state WHERE series_id = ?`, s.SeriesID))
 	if err != nil {
@@ -594,6 +644,9 @@ func (d *DB) UpsertSeriesFromSyncDetailed(s SeriesState, checkedAt time.Time) (e
 			if existing.LegacyPath == "" {
 				existing.LegacyPath = sup.LegacyPath
 			}
+			if existing.PlaceholderVerifiedAt == nil && sup.PlaceholderVerifiedAt != nil {
+				existing.PlaceholderVerifiedAt = sup.PlaceholderVerifiedAt
+			}
 		}
 		_, _ = tx.Exec(`UPDATE OR IGNORE stream_variants SET item_id = ? WHERE item_type = 'series' AND item_id = ?`, s.SeriesID, supersededID)
 		_, _ = tx.Exec(`DELETE FROM stream_variants WHERE item_type = 'series' AND item_id = ?`, supersededID)
@@ -605,7 +658,7 @@ func (d *DB) UpsertSeriesFromSyncDetailed(s SeriesState, checkedAt time.Time) (e
 	var actAtParam any
 	var lastEpCount int
 	storedLastModified := s.LastModified
-	var lastRefParam, retryParam, recheckParam any
+	var lastRefParam, retryParam, recheckParam, phVerifiedParam any
 	insertShard := s.Shard
 	insertLegacy := s.LegacyPath
 
@@ -628,6 +681,9 @@ func (d *DB) UpsertSeriesFromSyncDetailed(s SeriesState, checkedAt time.Time) (e
 		if existing.PendingRecheckAfter != nil {
 			recheckParam = formatDBTime(*existing.PendingRecheckAfter)
 		}
+		if existing.PlaceholderVerifiedAt != nil {
+			phVerifiedParam = formatDBTime(*existing.PlaceholderVerifiedAt)
+		}
 		insertShard = existing.Shard
 		insertLegacy = existing.LegacyPath
 	}
@@ -637,9 +693,10 @@ func (d *DB) UpsertSeriesFromSyncDetailed(s SeriesState, checkedAt time.Time) (e
 		INSERT INTO series_state (
 			series_id, tmdb_id, imdb_id, title, year, folder_name, category_name, rating,
 			is_activated, activated_at, last_episode_count, last_modified, last_checked_at,
-			last_refreshed_at, activation_retry_after, pending_recheck_after, deleted_at, shard, legacy_path
+			last_refreshed_at, activation_retry_after, pending_recheck_after, placeholder_verified_at,
+			deleted_at, shard, legacy_path
 		)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
 		ON CONFLICT(series_id) DO UPDATE SET
 			tmdb_id = CASE WHEN EXCLUDED.tmdb_id != '' THEN EXCLUDED.tmdb_id ELSE series_state.tmdb_id END,
 			imdb_id = CASE WHEN EXCLUDED.imdb_id != '' THEN EXCLUDED.imdb_id ELSE series_state.imdb_id END,
@@ -657,13 +714,9 @@ func (d *DB) UpsertSeriesFromSyncDetailed(s SeriesState, checkedAt time.Time) (e
 			legacy_path = CASE WHEN series_state.legacy_path != '' THEN series_state.legacy_path ELSE EXCLUDED.legacy_path END;
 	`, s.SeriesID, s.TMDBID, s.IMDBID, s.Title, s.Year, s.FolderName, s.CategoryName, s.Rating,
 		isActivated, actAtParam, lastEpCount, storedLastModified, nowStr,
-		lastRefParam, retryParam, recheckParam, insertShard, insertLegacy,
+		lastRefParam, retryParam, recheckParam, phVerifiedParam, insertShard, insertLegacy,
 	)
 	if err != nil {
-		return nil, "", "", "", 0, false, err
-	}
-
-	if err := tx.Commit(); err != nil {
 		return nil, "", "", "", 0, false, err
 	}
 
@@ -680,7 +733,8 @@ func (d *DB) SetSeriesActivated(seriesID int, tmdbID, title string) error {
 			tmdb_id = CASE WHEN EXCLUDED.tmdb_id != '' THEN EXCLUDED.tmdb_id ELSE series_state.tmdb_id END,
 			title = CASE WHEN EXCLUDED.title != '' THEN EXCLUDED.title ELSE series_state.title END,
 			activated_at = COALESCE(series_state.activated_at, EXCLUDED.activated_at),
-			activation_retry_after = NULL;
+			activation_retry_after = NULL,
+			placeholder_verified_at = CASE WHEN series_state.is_activated = 1 THEN series_state.placeholder_verified_at ELSE NULL END;
 	`, seriesID, tmdbID, title, now, now)
 	return err
 }
@@ -692,9 +746,15 @@ func (d *DB) SetSeriesUnactivated(seriesID int, retryAfter *time.Time) error {
 	}
 	_, err := d.conn.Exec(`
 		UPDATE series_state
-		SET is_activated = 0, activated_at = NULL, last_episode_count = 0, activation_retry_after = ?
+		SET is_activated = 0, activated_at = NULL, last_episode_count = 0, activation_retry_after = ?, placeholder_verified_at = NULL
 		WHERE series_id = ?;
 	`, retryParam, seriesID)
+	return err
+}
+
+// MarkSeriesPlaceholderVerified records that Emby's S01E01 metadata was checked and confirmed free of placeholder residue.
+func (d *DB) MarkSeriesPlaceholderVerified(seriesID int, verifiedAt time.Time) error {
+	_, err := d.conn.Exec(`UPDATE series_state SET placeholder_verified_at = ? WHERE series_id = ?`, formatDBTime(verifiedAt), seriesID)
 	return err
 }
 
@@ -989,6 +1049,13 @@ func (d *DB) GetMovieCount() (int, error) {
 func (d *DB) GetSeriesCount() (int, error) {
 	var count int
 	err := d.conn.QueryRow(`SELECT COUNT(*) FROM series_state`).Scan(&count)
+	return count, err
+}
+
+// GetActivatedSeriesCount returns the total number of activated series rows via COUNT(*).
+func (d *DB) GetActivatedSeriesCount() (int, error) {
+	var count int
+	err := d.conn.QueryRow(`SELECT COUNT(*) FROM series_state WHERE is_activated = 1`).Scan(&count)
 	return count, err
 }
 

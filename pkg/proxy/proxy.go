@@ -213,15 +213,10 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	movies, _ := s.database.GetAllMovieStates()
-	series, _ := s.database.GetAllSeriesStates()
+	moviesTotal, _ := s.database.GetMovieCount()
+	seriesTotal, _ := s.database.GetSeriesCount()
+	activatedCount, _ := s.database.GetActivatedSeriesCount()
 	stats, _ := s.database.GetDetailedQueueStats()
-	activatedCount := 0
-	for _, st := range series {
-		if st.IsActivated {
-			activatedCount++
-		}
-	}
 
 	skimmarrConfigured := false
 	if s.cfg != nil && strings.TrimSpace(s.cfg.SkimmarrURL) != "" {
@@ -230,8 +225,8 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 
 	payload := map[string]any{
 		"status":              "ok",
-		"movies_total":        len(movies),
-		"series_total":        len(series),
+		"movies_total":        moviesTotal,
+		"series_total":        seriesTotal,
 		"series_activated":    activatedCount,
 		"skimmarr_configured": skimmarrConfigured,
 		"queue": map[string]any{

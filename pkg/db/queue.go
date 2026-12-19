@@ -18,8 +18,7 @@ func (d *DB) EnqueueTaskWithSortKey(itemType string, itemID int, action string, 
 	return d.EnqueueTaskWithSortKeyAndShard(itemType, itemID, action, priority, sortKey, "")
 }
 
-// EnqueueTaskWithSortKeyAndShard adds or updates a task in sync_queue with explicit sort_key and shard.
-func (d *DB) EnqueueTaskWithSortKeyAndShard(itemType string, itemID int, action string, priority int, sortKey int64, shard string) error {
+func enqueueTaskWith(q sqlExecer, itemType string, itemID int, action string, priority int, sortKey int64, shard string) error {
 	now := formatDBTime(time.Now())
 	query := `
 	INSERT INTO sync_queue (item_type, item_id, action, priority, sort_key, shard, status, attempts, created_at, updated_at)
@@ -31,8 +30,18 @@ func (d *DB) EnqueueTaskWithSortKeyAndShard(itemType string, itemID int, action 
 		status = CASE WHEN sync_queue.status IN ('completed', 'failed') THEN 'pending' ELSE sync_queue.status END,
 		updated_at = EXCLUDED.updated_at;
 	`
-	_, err := d.conn.Exec(query, itemType, itemID, action, priority, sortKey, shard, now, now)
+	_, err := q.Exec(query, itemType, itemID, action, priority, sortKey, shard, now, now)
 	return err
+}
+
+// EnqueueTaskWithSortKeyAndShard adds or updates a task in sync_queue with explicit sort_key and shard.
+func (d *DB) EnqueueTaskWithSortKeyAndShard(itemType string, itemID int, action string, priority int, sortKey int64, shard string) error {
+	return enqueueTaskWith(d.conn, itemType, itemID, action, priority, sortKey, shard)
+}
+
+// EnqueueTaskWithSortKeyAndShard adds or updates a queue task within the active StageTx.
+func (stx *StageTx) EnqueueTaskWithSortKeyAndShard(itemType string, itemID int, action string, priority int, sortKey int64, shard string) error {
+	return enqueueTaskWith(stx.tx, itemType, itemID, action, priority, sortKey, shard)
 }
 
 // PopNextTask atomically retrieves and marks in_progress the next pending task.

@@ -23,11 +23,14 @@ type Syncer struct {
 	healer     *emby.Healer
 	database   *db.DB
 
-	mu             sync.Mutex
-	circuitTripped bool
-	stagingActive  atomic.Bool
-	workerCancel   context.CancelFunc
-	workerWg       sync.WaitGroup
+	mu               sync.Mutex
+	circuitTripped   bool
+	stagingActive    atomic.Bool
+	workerCancel     context.CancelFunc
+	workerWg         sync.WaitGroup
+	waitInitialStage bool
+	initialStageDone chan struct{}
+	initialStageOnce sync.Once
 
 	// VIP activation lock
 	vip *vipGate
@@ -57,12 +60,13 @@ type Syncer struct {
 func NewSyncer(cfg *models.Config, source *xc.Client, database *db.DB) *Syncer {
 	embyClient := emby.NewClient(cfg)
 	s := &Syncer{
-		cfg:        cfg,
-		source:     source,
-		embyClient: embyClient,
-		database:   database,
-		vip:        newVIPGate(),
-		pendingMod: make(map[int]int64),
+		cfg:              cfg,
+		source:           source,
+		embyClient:       embyClient,
+		database:         database,
+		vip:              newVIPGate(),
+		pendingMod:       make(map[int]int64),
+		initialStageDone: make(chan struct{}),
 	}
 	var probeFn func(context.Context, string) (int, error)
 	if source != nil {
@@ -155,6 +159,29 @@ func (s *Syncer) IsSeriesVIPActivationInProgress(seriesID int) bool {
 // IsStagingInProgress returns true while StageCatalog is running.
 func (s *Syncer) IsStagingInProgress() bool {
 	return s.stagingActive.Load()
+}
+
+// DeferStartupReconcile causes reconcilerLoop to wait for SignalInitialStageComplete
+// before running the initial startup disk reconciliation audit.
+func (s *Syncer) DeferStartupReconcile() {
+	s.mu.Lock()
+	s.waitInitialStage = true
+	s.mu.Unlock()
+}
+
+// SignalInitialStageComplete unblocks a deferred startup reconciliation pass.
+func (s *Syncer) SignalInitialStageComplete() {
+	s.initialStageOnce.Do(func() {
+		if s.initialStageDone != nil {
+			close(s.initialStageDone)
+		}
+	})
+}
+
+func (s *Syncer) shouldWaitInitialStage() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.waitInitialStage
 }
 
 // CancelRunningEmbyScan cancels any active global Emby library scan.

@@ -161,6 +161,9 @@ func main() {
 	}
 	log.Printf("[Main] Daemon active. Timezone: %s", loc.String())
 
+	if !cfg.SkipStartupSync {
+		syncEngine.DeferStartupReconcile()
+	}
 	syncEngine.StartWorkers(ctx)
 	defer syncEngine.StopWorkers()
 
@@ -169,6 +172,7 @@ func main() {
 		if err := syncEngine.StageCatalog(ctx); err != nil {
 			log.Printf("[Main] Error during initial staging pass: %v", err)
 		}
+		syncEngine.SignalInitialStageComplete()
 	} else {
 		log.Println("[Main] SKIP_STARTUP_SYNC enabled. Skipping initial catalog staging pass.")
 	}

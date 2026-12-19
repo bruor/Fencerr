@@ -1141,3 +1141,74 @@ func TestDeduplicateTitleYearAndWALBusyGuard(t *testing.T) {
 		t.Fatalf("expected dp2strm.db-wal to remain intact: %v", err)
 	}
 }
+
+func TestStageTxCommitRollbackAndPlaceholderVerified(t *testing.T) {
+	dir := t.TempDir()
+	d, err := Open(filepath.Join(dir, "fencerr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	now := time.Now()
+	// 1. Rolled-back StageTx leaves no movie/variant/queue rows behind
+	sentinelErr := fmt.Errorf("abort chunk")
+	if err := d.WithStageTx(func(tx *StageTx) error {
+		if _, _, _, _, _, err := tx.UpsertMovieFromSyncDetailed(MovieState{
+			MovieID: 901, Title: "Rollback Movie", Year: 2024, IsActivated: true,
+		}, now); err != nil {
+			return err
+		}
+		if _, err := tx.SaveStreamVariant(&StreamVariant{
+			ItemID: 901, ItemType: "movie", VariantKey: "base", TargetURL: "http://xc/movie/u/p/901.mkv", StreamID: "901", ContainerExtension: "mkv",
+		}); err != nil {
+			return err
+		}
+		_ = tx.EnqueueTaskWithSortKeyAndShard("movie", 901, "write_movie", 10, 0, "")
+		return sentinelErr
+	}); err != sentinelErr {
+		t.Fatalf("expected sentinelErr, got %v", err)
+	}
+	if mv, _ := d.GetMovieState(901); mv != nil {
+		t.Fatalf("expected rolled-back movie 901 absent, got %+v", mv)
+	}
+
+	// 2. Committed StageTx persists series + queue + GetActivatedSeriesCount
+	if err := d.WithStageTx(func(tx *StageTx) error {
+		_, _, _, _, _, _, err := tx.UpsertSeriesFromSyncDetailed(SeriesState{SeriesID: 1, Title: "Act Show", Year: 2024}, now)
+		if err != nil {
+			return err
+		}
+		_, _, _, _, _, _, err = tx.UpsertSeriesFromSyncDetailed(SeriesState{SeriesID: 2, Title: "Unact Show", Year: 2024}, now)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SetSeriesActivated(1, "100", "Act Show"); err != nil {
+		t.Fatal(err)
+	}
+	actCount, err := d.GetActivatedSeriesCount()
+	if err != nil || actCount != 1 {
+		t.Fatalf("GetActivatedSeriesCount = %d, err=%v; want 1", actCount, err)
+	}
+
+	// 3. placeholder_verified_at persists across re-activation and clears on unactivation
+	verifiedAt := time.Now().UTC().Truncate(time.Second)
+	if err := d.MarkSeriesPlaceholderVerified(1, verifiedAt); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SetSeriesActivated(1, "100", "Act Show"); err != nil {
+		t.Fatal(err)
+	}
+	st, err := d.GetSeriesState(1)
+	if err != nil || st == nil || st.PlaceholderVerifiedAt == nil {
+		t.Fatalf("expected PlaceholderVerifiedAt preserved while already activated, got %+v err=%v", st, err)
+	}
+	if err := d.SetSeriesUnactivated(1, nil); err != nil {
+		t.Fatal(err)
+	}
+	stAfter, err := d.GetSeriesState(1)
+	if err != nil || stAfter == nil || stAfter.PlaceholderVerifiedAt != nil {
+		t.Fatalf("expected PlaceholderVerifiedAt cleared on unactivation, got %+v err=%v", stAfter, err)
+	}
+}
