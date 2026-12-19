@@ -78,14 +78,24 @@ func TestGenerateMovieProxyURL(t *testing.T) {
 		t.Errorf("GenerateMovieProxyURL numeric got %q; want %q", numURL, wantNum)
 	}
 
-	// URL missing port with custom port configured
-	cfgNoPort := &models.Config{
-		URL:  "http://dp2strm",
-		Port: 9199,
+	// Explicit URL is honored verbatim (never auto-appending container Port)
+	cases := []struct {
+		url  string
+		port int
+		want string
+	}{
+		{"http://dp2strm", 9199, "http://dp2strm/play/movie/tmdb:1739639/4k"},
+		{"https://fencerr.example.com", 8080, "https://fencerr.example.com/play/movie/tmdb:1739639/4k"},
+		{"http://fencerr.home.arpa/", 8080, "http://fencerr.home.arpa/play/movie/tmdb:1739639/4k"},
+		{"http://192.168.1.50:9199", 8080, "http://192.168.1.50:9199/play/movie/tmdb:1739639/4k"},
+		{"https://media.example.com/fencerr/", 8080, "https://media.example.com/fencerr/play/movie/tmdb:1739639/4k"},
+		{"", 9199, "http://localhost:9199/play/movie/tmdb:1739639/4k"},
 	}
-	fourKURLNormalized := GenerateMovieProxyURL(cfgNoPort, "tmdb:1739639", "4k")
-	if fourKURLNormalized != wantFourK {
-		t.Errorf("GenerateMovieProxyURL normalized 4k got %q; want %q", fourKURLNormalized, wantFourK)
+	for _, tc := range cases {
+		cfgCase := &models.Config{URL: tc.url, Port: tc.port}
+		if got := GenerateMovieProxyURL(cfgCase, "tmdb:1739639", "4k"); got != tc.want {
+			t.Errorf("GenerateMovieProxyURL(url=%q, port=%d) = %q; want %q", tc.url, tc.port, got, tc.want)
+		}
 	}
 }
 

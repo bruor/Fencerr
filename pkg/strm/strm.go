@@ -2,7 +2,6 @@ package strm
 
 import (
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -47,28 +46,12 @@ func BaseProxyURL(cfg *models.Config) string {
 	return getBaseProxyURL(cfg)
 }
 
-// getBaseProxyURL extracts and normalizes the base URL, appending cfg.Port if missing and non-standard.
+// getBaseProxyURL returns the normalized base URL verbatim when set, or http://localhost:<Port> when unset.
 func getBaseProxyURL(cfg *models.Config) string {
 	if cfg == nil {
-		return "http://localhost:8080"
+		return models.NormalizeProxyBaseURL("", 8080)
 	}
-	rawURL := strings.TrimRight(strings.TrimSpace(cfg.URL), "/")
-	if rawURL == "" {
-		if cfg.Port > 0 {
-			return fmt.Sprintf("http://localhost:%d", cfg.Port)
-		}
-		return "http://localhost:8080"
-	}
-
-	if parsed, err := url.Parse(rawURL); err == nil && parsed.Host != "" {
-		if parsed.Port() == "" && cfg.Port > 0 && cfg.Port != 80 && cfg.Port != 443 {
-			if !strings.Contains(parsed.Host, ":") {
-				parsed.Host = fmt.Sprintf("%s:%d", parsed.Host, cfg.Port)
-				return strings.TrimRight(parsed.String(), "/")
-			}
-		}
-	}
-	return rawURL
+	return models.NormalizeProxyBaseURL(cfg.URL, cfg.Port)
 }
 
 // GenerateMovieProxyURL builds the clean extensionless playback URL pointing to dp2strm playback handler.

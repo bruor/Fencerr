@@ -587,3 +587,105 @@ func TestShardedPlaybackEventPathsAndStatusCallback(t *testing.T) {
 		t.Fatalf("expected sharding telemetry in /status, got %+v", statusPayload["sharding"])
 	}
 }
+
+func TestProxySecurityHealthzLogsSeason2AndActivationPanic(t *testing.T) {
+	database, dir := openTestProxyDB(t)
+	now := time.Now()
+
+	// 1. Unknown numeric movie ID returns 404 (no signed XC redirect leak)
+	cfg := &models.Config{
+		XCURL:         "http://old-xc.example.com:8080",
+		XCPlaybackURL: "http://new-xc.example.com:9191",
+		XCUser:        "alice",
+		XCPassword:    "supersecret",
+		AdminToken:    "tok123",
+		OutputDir:     dir,
+	}
+	srv := NewServer(cfg, database, func(seriesID int) error {
+		panic("boom")
+	})
+	h := srv.Handler()
+
+	recUnknown := httptest.NewRecorder()
+	h.ServeHTTP(recUnknown, httptest.NewRequest(http.MethodGet, "/play/movie/999999", nil))
+	if recUnknown.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for uncatalogued numeric /play/movie/999999, got %d (loc=%q)", recUnknown.Code, recUnknown.Header().Get("Location"))
+	}
+	if strings.Contains(recUnknown.Header().Get("Location"), "supersecret") {
+		t.Fatalf("leaked XC credentials on uncatalogued movie redirect")
+	}
+
+	// 2. GET /sync and GET /stage rejected with 405 Method Not Allowed
+	for _, ep := range []string{"/sync", "/stage"} {
+		req := httptest.NewRequest(http.MethodGet, ep, nil)
+		req.Header.Set("X-Admin-Token", "tok123")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("GET %s expected 405, got %d", ep, rec.Code)
+		}
+	}
+
+	// 3. Season 2+ fallback resolves live XC_PLAYBACK_URL/XC_PASSWORD via resolveVariantURL
+	_, _, _, _, err := database.UpsertSeriesFromSync(db.SeriesState{
+		SeriesID: 9001, TMDBID: "9001", Title: "Season 2 Show", Year: 2024,
+		FolderName: "Season 2 Show (2024) [tmdbid=9001]", IsActivated: true,
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = database.SetSeriesActivated(9001, "9001", "Season 2 Show")
+	if _, err := database.SaveStreamVariant(&db.StreamVariant{
+		ItemID: 9001, ItemType: "series", SeasonNum: 2, EpisodeNum: 1,
+		VariantKey: "base", TargetURL: "http://old-xc.example.com:8080/series/old/old/7777.mp4",
+		StreamID: "7777", ContainerExtension: "mp4",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	recS2 := httptest.NewRecorder()
+	h.ServeHTTP(recS2, httptest.NewRequest(http.MethodGet, "/play/series/tmdb:9001/1/1", nil))
+	if recS2.Code != http.StatusFound {
+		t.Fatalf("Season 2+ fallback expected 302, got %d", recS2.Code)
+	}
+	wantS2 := "http://new-xc.example.com:9191/series/alice/supersecret/7777.mp4"
+	if got := recS2.Header().Get("Location"); got != wantS2 {
+		t.Fatalf("Season 2+ fallback Location = %q; want %q", got, wantS2)
+	}
+
+	// 4. Panic inside onActivation cleans up activeSeries instead of deadlocking waiters
+	if err := srv.waitForSeriesActivation(42); err == nil || !strings.Contains(err.Error(), "panic") {
+		t.Fatalf("expected panic error from waitForSeriesActivation, got %v", err)
+	}
+	if err := srv.waitForSeriesActivation(42); err == nil {
+		t.Fatalf("second waitForSeriesActivation should not hang or succeed after panic")
+	}
+
+	// 5. LogRingBuffer wraps cleanly without double newlines in /debug/logs
+	buf := NewLogRingBuffer(3)
+	_, _ = buf.Write([]byte("line1\n"))
+	_, _ = buf.Write([]byte("line2\n"))
+	_, _ = buf.Write([]byte("line3\n"))
+	_, _ = buf.Write([]byte("line4\n"))
+	gotLogs := buf.GetLogs()
+	if strings.Join(gotLogs, ",") != "line2,line3,line4" {
+		t.Fatalf("ring buffer wrap mismatch: got %v", gotLogs)
+	}
+	prevBuf := GlobalLogBuffer
+	GlobalLogBuffer = buf
+	defer func() { GlobalLogBuffer = prevBuf }()
+	reqLogs := httptest.NewRequest(http.MethodGet, "/debug/logs", nil)
+	reqLogs.Header.Set("X-Admin-Token", "tok123")
+	recLogs := httptest.NewRecorder()
+	h.ServeHTTP(recLogs, reqLogs)
+	if recLogs.Code != http.StatusOK || strings.Contains(recLogs.Body.String(), "\n\n") {
+		t.Fatalf("unexpected /debug/logs body (code=%d): %q", recLogs.Code, recLogs.Body.String())
+	}
+
+	// 6. /healthz returns 503 when database is closed
+	_ = database.Close()
+	recHealth := httptest.NewRecorder()
+	h.ServeHTTP(recHealth, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if recHealth.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 from /healthz on closed DB, got %d", recHealth.Code)
+	}
+}

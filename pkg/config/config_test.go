@@ -112,11 +112,25 @@ func TestSkimmarrPrehydrateDefaults(t *testing.T) {
 }
 
 func TestURLPortNormalizationAndDBPathResolution(t *testing.T) {
-	t.Setenv("URL", "http://fencerr/")
 	t.Setenv("PORT", "9199")
-	cfg := LoadConfig()
-	if cfg.URL != "http://fencerr:9199" {
-		t.Errorf("URL = %q; want %q", cfg.URL, "http://fencerr:9199")
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{"http://fencerr/", "http://fencerr"},
+		{"https://fencerr.example.com/", "https://fencerr.example.com"},
+		{"http://192.168.1.50:9199/", "http://192.168.1.50:9199"},
+		{"https://media.example.com/fencerr/", "https://media.example.com/fencerr"},
+	} {
+		t.Setenv("URL", tc.raw)
+		cfg := LoadConfig()
+		if cfg.URL != tc.want {
+			t.Errorf("LoadConfig(URL=%q, PORT=9199).URL = %q; want %q", tc.raw, cfg.URL, tc.want)
+		}
+	}
+	t.Setenv("URL", "")
+	if cfgDefault := LoadConfig(); cfgDefault.URL != "http://localhost:9199" {
+		t.Errorf("LoadConfig(URL='', PORT=9199).URL = %q; want http://localhost:9199", cfgDefault.URL)
 	}
 
 	t.Setenv("OUTPUT_DIR", t.TempDir())

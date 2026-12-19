@@ -3,7 +3,6 @@ package config
 import (
 	"fmt"
 	"log"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -292,15 +291,7 @@ func LoadConfig() *models.Config {
 	cfg.SkimmarrURL = strings.TrimRight(cfg.SkimmarrURL, "/")
 	cfg.EmbyURL = strings.TrimRight(cfg.EmbyURL, "/")
 
-	cfg.URL = strings.TrimRight(cfg.URL, "/")
-	if parsed, err := url.Parse(cfg.URL); err == nil && parsed.Host != "" {
-		if parsed.Port() == "" && cfg.Port != 80 && cfg.Port != 443 {
-			if !strings.Contains(parsed.Host, ":") {
-				parsed.Host = fmt.Sprintf("%s:%d", parsed.Host, cfg.Port)
-				cfg.URL = strings.TrimRight(parsed.String(), "/")
-			}
-		}
-	}
+	cfg.URL = models.NormalizeProxyBaseURL(cfg.URL, cfg.Port)
 
 	return cfg
 }

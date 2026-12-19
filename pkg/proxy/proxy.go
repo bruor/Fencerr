@@ -166,12 +166,20 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]string{"status": "unhealthy", "database": "disconnected"})
 		return
 	}
+	pingCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+	if err := s.database.PingContext(pingCtx); err != nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_ = json.NewEncoder(w).Encode(map[string]string{"status": "unhealthy", "database": "error"})
+		return
+	}
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok", "database": "connected"})
 }
 
 func (s *Server) handleSyncTrigger(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost && r.Method != http.MethodGet {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
@@ -287,7 +295,7 @@ func (s *Server) handleDebugLogs(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	for _, line := range lines {
-		_, _ = fmt.Fprintln(w, line)
+		_, _ = fmt.Fprintln(w, strings.TrimRight(line, "\r\n"))
 	}
 }
 
@@ -419,7 +427,7 @@ func (s *Server) format302Target(targetURL string, nextURLs []string, meta *skim
 	return b.String()
 }
 
-func (s *Server) waitForSeriesActivation(seriesID int) error {
+func (s *Server) waitForSeriesActivation(seriesID int) (err error) {
 	if s.onActivation == nil {
 		return nil
 	}
@@ -437,14 +445,21 @@ func (s *Server) waitForSeriesActivation(seriesID int) error {
 	s.activeSeries[seriesID] = flight
 	s.activeMu.Unlock()
 
-	err := s.onActivation(seriesID)
-	flight.err = err
-	flight.wg.Done()
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("series activation panic for ID %d: %v", seriesID, r)
+			flight.err = err
+			log.Printf("[Proxy] %v", err)
+		} else {
+			flight.err = err
+		}
+		flight.wg.Done()
+		s.activeMu.Lock()
+		delete(s.activeSeries, seriesID)
+		s.activeMu.Unlock()
+	}()
 
-	s.activeMu.Lock()
-	delete(s.activeSeries, seriesID)
-	s.activeMu.Unlock()
-
+	err = s.onActivation(seriesID)
 	return err
 }
 
@@ -529,7 +544,7 @@ func (s *Server) handleMoviePlay(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if targetURL == "" && s.cfg != nil && s.cfg.GetPlaybackBaseURL() != "" && s.cfg.XCUser != "" && s.cfg.XCPassword != "" {
+	if targetURL == "" && mst != nil && s.cfg != nil && s.cfg.GetPlaybackBaseURL() != "" && s.cfg.XCUser != "" && s.cfg.XCPassword != "" {
 		targetURL = xc.BuildMovieURL(s.cfg.GetPlaybackBaseURL(), s.cfg.XCUser, s.cfg.XCPassword, movieID, containerExt)
 	}
 	if targetURL == "" {
@@ -664,16 +679,17 @@ func (s *Server) handleSeriesPlay(w http.ResponseWriter, r *http.Request) {
 	}
 	if targetURL == "" {
 		// Fallback for Season 01 E01 placeholders pointing at shows whose episodes begin in Season 2+
-		if firstURL, _ := s.database.GetFirstAvailableSeriesTargetURL(seriesID, effKey); firstURL != "" {
-			if strings.Contains(firstURL, "/proxy/vod/") && s.onActivation != nil {
+		if firstSV, _ := s.database.GetFirstAvailableSeriesVariant(seriesID, effKey); firstSV != nil {
+			resolved := s.resolveVariantURL("series", firstSV.StreamID, firstSV.ContainerExtension, firstSV.TargetURL)
+			if resolved == "" && strings.Contains(firstSV.TargetURL, "/proxy/vod/") && s.onActivation != nil {
 				if actErr := s.waitForSeriesActivation(seriesID); actErr == nil {
 					st, _ = s.database.GetSeriesState(seriesID)
-					if refreshedFirst, _ := s.database.GetFirstAvailableSeriesTargetURL(seriesID, effKey); !strings.Contains(refreshedFirst, "/proxy/vod/") {
-						targetURL = refreshedFirst
+					if refreshedSV, _ := s.database.GetFirstAvailableSeriesVariant(seriesID, effKey); refreshedSV != nil {
+						targetURL = s.resolveVariantURL("series", refreshedSV.StreamID, refreshedSV.ContainerExtension, refreshedSV.TargetURL)
 					}
 				}
-			} else if !strings.Contains(firstURL, "/proxy/vod/") {
-				targetURL = firstURL
+			} else if resolved != "" {
+				targetURL = resolved
 			}
 		}
 	}

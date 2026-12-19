@@ -1,6 +1,7 @@
 package models
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -79,6 +80,21 @@ type Config struct {
 func (c *Config) IsAdultContentDisabled() bool {
 	v := strings.ToLower(strings.TrimSpace(c.AdultContent))
 	return v != "enabled" && v != "true" && v != "1"
+}
+
+// NormalizeProxyBaseURL honors any explicitly configured URL verbatim (trimming only whitespace
+// and trailing "/"), supporting direct ports, HTTP port-80 proxies, HTTPS port-443 proxies, and
+// subpath proxies without ever appending container PORT. When rawURL is empty, it falls back to
+// http://localhost:<port> (defaulting to 8080).
+func NormalizeProxyBaseURL(rawURL string, port int) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(rawURL), "/")
+	if trimmed != "" {
+		return trimmed
+	}
+	if port > 0 {
+		return fmt.Sprintf("http://localhost:%d", port)
+	}
+	return "http://localhost:8080"
 }
 
 // GetPlaybackBaseURL returns XCPlaybackURL if set, otherwise falls back to XCURL.

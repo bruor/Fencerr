@@ -179,20 +179,32 @@ func (d *DB) GetSeriesTargetURL(seriesID, seasonNum, episodeNum int, variantKey 
 	return targetURL, err
 }
 
-// GetFirstAvailableSeriesTargetURL retrieves the earliest available episode stream URL for a series (e.g. Season 2+ shows).
-func (d *DB) GetFirstAvailableSeriesTargetURL(seriesID int, variantKey string) (string, error) {
+// GetFirstAvailableSeriesVariant retrieves the earliest available episode stream variant for a series (e.g. Season 2+ shows).
+func (d *DB) GetFirstAvailableSeriesVariant(seriesID int, variantKey string) (*StreamVariant, error) {
 	if variantKey == "" {
 		variantKey = "base"
 	}
-	var targetURL string
+	var v StreamVariant
 	err := d.conn.QueryRow(
-		`SELECT target_url FROM stream_variants WHERE item_id = ? AND item_type = 'series' AND variant_key = ? ORDER BY season_num ASC, episode_num ASC LIMIT 1`,
+		`SELECT item_id, item_type, season_num, episode_num, variant_key, target_url, quality, stream_id, container_extension FROM stream_variants WHERE item_id = ? AND item_type = 'series' AND variant_key = ? ORDER BY season_num ASC, episode_num ASC LIMIT 1`,
 		seriesID, variantKey,
-	).Scan(&targetURL)
+	).Scan(&v.ItemID, &v.ItemType, &v.SeasonNum, &v.EpisodeNum, &v.VariantKey, &v.TargetURL, &v.Quality, &v.StreamID, &v.ContainerExtension)
 	if err == sql.ErrNoRows {
-		return "", nil
+		return nil, nil
 	}
-	return targetURL, err
+	if err != nil {
+		return nil, err
+	}
+	return &v, nil
+}
+
+// GetFirstAvailableSeriesTargetURL retrieves the earliest available episode stream URL for a series (e.g. Season 2+ shows).
+func (d *DB) GetFirstAvailableSeriesTargetURL(seriesID int, variantKey string) (string, error) {
+	v, err := d.GetFirstAvailableSeriesVariant(seriesID, variantKey)
+	if err != nil || v == nil {
+		return "", err
+	}
+	return v.TargetURL, nil
 }
 
 // GetSeriesEpisodeVariants retrieves all episode variants stored for a series.

@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"log"
@@ -92,6 +93,14 @@ func Open(dbPath string) (*DB, error) {
 	}
 
 	return d, nil
+}
+
+// PingContext verifies that the underlying SQLite connection is reachable.
+func (d *DB) PingContext(ctx context.Context) error {
+	if d == nil || d.conn == nil {
+		return fmt.Errorf("database closed")
+	}
+	return d.conn.PingContext(ctx)
 }
 
 // Close closes the underlying SQLite database connection.

@@ -179,10 +179,10 @@ func (d *DB) GetMovieIDByIdentifier(identifier string) (int, string, error) {
 		var movieID int
 		var foundTMDB string
 		err := d.conn.QueryRow(`SELECT movie_id, tmdb_id FROM movie_state WHERE movie_id = ? LIMIT 1`, numID).Scan(&movieID, &foundTMDB)
-		if err == nil {
-			return movieID, foundTMDB, nil
+		if err == sql.ErrNoRows {
+			return 0, "", nil
 		}
-		return numID, "", nil
+		return movieID, foundTMDB, err
 	}
 
 	return 0, "", fmt.Errorf("unrecognized movie identifier format: %s", identifier)
@@ -518,10 +518,10 @@ func (d *DB) GetSeriesIDByIdentifier(identifier string) (int, string, error) {
 		var seriesID int
 		var foundTMDB string
 		err := d.conn.QueryRow(`SELECT series_id, tmdb_id FROM series_state WHERE series_id = ? LIMIT 1`, numID).Scan(&seriesID, &foundTMDB)
-		if err == nil {
-			return seriesID, foundTMDB, nil
+		if err == sql.ErrNoRows {
+			return 0, "", nil
 		}
-		return numID, "", nil
+		return seriesID, foundTMDB, err
 	}
 
 	return 0, "", fmt.Errorf("unrecognized series identifier format: %s", identifier)
