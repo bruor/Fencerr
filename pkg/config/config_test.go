@@ -298,14 +298,18 @@ func TestShardingConfigParsing(t *testing.T) {
 	if cfg.ShardCount != -1 {
 		t.Errorf("default ShardCount = %d; want -1 (auto)", cfg.ShardCount)
 	}
+	if cfg.ShardCountExplicit {
+		t.Errorf("default ShardCountExplicit = true; want false")
+	}
 	if cfg.ShardMigrateWindow != "02:00-05:00" {
 		t.Errorf("default ShardMigrateWindow = %q; want 02:00-05:00", cfg.ShardMigrateWindow)
 	}
 
 	for _, off := range []string{"0", "off", "NONE", "disabled"} {
 		t.Setenv("SHARD_COUNT", off)
-		if got := LoadConfig().ShardCount; got != 0 {
-			t.Errorf("SHARD_COUNT=%q = %d; want 0", off, got)
+		loaded := LoadConfig()
+		if loaded.ShardCount != 0 || !loaded.ShardCountExplicit {
+			t.Errorf("SHARD_COUNT=%q = (%d, explicit=%v); want (0, true)", off, loaded.ShardCount, loaded.ShardCountExplicit)
 		}
 	}
 

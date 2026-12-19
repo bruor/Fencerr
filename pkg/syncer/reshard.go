@@ -110,7 +110,7 @@ func (s *Syncer) InitializeSharding(ctx context.Context) {
 	case cfgShardCount == models.ShardCountDisabled:
 		resolvedCount = 0
 		modeLabel = "disabled"
-		if os.Getenv("SHARD_COUNT") != "" {
+		if s.cfg != nil && s.cfg.ShardCountExplicit {
 			log.Println("[Shard] Library sharding disabled via SHARD_COUNT=0.")
 		}
 	case cfgShardCount == models.ShardCountAuto:
@@ -352,17 +352,7 @@ func folderExistsInRoot(rootDir, canonicalFolder, currentFolder, cleanTitle stri
 	if rootDir == "" {
 		return false
 	}
-	if canonicalFolder != "" {
-		if _, err := os.Stat(filepath.Join(rootDir, canonicalFolder)); err == nil {
-			return true
-		}
-	}
-	if currentFolder != "" && currentFolder != canonicalFolder {
-		if _, err := os.Stat(filepath.Join(rootDir, currentFolder)); err == nil {
-			return true
-		}
-	}
-	for _, cand := range sanitizer.GetLegacyFolderCandidates(cleanTitle, year) {
+	for _, cand := range sanitizer.CandidateFolderNames(canonicalFolder, currentFolder, cleanTitle, year) {
 		if _, err := os.Stat(filepath.Join(rootDir, cand)); err == nil {
 			return true
 		}
@@ -783,19 +773,7 @@ func (s *Syncer) runSeriesReshardCopyBatch(ctx context.Context) bool {
 
 func resolveExistingItemDir(outputDir, itemType, shard, storedFolder, canonicalFolder, cleanTitle string, year int) (fullDir, matchedName string) {
 	rootDir := models.ItemRootDir(outputDir, itemType, shard)
-	candidates := make([]string, 0, 4)
-	if canonicalFolder != "" {
-		candidates = append(candidates, canonicalFolder)
-	}
-	if storedFolder != "" && storedFolder != canonicalFolder {
-		candidates = append(candidates, storedFolder)
-	}
-	candidates = append(candidates, sanitizer.GetLegacyFolderCandidates(cleanTitle, year)...)
-
-	for _, name := range candidates {
-		if name == "" {
-			continue
-		}
+	for _, name := range sanitizer.CandidateFolderNames(canonicalFolder, storedFolder, cleanTitle, year) {
 		p := filepath.Join(rootDir, name)
 		if info, err := os.Stat(p); err == nil && info.IsDir() && dirHasAnySTRM(p) {
 			return p, name

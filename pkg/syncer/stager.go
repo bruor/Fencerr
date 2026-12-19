@@ -718,16 +718,5 @@ func (s *Syncer) purgeAdultSeries(seriesID int) {
 }
 
 func folderExistsInSet(folders map[string]bool, canonicalFolder, cleanTitle string, year int) bool {
-	if len(folders) == 0 {
-		return false
-	}
-	if canonicalFolder != "" && folders[canonicalFolder] {
-		return true
-	}
-	for _, cand := range sanitizer.GetLegacyFolderCandidates(cleanTitle, year) {
-		if folders[cand] {
-			return true
-		}
-	}
-	return false
+	return sanitizer.FolderExistsInSet(folders, canonicalFolder, "", cleanTitle, year)
 }

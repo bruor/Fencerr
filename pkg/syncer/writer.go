@@ -51,13 +51,13 @@ func safeRemoveUnderDir(baseDir, targetPath string) (bool, error) {
 // migrating any non-ID legacy folders or stale currentFolder cleanly without leaving duplicates.
 func ensureCanonicalFolder(rootDir, canonicalFolder, currentFolder, title string, year int) (finalDir string, migrated bool) {
 	canonicalDir := filepath.Join(rootDir, canonicalFolder)
-	candidates := sanitizer.GetLegacyFolderCandidates(title, year)
-	if currentFolder != "" && currentFolder != canonicalFolder {
-		candidates = append(candidates, currentFolder)
-	}
+	candidates := sanitizer.CandidateFolderNames("", currentFolder, title, year)
 
 	if _, err := os.Stat(canonicalDir); err == nil {
 		for _, cand := range candidates {
+			if cand == canonicalFolder {
+				continue
+			}
 			candDir := filepath.Join(rootDir, cand)
 			if candDir != canonicalDir {
 				if removed, rErr := safeRemoveUnderDir(rootDir, candDir); rErr == nil && removed {
@@ -69,6 +69,9 @@ func ensureCanonicalFolder(rootDir, canonicalFolder, currentFolder, title string
 	}
 
 	for _, cand := range candidates {
+		if cand == canonicalFolder {
+			continue
+		}
 		candDir := filepath.Join(rootDir, cand)
 		if candDir != canonicalDir {
 			if _, sErr := os.Stat(candDir); sErr == nil {
@@ -90,31 +93,7 @@ func ensureCanonicalFolder(rootDir, canonicalFolder, currentFolder, title string
 
 // MovieVariantFilename computes the canonical Emby multi-version .strm filename for a movie variant.
 func MovieVariantFilename(title string, year int, variantKey, quality string) string {
-	bare := sanitizer.StripYearFromTitle(title, year)
-	safeBase := sanitizer.SanitizeFileName(bare)
-	if safeBase == "" {
-		safeBase = sanitizer.SanitizeFileName(title)
-	}
-	yearStr := ""
-	if year > 0 {
-		yearStr = fmt.Sprintf(" (%d)", year)
-	}
-
-	suffix := ""
-	switch {
-	case variantKey == "" || variantKey == "base":
-		suffix = ""
-	case variantKey == "4k" || strings.EqualFold(quality, "4K") && !strings.Contains(variantKey, "-"):
-		suffix = " - 4K"
-	case strings.HasPrefix(variantKey, "4k-"):
-		suffix = fmt.Sprintf(" - 4K (%s)", strings.TrimPrefix(variantKey, "4k-"))
-	case strings.HasPrefix(variantKey, "version"):
-		suffix = fmt.Sprintf(" - Version %s", strings.TrimPrefix(variantKey, "version"))
-	default:
-		suffix = fmt.Sprintf(" - %s", sanitizer.SanitizeFileName(variantKey))
-	}
-
-	return fmt.Sprintf("%s%s%s.strm", safeBase, yearStr, suffix)
+	return sanitizer.BuildMovieVariantFilename(title, year, variantKey, quality)
 }
 
 // WriteMovieFilesDetailed writes base and multi-version .strm files for a movie, prunes

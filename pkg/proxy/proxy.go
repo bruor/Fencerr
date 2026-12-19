@@ -594,7 +594,7 @@ func (s *Server) handleMoviePlay(w http.ResponseWriter, r *http.Request) {
 			ev.Shard = mst.Shard
 			if mst.FolderName != "" && s.cfg != nil && s.cfg.OutputDir != "" {
 				cleanTitle := sanitizer.CleanTitle(mst.Title)
-				ev.STRMPath = filepath.Join(models.ItemFolderDir(s.cfg.OutputDir, "movie", mst.Shard, mst.FolderName), movieVariantFilename(cleanTitle, mst.Year, effKey, quality))
+				ev.STRMPath = filepath.Join(models.ItemFolderDir(s.cfg.OutputDir, "movie", mst.Shard, mst.FolderName), sanitizer.BuildMovieVariantFilename(cleanTitle, mst.Year, effKey, quality))
 			}
 		}
 		go s.onPlaybackStarted(ev)
@@ -775,32 +775,4 @@ func (s *Server) handleSeriesPlay(w http.ResponseWriter, r *http.Request) {
 		}
 		go s.onPlaybackStarted(ev)
 	}
-}
-
-func movieVariantFilename(title string, year int, variantKey, quality string) string {
-	bare := sanitizer.StripYearFromTitle(title, year)
-	safeBase := sanitizer.SanitizeFileName(bare)
-	if safeBase == "" {
-		safeBase = sanitizer.SanitizeFileName(title)
-	}
-	yearStr := ""
-	if year > 0 {
-		yearStr = fmt.Sprintf(" (%d)", year)
-	}
-
-	suffix := ""
-	switch {
-	case variantKey == "" || variantKey == "base":
-		suffix = ""
-	case variantKey == "4k" || strings.EqualFold(quality, "4K") && !strings.Contains(variantKey, "-"):
-		suffix = " - 4K"
-	case strings.HasPrefix(variantKey, "4k-"):
-		suffix = fmt.Sprintf(" - 4K (%s)", strings.TrimPrefix(variantKey, "4k-"))
-	case strings.HasPrefix(variantKey, "version"):
-		suffix = fmt.Sprintf(" - Version %s", strings.TrimPrefix(variantKey, "version"))
-	default:
-		suffix = fmt.Sprintf(" - %s", sanitizer.SanitizeFileName(variantKey))
-	}
-
-	return fmt.Sprintf("%s%s%s.strm", safeBase, yearStr, suffix)
 }

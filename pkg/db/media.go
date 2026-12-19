@@ -1474,18 +1474,7 @@ func hasFolderInSet(folders map[string]bool, currentFolder, title string, year i
 	if len(folders) == 0 {
 		return false
 	}
-	if currentFolder != "" && folders[currentFolder] {
-		return true
-	}
 	cleanTitle := sanitizer.CleanTitle(title)
 	canonical := sanitizer.BuildFolderName(cleanTitle, year, tmdbID, imdbID)
-	if canonical != "" && folders[canonical] {
-		return true
-	}
-	for _, cand := range sanitizer.GetLegacyFolderCandidates(cleanTitle, year) {
-		if folders[cand] {
-			return true
-		}
-	}
-	return false
+	return sanitizer.FolderExistsInSet(folders, canonical, currentFolder, cleanTitle, year)
 }

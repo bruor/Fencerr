@@ -200,3 +200,35 @@ func TestSanitizeFileNameAndBuildFolderName_TraversalAndLength(t *testing.T) {
 		t.Errorf("BuildFolderName('..', 2024, '123') = %q; want 'Unknown (2024) [tmdbid=123]'", got)
 	}
 }
+
+func TestBuildMovieVariantFilenameAndFolderCandidates(t *testing.T) {
+	cases := []struct {
+		title, key, quality, want string
+		year                      int
+	}{
+		{"Dune", "base", "Base", "Dune (2021).strm", 2021},
+		{"Dune (2021)", "", "", "Dune (2021).strm", 2021},
+		{"Dune", "4k", "4K", "Dune (2021) - 4K.strm", 2021},
+		{"Dune", "4k-2", "4K", "Dune (2021) - 4K (2).strm", 2021},
+		{"Dune", "version2", "Base", "Dune (2021) - Version 2.strm", 2021},
+		{"Dune", "hdr", "Base", "Dune (2021) - hdr.strm", 2021},
+		{"Dark Beauty", "4k", "4K", "Dark Beauty - 4K.strm", 0},
+	}
+	for _, tc := range cases {
+		if got := BuildMovieVariantFilename(tc.title, tc.year, tc.key, tc.quality); got != tc.want {
+			t.Errorf("BuildMovieVariantFilename(%q, %d, %q, %q) = %q; want %q", tc.title, tc.year, tc.key, tc.quality, got, tc.want)
+		}
+	}
+
+	cands := CandidateFolderNames("Avatar (2009) [tmdbid=19995]", "Avatar (2009)", "Avatar (2009)", 2009)
+	if len(cands) != 3 || cands[0] != "Avatar (2009) [tmdbid=19995]" || cands[1] != "Avatar (2009)" || cands[2] != "Avatar" {
+		t.Fatalf("unexpected CandidateFolderNames: %v", cands)
+	}
+	set := map[string]bool{"Avatar": true}
+	if !FolderExistsInSet(set, "Avatar (2009) [tmdbid=19995]", "", "Avatar (2009)", 2009) {
+		t.Errorf("expected FolderExistsInSet to match legacy bare folder")
+	}
+	if FolderExistsInSet(set, "Other (2020) [tmdbid=1]", "", "Other", 2020) {
+		t.Errorf("expected FolderExistsInSet to return false for unrelated item")
+	}
+}

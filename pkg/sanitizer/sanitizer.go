@@ -163,15 +163,68 @@ func GetLegacyFolderCandidates(rawTitle string, year int) []string {
 // BuildMovieFilename returns the canonical base .strm filename for a movie:
 // e.g. "Avatar (2009).strm" or "Dark Beauty.strm" (if year is 0).
 func BuildMovieFilename(cleanTitle string, year int) string {
-	bare := StripYearFromTitle(cleanTitle, year)
-	safeBare := SanitizeFileName(bare)
-	if safeBare == "" {
-		safeBare = SanitizeFileName(cleanTitle)
+	return BuildMovieVariantFilename(cleanTitle, year, "base", "")
+}
+
+// BuildMovieVariantFilename computes the canonical Emby multi-version .strm filename for a movie variant.
+func BuildMovieVariantFilename(title string, year int, variantKey, quality string) string {
+	bare := StripYearFromTitle(title, year)
+	safeBase := SanitizeFileName(bare)
+	if safeBase == "" {
+		safeBase = SanitizeFileName(title)
 	}
+	yearStr := ""
 	if year > 0 {
-		return fmt.Sprintf("%s (%d).strm", safeBare, year)
+		yearStr = fmt.Sprintf(" (%d)", year)
 	}
-	return fmt.Sprintf("%s.strm", safeBare)
+
+	suffix := ""
+	switch {
+	case variantKey == "" || variantKey == "base":
+		suffix = ""
+	case variantKey == "4k" || strings.EqualFold(quality, "4K") && !strings.Contains(variantKey, "-"):
+		suffix = " - 4K"
+	case strings.HasPrefix(variantKey, "4k-"):
+		suffix = fmt.Sprintf(" - 4K (%s)", strings.TrimPrefix(variantKey, "4k-"))
+	case strings.HasPrefix(variantKey, "version"):
+		suffix = fmt.Sprintf(" - Version %s", strings.TrimPrefix(variantKey, "version"))
+	default:
+		suffix = fmt.Sprintf(" - %s", SanitizeFileName(variantKey))
+	}
+
+	return fmt.Sprintf("%s%s%s.strm", safeBase, yearStr, suffix)
+}
+
+// CandidateFolderNames returns deduplicated non-empty folder names to check on disk,
+// ordered from canonicalFolder, currentFolder, then legacy title/year candidates.
+func CandidateFolderNames(canonicalFolder, currentFolder, cleanTitle string, year int) []string {
+	seen := make(map[string]bool, 5)
+	out := make([]string, 0, 5)
+	add := func(name string) {
+		if name != "" && !seen[name] {
+			seen[name] = true
+			out = append(out, name)
+		}
+	}
+	add(canonicalFolder)
+	add(currentFolder)
+	for _, cand := range GetLegacyFolderCandidates(cleanTitle, year) {
+		add(cand)
+	}
+	return out
+}
+
+// FolderExistsInSet reports whether any candidate folder name is present in folders.
+func FolderExistsInSet(folders map[string]bool, canonicalFolder, currentFolder, cleanTitle string, year int) bool {
+	if len(folders) == 0 {
+		return false
+	}
+	for _, cand := range CandidateFolderNames(canonicalFolder, currentFolder, cleanTitle, year) {
+		if folders[cand] {
+			return true
+		}
+	}
+	return false
 }
 
 // CleanEpisodeTitle strips duplicate series title and season/episode tags from episode names.

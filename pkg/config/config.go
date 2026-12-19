@@ -277,6 +277,7 @@ func LoadConfig() *models.Config {
 	// Library Sharding & Overnight Resharding
 	if n, ok := parseShardCountEnv("SHARD_COUNT"); ok {
 		cfg.ShardCount = n
+		cfg.ShardCountExplicit = strings.TrimSpace(os.Getenv("SHARD_COUNT")) != ""
 	}
 	if w, ok := parseShardMigrateWindowEnv("SHARD_MIGRATE_WINDOW"); ok {
 		cfg.ShardMigrateWindow = w

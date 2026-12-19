@@ -73,6 +73,7 @@ type Config struct {
 
 	// Library Sharding & Overnight Resharding
 	ShardCount         int    `json:"shard_count"`
+	ShardCountExplicit bool   `json:"shard_count_explicit"`
 	ShardMigrateWindow string `json:"shard_migrate_window"`
 }
 
