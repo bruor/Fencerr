@@ -1,3 +1,4 @@
+import ast
 import json
 import os
 import sys
@@ -43,7 +44,7 @@ class FakeQuerySet:
                         break
             if matched:
                 out.append(row)
-        qs = FakeQuerySet(out)
+        qs = self.__class__(out)
         qs._filters = kwargs
         return qs
 
@@ -117,7 +118,7 @@ class FakeManager:
         return FakeQuerySet(self.rows).filter(**kwargs)
 
 
-def install_fake_dispatcharr(rows, plugin_settings=None):
+def install_fake_dispatcharr(rows, plugin_settings=None, *, distinct_mode="none"):
     settings = plugin_settings if plugin_settings is not None else {
         "enabled": True,
         "refresh_on_modified": True,
@@ -132,7 +133,46 @@ def install_fake_dispatcharr(rows, plugin_settings=None):
     apps_plugins_pkg = types.ModuleType("apps.plugins")
     plugins_models_mod = types.ModuleType("apps.plugins.models")
 
-    calls = {"get_series": 0, "get_series_info": 0, "upstream_refreshes": 0}
+    calls = {
+        "get_series": 0,
+        "get_series_info": 0,
+        "upstream_refreshes": 0,
+        "plugin_config_lookups": 0,
+        "series_chunks": [],
+        "distinct_calls": [],
+    }
+
+    class NotSupportedError(Exception):
+        pass
+
+    class InstrumentedQuerySet(FakeQuerySet):
+        def filter(self, **kwargs):
+            if "series_id__in" in kwargs:
+                calls["series_chunks"].append(list(kwargs["series_id__in"]))
+            return super().filter(**kwargs)
+
+        def distinct(self, *fields):
+            calls["distinct_calls"].append(fields)
+            if distinct_mode == "error":
+                raise NotSupportedError("DISTINCT ON fields is not supported by this database backend")
+            if distinct_mode == "supported":
+                seen = set()
+                deduped = []
+                for r in self._rows:
+                    key = tuple(getattr(r, f) for f in fields)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    deduped.append(r)
+                return InstrumentedQuerySet(deduped)
+            raise AttributeError("Fake distinct disabled")
+
+    class InstrumentedManager:
+        def __init__(self, backing_rows):
+            self.rows = backing_rows
+
+        def filter(self, **kwargs):
+            return InstrumentedQuerySet(self.rows).filter(**kwargs)
 
     def orig_xc_get_series(request, user, category_id=None):
         calls["get_series"] += 1
@@ -170,7 +210,7 @@ def install_fake_dispatcharr(rows, plugin_settings=None):
     views_mod.xc_get_series_info = orig_xc_get_series_info
 
     class FakeM3USeriesRelation:
-        objects = FakeManager(rows)
+        objects = InstrumentedManager(rows)
 
     vod_models_mod.M3USeriesRelation = FakeM3USeriesRelation
 
@@ -180,13 +220,18 @@ def install_fake_dispatcharr(rows, plugin_settings=None):
             self.enabled = enabled
 
     cfg_row = FakePluginCfgRow(settings, enabled=True)
+    row_holder = [cfg_row]
 
     class FakePluginConfig:
+        _row_holder = row_holder
+
         class _Mgr:
             def filter(self, **kwargs):
+                calls["plugin_config_lookups"] += 1
+
                 class _QS:
                     def first(self):
-                        return cfg_row
+                        return row_holder[0]
                 return _QS()
         objects = _Mgr()
 
@@ -339,6 +384,167 @@ class FencerrDispatcharrPluginTests(unittest.TestCase):
         self.assertIs(views_mod.xc_get_series_info, orig_info)
         self.assertFalse(hasattr(views_mod, "_fencerr_orig_xc_get_series"))
         self.assertFalse(hasattr(views_mod, "_fencerr_orig_xc_get_series_info"))
+
+    def test_inspect_series_summary_without_params(self):
+        now_ts = int(datetime.now(timezone.utc).timestamp())
+        rows = []
+        for i in range(1, 13):
+            rows.append(
+                FakeRelation(
+                    i,
+                    1000 + i,
+                    custom_properties={"basic_data": {"last_modified": str(now_ts - 60)}} if i <= 10 else {},
+                    last_episode_refresh=datetime.fromtimestamp(now_ts - 600, tz=timezone.utc) if i <= 4 else None,
+                )
+            )
+        install_fake_dispatcharr(rows)
+        manifest = json.loads((PLUGIN_DIR / "plugin.json").read_text(encoding="utf-8"))
+        inspect_action = next(a for a in manifest["actions"] if a["id"] == "inspect_series")
+        self.assertNotIn("params", inspect_action)
+
+        import plugin as plugin_mod
+
+        inst = plugin_mod.Plugin()
+        try:
+            summary = inst.run("inspect_series", {})
+            self.assertEqual(summary["status"], "ok")
+            self.assertEqual(summary["mode"], "summary")
+            self.assertEqual(summary["active_relations"], 12)
+            self.assertEqual(summary["with_upstream_last_modified"], 10)
+            self.assertEqual(summary["pending_immediate_refresh"], 4)
+            self.assertEqual(len(summary["samples"]), 10)
+
+            status = inst.run("status_check")
+            self.assertIn("Celery", status["note"])
+        finally:
+            inst.stop()
+
+    def test_chunking_distinct_and_fallback(self):
+        now_ts = int(datetime.now(timezone.utc).timestamp())
+        rows = [
+            FakeRelation(
+                i,
+                i,
+                priority=10,
+                custom_properties={"basic_data": {"last_modified": str(now_ts - 120)}},
+            )
+            for i in range(1, 2506)
+        ]
+        # Supported DISTINCT ON path with >2000 series IDs
+        views_mod, calls, _, _ = install_fake_dispatcharr(rows, distinct_mode="supported")
+        import plugin as plugin_mod
+
+        inst = plugin_mod.Plugin()
+        try:
+            res = views_mod.xc_get_series(None, object())
+            self.assertEqual(len(res), 2505)
+            self.assertEqual([len(c) for c in calls["series_chunks"]], [2000, 505])
+            self.assertEqual(calls["distinct_calls"], [("series_id",), ("series_id",)])
+        finally:
+            inst.stop()
+
+        # NotSupportedError fallback path (e.g. SQLite)
+        for mod_name in list(sys.modules.keys()):
+            if mod_name == "plugin" or mod_name == "apps" or mod_name.startswith("apps."):
+                del sys.modules[mod_name]
+        rows_fb = [
+            FakeRelation(1, 10, priority=5, custom_properties={"basic_data": {"last_modified": str(now_ts - 500)}}),
+            FakeRelation(2, 10, priority=20, custom_properties={"basic_data": {"last_modified": str(now_ts - 100)}}),
+        ]
+        views_mod, calls_fb, _, _ = install_fake_dispatcharr(rows_fb, distinct_mode="error")
+        import plugin as plugin_mod2
+
+        inst2 = plugin_mod2.Plugin()
+        try:
+            res_fb = views_mod.xc_get_series(None, object())
+            self.assertEqual(res_fb[0]["last_modified"], str(now_ts - 100))
+            self.assertEqual(calls_fb["distinct_calls"], [("series_id",)])
+        finally:
+            inst2.stop()
+
+    def test_initial_fetch_watermark_refresh_disabled_and_single_cfg_lookup(self):
+        now_ts = int(datetime.now(timezone.utc).timestamp())
+        upstream_ts = now_ts - 100
+        rel = FakeRelation(
+            1,
+            4001,
+            custom_properties={"basic_data": {"last_modified": str(upstream_ts)}},
+            last_episode_refresh=None,
+        )
+        views_mod, calls, settings, _ = install_fake_dispatcharr([rel])
+        import plugin as plugin_mod
+
+        inst = plugin_mod.Plugin()
+        try:
+            # Initial fetch with last_episode_refresh=None records watermark after Dispatcharr populates it
+            calls["plugin_config_lookups"] = 0
+            res = views_mod.xc_get_series_info(None, object(), 4001)
+            self.assertEqual(calls["upstream_refreshes"], 1)
+            self.assertEqual(rel.custom_properties.get("_fencerr_refreshed_last_modified"), upstream_ts)
+            self.assertEqual(res["info"]["last_modified"], str(upstream_ts))
+            self.assertEqual(calls["plugin_config_lookups"], 1)
+
+            # refresh_on_modified=False still exposes last_modified without clearing last_episode_refresh
+            settings["refresh_on_modified"] = False
+            newer_ts = now_ts - 10
+            rel.custom_properties["basic_data"]["last_modified"] = str(newer_ts)
+            calls["plugin_config_lookups"] = 0
+            res2 = views_mod.xc_get_series_info(None, object(), 4001)
+            self.assertEqual(calls["upstream_refreshes"], 1)
+            self.assertEqual(res2["info"]["last_modified"], str(newer_ts))
+            self.assertEqual(calls["plugin_config_lookups"], 1)
+
+            # Single PluginConfig lookup for xc_get_series too
+            calls["plugin_config_lookups"] = 0
+            views_mod.xc_get_series(None, object())
+            self.assertEqual(calls["plugin_config_lookups"], 1)
+
+            # Deleted PluginConfig row fails closed across workers
+            settings["refresh_on_modified"] = True
+            sys.modules["apps.plugins.models"].PluginConfig._row_holder[0] = None
+            self.assertFalse(inst.is_enabled())
+            res_closed = views_mod.xc_get_series(None, object())
+            self.assertEqual(res_closed[0]["last_modified"], "1700000001")
+            res_info_closed = views_mod.xc_get_series_info(None, object(), 4001)
+            self.assertEqual(calls["upstream_refreshes"], 1)
+            self.assertEqual(res_info_closed["info"]["last_modified"], "1700000001")
+        finally:
+            calls["plugin_config_lookups"] = 0
+            inst.stop()
+            self.assertEqual(calls["plugin_config_lookups"], 0)
+
+    def test_stop_does_not_clobber_unpatched_wrapper(self):
+        views_mod, calls, _, _ = install_fake_dispatcharr([])
+        import plugin as plugin_mod
+
+        inst = plugin_mod.Plugin()
+
+        def other_plugin_wrapper(request, user, category_id=None):
+            return []
+
+        views_mod.xc_get_series = other_plugin_wrapper
+        views_mod.xc_get_series_info = other_plugin_wrapper
+        calls["plugin_config_lookups"] = 0
+        inst.stop({"reason": "reload"})
+
+        self.assertIs(views_mod.xc_get_series, other_plugin_wrapper)
+        self.assertIs(views_mod.xc_get_series_info, other_plugin_wrapper)
+        self.assertFalse(hasattr(views_mod, "_fencerr_orig_xc_get_series"))
+        self.assertFalse(hasattr(views_mod, "_fencerr_orig_xc_get_series_info"))
+        self.assertEqual(calls["plugin_config_lookups"], 0)
+
+    def test_dispatcharr_output_views_signature_contract(self):
+        views_path = PLUGIN_DIR.parent.parent.parent / "Dispatcharr" / "apps" / "output" / "views.py"
+        if not views_path.is_file():
+            self.skipTest("Sibling Dispatcharr checkout not present")
+        tree = ast.parse(views_path.read_text(encoding="utf-8"))
+        sigs = {
+            node.name: ast.unparse(node.args)
+            for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef) and node.name in ("xc_get_series", "xc_get_series_info")
+        }
+        self.assertEqual(sigs.get("xc_get_series"), "request, user, category_id=None")
+        self.assertEqual(sigs.get("xc_get_series_info"), "request, user, series_id")
 
 
 if __name__ == "__main__":

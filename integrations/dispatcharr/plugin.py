@@ -26,13 +26,23 @@ MAX_FUTURE_SKEW_SECS = 86400
 RELATION_QUERY_CHUNK_SIZE = 2000
 
 
-def _active_log_level() -> str:
+# Sentinel distinguishing an omitted _config parameter from an explicit None row.
+_UNSET = object()
+
+
+def _normalize_log_level(raw) -> str:
+    lvl = str(raw or "standard").strip().lower()
+    if lvl in LOG_LEVEL_TIERS:
+        return lvl
+    return "standard"
+
+
+def _active_log_level(log_level=None) -> str:
+    if log_level is not None:
+        return _normalize_log_level(log_level)
     if ACTIVE_PLUGIN is not None:
         try:
-            raw = ACTIVE_PLUGIN.get_setting("log_level", "standard")
-            lvl = str(raw or "standard").strip().lower()
-            if lvl in LOG_LEVEL_TIERS:
-                return lvl
+            return _normalize_log_level(ACTIVE_PLUGIN.get_setting("log_level", "standard"))
         except Exception:
             pass
     return "standard"
@@ -45,10 +55,11 @@ def _fencerr_log(
     *,
     context_logger=None,
     exc_info: bool = False,
+    log_level: str = None,
 ) -> None:
     """Emit a `[Fencerr]` log line respecting the plugin's `log_level` setting."""
     target = context_logger or logger
-    configured = _active_log_level()
+    configured = _active_log_level(log_level)
     configured_rank = LOG_LEVEL_TIERS.get(configured, 1)
     tier_rank = LOG_LEVEL_TIERS.get(tier, 1)
 
@@ -108,7 +119,7 @@ def _parse_upstream_last_modified(custom_properties, now_ts=None):
 
 class Plugin:
     name = "Fencerr"
-    version = "1.0.1"
+    version = "1.0.2"
     description = (
         "Improves Dispatcharr's Xtream Codes (XC) series update detection for Fencerr and any "
         "standalone XC client by exposing upstream last_modified timestamps on get_series/get_series_info "
@@ -162,20 +173,10 @@ class Plugin:
         {
             "id": "inspect_series",
             "label": "Inspect Series Timestamp State",
-            "description": "Inspect upstream last_modified vs Dispatcharr refresh state for a given Series ID.",
+            "description": "Summarize active series upstream last_modified vs Dispatcharr refresh state (or inspect a specific series_id via API).",
             "button_label": "Inspect Series",
             "button_variant": "outline",
             "button_color": "green",
-            "params": [
-                {
-                    "id": "series_id",
-                    "label": "Series ID",
-                    "type": "string",
-                    "default": "",
-                    "placeholder": "e.g. 1234",
-                    "description": "Internal Dispatcharr Series ID to inspect.",
-                }
-            ],
         },
     ]
 
@@ -183,8 +184,12 @@ class Plugin:
         global ACTIVE_PLUGIN
         ACTIVE_PLUGIN = self
         self._cached_settings = {}
-        self._inject_hooks()
-        _fencerr_log("minimal", logging.INFO, f"Plugin v{self.version} initialized.")
+        cfg, _ = self._lookup_plugin_config()
+        if cfg is not None and isinstance(getattr(cfg, "settings", None), dict):
+            self._cached_settings = dict(cfg.settings)
+        init_log_level = _normalize_log_level(self._cached_settings.get("log_level", "standard"))
+        self._inject_hooks(log_level=init_log_level)
+        _fencerr_log("minimal", logging.INFO, f"Plugin v{self.version} initialized.", log_level=init_log_level)
 
     @staticmethod
     def _import_module(module_path: str):
@@ -198,59 +203,78 @@ class Plugin:
     def _get_output_views_module(cls):
         return cls._import_module("apps.output.views")
 
-    def _get_plugin_config(self):
-        """Resolve the persisted PluginConfig row from Dispatcharr's database."""
+    def _lookup_plugin_config(self):
+        """
+        Resolve the persisted PluginConfig row from Dispatcharr's database.
+        Returns `(cfg, db_available)`. `db_available=True` with `cfg=None` means the
+        PluginConfig row was deleted or is absent across workers (fail closed).
+        """
         try:
             plugins_models = self._import_module("apps.plugins.models")
             if plugins_models is None:
-                return None
+                return None, False
             PluginConfig = getattr(plugins_models, "PluginConfig", None)
             if PluginConfig is None:
-                return None
+                return None, False
 
             if __name__.startswith("_dispatcharr_plugin_"):
                 runtime_key = __name__[len("_dispatcharr_plugin_"):].split(".", 1)[0]
                 cfg = PluginConfig.objects.filter(key=runtime_key).first()
                 if cfg is not None:
-                    return cfg
+                    return cfg, True
 
             if __name__.startswith("plugins."):
                 runtime_key = __name__.split(".", 1)[1]
                 cfg = PluginConfig.objects.filter(key=runtime_key).first()
                 if cfg is not None:
-                    return cfg
+                    return cfg, True
 
             cfg = PluginConfig.objects.filter(key__iexact="fencerr").first()
             if cfg is not None:
-                return cfg
+                return cfg, True
 
-            return PluginConfig.objects.filter(name__iexact="fencerr").first()
+            return PluginConfig.objects.filter(name__iexact="fencerr").first(), True
         except Exception:
-            return None
+            return None, False
 
-    def get_setting(self, key: str, default=None):
-        """Read a live plugin setting dynamically from Dispatcharr's PluginConfig."""
-        try:
-            cfg = self._get_plugin_config()
-            if cfg is not None and isinstance(getattr(cfg, "settings", None), dict):
-                self._cached_settings = dict(cfg.settings)
-                if key in cfg.settings:
-                    return cfg.settings[key]
-        except Exception:
-            pass
+    def _get_plugin_config(self):
+        """Resolve the persisted PluginConfig row from Dispatcharr's database."""
+        cfg, _ = self._lookup_plugin_config()
+        return cfg
 
+    def _setting_from_config(self, cfg, key: str, default=None):
+        if cfg is not None and isinstance(getattr(cfg, "settings", None), dict):
+            self._cached_settings = dict(cfg.settings)
+            if key in cfg.settings:
+                return cfg.settings[key]
         if key in self._cached_settings:
             return self._cached_settings[key]
         if default is not None:
             return default
         return DEFAULT_SETTINGS.get(key)
 
-    def is_enabled(self) -> bool:
-        """Return True only when both Dispatcharr's PluginConfig.enabled and settings['enabled'] are True."""
-        cfg = self._get_plugin_config()
-        if cfg is not None and hasattr(cfg, "enabled") and not bool(cfg.enabled):
+    def _is_enabled_from_config(self, cfg, db_available: bool) -> bool:
+        if cfg is None:
+            if db_available:
+                return False
+            return _coerce_bool(self._setting_from_config(None, "enabled", True), default=True)
+        if hasattr(cfg, "enabled") and not bool(cfg.enabled):
             return False
-        return _coerce_bool(self.get_setting("enabled", True), default=True)
+        return _coerce_bool(self._setting_from_config(cfg, "enabled", True), default=True)
+
+    def get_setting(self, key: str, default=None, *, _config=_UNSET):
+        """Read a live plugin setting dynamically from Dispatcharr's PluginConfig."""
+        if _config is not _UNSET:
+            return self._setting_from_config(_config, key, default)
+        cfg, _ = self._lookup_plugin_config()
+        return self._setting_from_config(cfg, key, default)
+
+    def is_enabled(self, *, _config=_UNSET, _db_available=None) -> bool:
+        """Return True only when both Dispatcharr's PluginConfig.enabled and settings['enabled'] are True."""
+        if _config is not _UNSET:
+            return self._is_enabled_from_config(_config, bool(_db_available))
+        cfg, db_available = self._lookup_plugin_config()
+        return self._is_enabled_from_config(cfg, db_available)
 
     def _enrich_series_list(self, series_list, category_id=None) -> int:
         """
@@ -292,11 +316,19 @@ class Plugin:
             if category_id:
                 rel_filters["category_id"] = category_id
 
-            rows = (
+            qs = (
                 M3USeriesRelation.objects.filter(**rel_filters)
                 .order_by("series_id", "-m3u_account__priority", "id")
-                .values("series_id", "custom_properties")
             )
+            try:
+                rows = list(qs.distinct("series_id").values("series_id", "custom_properties"))
+            except (NotImplementedError, TypeError, AttributeError):
+                rows = qs.values("series_id", "custom_properties")
+            except Exception as exc:
+                if exc.__class__.__name__ == "NotSupportedError" or "distinct" in str(exc).lower():
+                    rows = qs.values("series_id", "custom_properties")
+                else:
+                    raise
             for row in rows:
                 sid = row.get("series_id") if isinstance(row, dict) else getattr(row, "series_id", None)
                 if sid is None or sid in winning_ts_by_series:
@@ -319,7 +351,7 @@ class Plugin:
                 updated_count += 1
         return updated_count
 
-    def _prepare_series_info_refresh(self, series_id):
+    def _prepare_series_info_refresh(self, series_id, *, _config=_UNSET, log_level: str = None):
         """
         Inspect the winning M3USeriesRelation for `series_id`. If `refresh_on_modified` is enabled
         and upstream `last_modified` exceeds `max(last_episode_refresh, _fencerr_refreshed_last_modified)`,
@@ -355,14 +387,16 @@ class Plugin:
         if upstream_ts is None:
             return None, None
 
-        refresh_enabled = _coerce_bool(self.get_setting("refresh_on_modified", True), default=True)
+        refresh_enabled = _coerce_bool(self.get_setting("refresh_on_modified", True, _config=_config), default=True)
         if not refresh_enabled:
             return upstream_ts, None
 
+        rel_pk = getattr(rel, "pk", None) or getattr(rel, "id", None)
         last_refresh = getattr(rel, "last_episode_refresh", None)
         if last_refresh is None:
             # Dispatcharr's own xc_get_series_info already triggers a refresh when last_episode_refresh is None.
-            return upstream_ts, None
+            # Return rel_pk so the watermark is recorded once that initial refresh completes.
+            return upstream_ts, rel_pk
 
         last_refresh_ts = int(last_refresh.timestamp())
         prev_refreshed_mod = _parse_int(cprops.get("_fencerr_refreshed_last_modified")) or 0
@@ -370,7 +404,6 @@ class Plugin:
         if upstream_ts <= watermark:
             return upstream_ts, None
 
-        rel_pk = getattr(rel, "pk", None) or getattr(rel, "id", None)
         if rel_pk is None:
             return upstream_ts, None
 
@@ -379,6 +412,7 @@ class Plugin:
             "minimal",
             logging.INFO,
             f"Series ID {parsed_sid}: upstream last_modified ({upstream_ts}) > watermark ({watermark}); triggered immediate episode refresh.",
+            log_level=log_level,
         )
         return upstream_ts, rel_pk
 
@@ -403,11 +437,11 @@ class Plugin:
         rel.custom_properties = cprops
         rel.save(update_fields=["custom_properties"])
 
-    def _inject_hooks(self):
+    def _inject_hooks(self, *, log_level: str = None):
         """Dynamically wrap `apps.output.views.xc_get_series` and `xc_get_series_info`."""
         views_mod = self._get_output_views_module()
         if views_mod is None:
-            _fencerr_log("minimal", logging.WARNING, "Could not import apps.output.views; XC hooks not injected.")
+            _fencerr_log("minimal", logging.WARNING, "Could not import apps.output.views; XC hooks not injected.", log_level=log_level)
             return
 
         # 1. Hook xc_get_series(request, user, category_id=None)
@@ -420,8 +454,10 @@ class Plugin:
             def hooked_xc_get_series(request, user, category_id=None):
                 result = orig_get_series(request, user, category_id)
                 plugin = ACTIVE_PLUGIN or self
-                if not plugin.is_enabled():
+                cfg, db_available = plugin._lookup_plugin_config()
+                if not plugin._is_enabled_from_config(cfg, db_available):
                     return result
+                req_log_level = _normalize_log_level(plugin._setting_from_config(cfg, "log_level", "standard"))
                 try:
                     enriched = plugin._enrich_series_list(result, category_id=category_id)
                     if enriched > 0:
@@ -429,14 +465,15 @@ class Plugin:
                             "verbose",
                             logging.INFO,
                             f"xc_get_series enriched {enriched}/{len(result)} series with upstream last_modified.",
+                            log_level=req_log_level,
                         )
                 except Exception as exc:
-                    _fencerr_log("minimal", logging.WARNING, f"Error enriching xc_get_series: {exc}")
+                    _fencerr_log("minimal", logging.WARNING, f"Error enriching xc_get_series: {exc}", log_level=req_log_level)
                 return result
 
             hooked_xc_get_series._is_fencerr_patched = True
             views_mod.xc_get_series = hooked_xc_get_series
-            _fencerr_log("standard", logging.INFO, "Injected Fencerr hook on apps.output.views.xc_get_series.")
+            _fencerr_log("standard", logging.INFO, "Injected Fencerr hook on apps.output.views.xc_get_series.", log_level=log_level)
 
         # 2. Hook xc_get_series_info(request, user, series_id)
         if hasattr(views_mod, "xc_get_series_info"):
@@ -447,15 +484,21 @@ class Plugin:
             @wraps(orig_get_series_info)
             def hooked_xc_get_series_info(request, user, series_id):
                 plugin = ACTIVE_PLUGIN or self
-                enabled = plugin.is_enabled()
+                cfg, db_available = plugin._lookup_plugin_config()
+                enabled = plugin._is_enabled_from_config(cfg, db_available)
+                req_log_level = _normalize_log_level(plugin._setting_from_config(cfg, "log_level", "standard")) if enabled else "standard"
                 upstream_ts = None
                 triggered_rel_pk = None
 
                 if enabled:
                     try:
-                        upstream_ts, triggered_rel_pk = plugin._prepare_series_info_refresh(series_id)
+                        upstream_ts, triggered_rel_pk = plugin._prepare_series_info_refresh(
+                            series_id,
+                            _config=cfg,
+                            log_level=req_log_level,
+                        )
                     except Exception as exc:
-                        _fencerr_log("minimal", logging.WARNING, f"Error checking refresh trigger for series {series_id}: {exc}")
+                        _fencerr_log("minimal", logging.WARNING, f"Error checking refresh trigger for series {series_id}: {exc}", log_level=req_log_level)
 
                 result = orig_get_series_info(request, user, series_id)
 
@@ -464,7 +507,7 @@ class Plugin:
                         try:
                             plugin._record_series_info_watermark(triggered_rel_pk, upstream_ts)
                         except Exception as exc:
-                            _fencerr_log("minimal", logging.WARNING, f"Error recording refresh watermark for relation {triggered_rel_pk}: {exc}")
+                            _fencerr_log("minimal", logging.WARNING, f"Error recording refresh watermark for relation {triggered_rel_pk}: {exc}", log_level=req_log_level)
 
                     if upstream_ts is not None and isinstance(result, dict):
                         info_dict = result.get("info")
@@ -475,30 +518,33 @@ class Plugin:
 
             hooked_xc_get_series_info._is_fencerr_patched = True
             views_mod.xc_get_series_info = hooked_xc_get_series_info
-            _fencerr_log("standard", logging.INFO, "Injected Fencerr hook on apps.output.views.xc_get_series_info.")
+            _fencerr_log("standard", logging.INFO, "Injected Fencerr hook on apps.output.views.xc_get_series_info.", log_level=log_level)
 
     def stop(self, context=None):
         """Called by Dispatcharr when disabling, reloading, or deleting the plugin."""
         global ACTIVE_PLUGIN
         ctx_logger = context.get("logger") if isinstance(context, dict) else None
+        cached_log_level = _normalize_log_level(self._cached_settings.get("log_level", "standard"))
         views_mod = self._get_output_views_module()
 
         if views_mod is not None:
             if hasattr(views_mod, "_fencerr_orig_xc_get_series"):
-                views_mod.xc_get_series = views_mod._fencerr_orig_xc_get_series
+                if getattr(getattr(views_mod, "xc_get_series", None), "_is_fencerr_patched", False):
+                    views_mod.xc_get_series = views_mod._fencerr_orig_xc_get_series
+                    _fencerr_log("minimal", logging.INFO, "Restored original xc_get_series.", context_logger=ctx_logger, log_level=cached_log_level)
                 delattr(views_mod, "_fencerr_orig_xc_get_series")
-                _fencerr_log("minimal", logging.INFO, "Restored original xc_get_series.", context_logger=ctx_logger)
 
             if hasattr(views_mod, "_fencerr_orig_xc_get_series_info"):
-                views_mod.xc_get_series_info = views_mod._fencerr_orig_xc_get_series_info
+                if getattr(getattr(views_mod, "xc_get_series_info", None), "_is_fencerr_patched", False):
+                    views_mod.xc_get_series_info = views_mod._fencerr_orig_xc_get_series_info
+                    _fencerr_log("minimal", logging.INFO, "Restored original xc_get_series_info.", context_logger=ctx_logger, log_level=cached_log_level)
                 delattr(views_mod, "_fencerr_orig_xc_get_series_info")
-                _fencerr_log("minimal", logging.INFO, "Restored original xc_get_series_info.", context_logger=ctx_logger)
 
         if ACTIVE_PLUGIN is self:
             ACTIVE_PLUGIN = None
 
         reason = context.get("reason") if isinstance(context, dict) else None
-        _fencerr_log("minimal", logging.INFO, f"Plugin stopped (reason={reason or 'manual'}).", context_logger=ctx_logger)
+        _fencerr_log("minimal", logging.INFO, f"Plugin stopped (reason={reason or 'manual'}).", context_logger=ctx_logger, log_level=cached_log_level)
 
     def run(self, action: str, params: dict = None, context: dict = None) -> dict:
         """Execute UI actions registered in plugin.json."""
@@ -509,32 +555,82 @@ class Plugin:
             views_mod = self._get_output_views_module()
             hooked_series = bool(views_mod is not None and getattr(getattr(views_mod, "xc_get_series", None), "_is_fencerr_patched", False))
             hooked_info = bool(views_mod is not None and getattr(getattr(views_mod, "xc_get_series_info", None), "_is_fencerr_patched", False))
+            cfg, db_available = self._lookup_plugin_config()
+            req_log_level = _normalize_log_level(self._setting_from_config(cfg, "log_level", "standard"))
 
             status = {
                 "status": "ok" if (hooked_series and hooked_info) else "degraded",
                 "version": self.version,
-                "enabled": self.is_enabled(),
-                "refresh_on_modified": _coerce_bool(self.get_setting("refresh_on_modified", True), default=True),
-                "log_level": str(self.get_setting("log_level", "standard")),
+                "enabled": self._is_enabled_from_config(cfg, db_available),
+                "refresh_on_modified": _coerce_bool(self._setting_from_config(cfg, "refresh_on_modified", True), default=True),
+                "log_level": req_log_level,
                 "hooks": {
                     "xc_get_series": hooked_series,
                     "xc_get_series_info": hooked_info,
                 },
+                "note": "status_check executes inside Dispatcharr's Celery worker; HTTP web worker hook state may differ until workers reload.",
             }
-            _fencerr_log("standard", logging.INFO, f"Status check: hooks={status['hooks']}", context_logger=ctx_logger)
+            _fencerr_log("standard", logging.INFO, f"Status check: hooks={status['hooks']}", context_logger=ctx_logger, log_level=req_log_level)
             return status
 
         if action == "inspect_series":
-            sid = _parse_int(params.get("series_id"))
-            if sid is None or sid <= 0:
-                return {"status": "error", "message": "Provide a valid numeric series_id."}
-
             vod_models = self._import_module("apps.vod.models")
             if vod_models is None:
                 return {"status": "error", "message": "Dispatcharr apps.vod.models unavailable."}
             M3USeriesRelation = getattr(vod_models, "M3USeriesRelation", None)
             if M3USeriesRelation is None:
                 return {"status": "error", "message": "M3USeriesRelation model unavailable."}
+
+            raw_sid = params.get("series_id")
+            if raw_sid is None or str(raw_sid).strip() == "":
+                qs = (
+                    M3USeriesRelation.objects.filter(m3u_account__is_active=True)
+                    .order_by("series_id", "-m3u_account__priority", "id")
+                    .values("series_id", "custom_properties", "last_episode_refresh")
+                )
+                row_iter = qs.iterator(chunk_size=1000) if hasattr(qs, "iterator") else qs
+                now_ts = int(time.time())
+                active_relations = 0
+                with_upstream_ts = 0
+                pending_refresh = 0
+                samples = []
+                for row in row_iter:
+                    active_relations += 1
+                    r_sid = row.get("series_id") if isinstance(row, dict) else getattr(row, "series_id", None)
+                    cprops = (row.get("custom_properties") if isinstance(row, dict) else getattr(row, "custom_properties", None)) or {}
+                    last_refresh = row.get("last_episode_refresh") if isinstance(row, dict) else getattr(row, "last_episode_refresh", None)
+                    upstream_ts = _parse_upstream_last_modified(cprops, now_ts=now_ts)
+                    last_refresh_ts = int(last_refresh.timestamp()) if last_refresh is not None else None
+                    watermark = max(last_refresh_ts or 0, _parse_int(cprops.get("_fencerr_refreshed_last_modified")) or 0)
+                    would_trigger = bool(
+                        upstream_ts is not None
+                        and last_refresh_ts is not None
+                        and upstream_ts > watermark
+                    )
+                    if upstream_ts is not None:
+                        with_upstream_ts += 1
+                    if would_trigger:
+                        pending_refresh += 1
+                    if len(samples) < 10:
+                        samples.append({
+                            "series_id": r_sid,
+                            "upstream_last_modified": upstream_ts,
+                            "last_episode_refresh": last_refresh.isoformat() if last_refresh is not None else None,
+                            "refreshed_watermark": cprops.get("_fencerr_refreshed_last_modified"),
+                            "would_trigger_immediate_refresh": would_trigger,
+                        })
+                return {
+                    "status": "ok",
+                    "mode": "summary",
+                    "active_relations": active_relations,
+                    "with_upstream_last_modified": with_upstream_ts,
+                    "pending_immediate_refresh": pending_refresh,
+                    "samples": samples,
+                }
+
+            sid = _parse_int(raw_sid)
+            if sid is None or sid <= 0:
+                return {"status": "error", "message": "Provide a valid numeric series_id."}
 
             rel = (
                 M3USeriesRelation.objects.filter(series_id=sid, m3u_account__is_active=True)

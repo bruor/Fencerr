@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Fencerr",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Improves Dispatcharr's Xtream Codes (XC) series update detection for Fencerr and any standalone XC client by exposing upstream last_modified timestamps on get_series/get_series_info and optionally allowing client get_series_info requests to bypass the 24-hour cache once when a series has updated upstream (zero background polling).",
   "author": "bruor",
   "help_url": "https://github.com/bruor/Fencerr",
@@ -60,20 +60,10 @@
     {
       "id": "inspect_series",
       "label": "Inspect Series Timestamp State",
-      "description": "Inspect upstream last_modified vs Dispatcharr refresh state for a given Series ID.",
+      "description": "Summarize active series upstream last_modified vs Dispatcharr refresh state (or inspect a specific series_id via API).",
       "button_label": "Inspect Series",
       "button_variant": "outline",
-      "button_color": "green",
-      "params": [
-        {
-          "id": "series_id",
-          "label": "Series ID",
-          "type": "string",
-          "default": "",
-          "placeholder": "e.g. 1234",
-          "description": "Internal Dispatcharr Series ID to inspect."
-        }
-      ]
+      "button_color": "green"
     }
   ]
 }
