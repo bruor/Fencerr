@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -384,8 +383,7 @@ func (s *Syncer) stageMovies(ctx context.Context, movies []models.Movie, exclude
 
 		if supersededID > 0 && oldFolder != "" && oldFolder != folderName {
 			oldDir := models.ItemFolderDir(s.cfg.OutputDir, "movie", oldShard, oldFolder)
-			if _, statErr := os.Stat(oldDir); statErr == nil {
-				_ = os.RemoveAll(oldDir)
+			if removed, rErr := safeRemoveUnderDir(s.cfg.OutputDir, oldDir); rErr == nil && removed {
 				log.Printf("[Stager] Fingerprint Healing: Purged superseded Movie directory %q -> %q (ID %d -> %d)", oldFolder, folderName, supersededID, canonicalID)
 			}
 		}
@@ -505,8 +503,7 @@ func (s *Syncer) stageSeries(ctx context.Context, seriesList []models.Series, ex
 
 		if supersededID > 0 && oldFolder != "" && oldFolder != folderName {
 			oldDir := models.ItemFolderDir(s.cfg.OutputDir, "series", oldShard, oldFolder)
-			if _, statErr := os.Stat(oldDir); statErr == nil {
-				_ = os.RemoveAll(oldDir)
+			if removed, rErr := safeRemoveUnderDir(s.cfg.OutputDir, oldDir); rErr == nil && removed {
 				log.Printf("[Stager] Fingerprint Healing: Purged superseded Series directory %q -> %q (ID %d -> %d)", oldFolder, folderName, supersededID, srs.SeriesID)
 			}
 		}
@@ -682,10 +679,10 @@ func (s *Syncer) purgeAdultMovie(movieID int) {
 		return
 	}
 	if st.FolderName != "" {
-		_ = os.RemoveAll(models.ItemFolderDir(s.cfg.OutputDir, "movie", st.Shard, st.FolderName))
+		_, _ = safeRemoveUnderDir(s.cfg.OutputDir, models.ItemFolderDir(s.cfg.OutputDir, "movie", st.Shard, st.FolderName))
 	}
 	if st.LegacyPath != "" && !filepath.IsAbs(st.LegacyPath) {
-		_ = os.RemoveAll(filepath.Join(s.cfg.OutputDir, st.LegacyPath))
+		_, _ = safeRemoveUnderDir(s.cfg.OutputDir, filepath.Join(s.cfg.OutputDir, st.LegacyPath))
 	}
 	_ = s.database.DeleteMovieWithCleanup(movieID)
 	log.Printf("[Stager] Purged adult movie %q (ID %d).", st.Title, movieID)
@@ -700,10 +697,10 @@ func (s *Syncer) purgeAdultSeries(seriesID int) {
 		return
 	}
 	if st.FolderName != "" {
-		_ = os.RemoveAll(models.ItemFolderDir(s.cfg.OutputDir, "series", st.Shard, st.FolderName))
+		_, _ = safeRemoveUnderDir(s.cfg.OutputDir, models.ItemFolderDir(s.cfg.OutputDir, "series", st.Shard, st.FolderName))
 	}
 	if st.LegacyPath != "" && !filepath.IsAbs(st.LegacyPath) {
-		_ = os.RemoveAll(filepath.Join(s.cfg.OutputDir, st.LegacyPath))
+		_, _ = safeRemoveUnderDir(s.cfg.OutputDir, filepath.Join(s.cfg.OutputDir, st.LegacyPath))
 	}
 	_ = s.database.DeleteSeriesWithCleanup(seriesID)
 	log.Printf("[Stager] Purged adult series %q (ID %d).", st.Title, seriesID)

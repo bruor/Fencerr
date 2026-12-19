@@ -2977,3 +2977,36 @@ func TestDeleteOnlyShardBatchExitsEarlyWithoutFallbackRefresh(t *testing.T) {
 		t.Fatalf("expected delete-only batch to exit early before 200ms pickupDeadline, got %v", elapsed)
 	}
 }
+
+func TestSafeRemoveUnderDirRejectsTraversalAndBase(t *testing.T) {
+	base := t.TempDir()
+	child := filepath.Join(base, "Movies", "Sample (2025) [tmdbid=1]")
+	if err := os.MkdirAll(child, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+
+	// Refuse base directory itself
+	if removed, err := safeRemoveUnderDir(base, base); err == nil || removed {
+		t.Fatalf("expected refusal deleting base dir, got removed=%v err=%v", removed, err)
+	}
+	// Refuse ".." traversal out of base
+	if removed, err := safeRemoveUnderDir(base, filepath.Join(base, "Movies", "..", "..")); err == nil || removed {
+		t.Fatalf("expected refusal on traversal, got removed=%v err=%v", removed, err)
+	}
+	// Refuse sibling outside base
+	if removed, err := safeRemoveUnderDir(base, outside); err == nil || removed {
+		t.Fatalf("expected refusal on outside dir, got removed=%v err=%v", removed, err)
+	}
+	if _, err := os.Stat(child); err != nil {
+		t.Fatalf("child folder should still exist after refused deletes: %v", err)
+	}
+
+	// Allow deleting valid child folder
+	if removed, err := safeRemoveUnderDir(base, child); err != nil || !removed {
+		t.Fatalf("expected valid child delete to succeed, got removed=%v err=%v", removed, err)
+	}
+	if _, err := os.Stat(child); !os.IsNotExist(err) {
+		t.Fatalf("expected child folder removed")
+	}
+}

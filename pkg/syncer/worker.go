@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -665,17 +664,9 @@ func (s *Syncer) processQueueTaskInBatch(ctx context.Context, task *models.Queue
 		cleanedOutputDir := filepath.Clean(s.cfg.OutputDir)
 		dirRemoved := false
 		removeSafe := func(abs string) {
-			if abs == "" {
-				return
-			}
-			c := filepath.Clean(abs)
-			if c == cleanedOutputDir || !strings.HasPrefix(c, cleanedOutputDir+string(filepath.Separator)) {
-				return
-			}
-			if _, statErr := os.Stat(c); statErr == nil {
+			if removed, err := safeRemoveUnderDir(cleanedOutputDir, abs); err == nil && removed {
 				dirRemoved = true
 			}
-			_ = os.RemoveAll(c)
 		}
 
 		var folderName, shard, legacyPath string

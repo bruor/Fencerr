@@ -15,6 +15,38 @@ import (
 	"dp2strm/pkg/strm"
 )
 
+// safeRemoveUnderDir removes targetPath only if it resolves strictly inside baseDir
+// (never baseDir itself and never via ".." traversal or symlink escape).
+func safeRemoveUnderDir(baseDir, targetPath string) (bool, error) {
+	if strings.TrimSpace(baseDir) == "" || strings.TrimSpace(targetPath) == "" {
+		return false, nil
+	}
+	cleanBase := filepath.Clean(baseDir)
+	cleanTarget := filepath.Clean(targetPath)
+	if absBase, err := filepath.Abs(cleanBase); err == nil {
+		cleanBase = absBase
+	}
+	if absTarget, err := filepath.Abs(cleanTarget); err == nil {
+		cleanTarget = absTarget
+	}
+	rel, err := filepath.Rel(cleanBase, cleanTarget)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		errOut := fmt.Errorf("refusing unsafe deletion of %q outside base %q", targetPath, baseDir)
+		log.Printf("[Safety] %v", errOut)
+		return false, errOut
+	}
+	if _, statErr := os.Stat(cleanTarget); statErr != nil {
+		if os.IsNotExist(statErr) {
+			return false, nil
+		}
+		return false, statErr
+	}
+	if rmErr := os.RemoveAll(cleanTarget); rmErr != nil {
+		return false, rmErr
+	}
+	return true, nil
+}
+
 // ensureCanonicalFolder ensures the canonical item directory exists under rootDir,
 // migrating any non-ID legacy folders or stale currentFolder cleanly without leaving duplicates.
 func ensureCanonicalFolder(rootDir, canonicalFolder, currentFolder, title string, year int) (finalDir string, migrated bool) {
@@ -28,8 +60,7 @@ func ensureCanonicalFolder(rootDir, canonicalFolder, currentFolder, title string
 		for _, cand := range candidates {
 			candDir := filepath.Join(rootDir, cand)
 			if candDir != canonicalDir {
-				if _, sErr := os.Stat(candDir); sErr == nil {
-					_ = os.RemoveAll(candDir)
+				if removed, rErr := safeRemoveUnderDir(rootDir, candDir); rErr == nil && removed {
 					log.Printf("[Writer] Purged obsolete duplicate directory %q (canonical %q exists)", cand, canonicalFolder)
 				}
 			}
@@ -47,7 +78,7 @@ func ensureCanonicalFolder(rootDir, canonicalFolder, currentFolder, title string
 						migrated = true
 					}
 				} else {
-					_ = os.RemoveAll(candDir)
+					_, _ = safeRemoveUnderDir(rootDir, candDir)
 				}
 			}
 		}

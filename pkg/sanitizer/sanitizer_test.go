@@ -1,6 +1,7 @@
 package sanitizer
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -163,5 +164,39 @@ func TestBuildMovieFilename(t *testing.T) {
 	}
 	if got := BuildMovieFilename("Dark Beauty", 0); got != "Dark Beauty.strm" {
 		t.Errorf("BuildMovieFilename year 0 got %q, want %q", got, "Dark Beauty.strm")
+	}
+}
+
+func TestSanitizeFileNameAndBuildFolderName_TraversalAndLength(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{".", ""},
+		{"..", ""},
+		{"...   ...", ""},
+		{"../etc", "etc"},
+		{"  ..hidden..  ", "hidden"},
+	}
+	for _, tc := range cases {
+		if got := SanitizeFileName(tc.in); got != tc.want {
+			t.Errorf("SanitizeFileName(%q) = %q; want %q", tc.in, got, tc.want)
+		}
+	}
+
+	long := strings.Repeat("a", 300)
+	sanitizedLong := SanitizeFileName(long)
+	if len(sanitizedLong) > maxSanitizedBytes {
+		t.Errorf("SanitizeFileName(300 bytes) len = %d; want <= %d", len(sanitizedLong), maxSanitizedBytes)
+	}
+
+	if got := BuildFolderName("..", 0, ""); got != "Unknown" {
+		t.Errorf("BuildFolderName('..', 0, '') = %q; want 'Unknown'", got)
+	}
+	if got := BuildFolderName(".", 0, ""); got != "Unknown" {
+		t.Errorf("BuildFolderName('.', 0, '') = %q; want 'Unknown'", got)
+	}
+	if got := BuildFolderName("..", 2024, "123"); got != "Unknown (2024) [tmdbid=123]" {
+		t.Errorf("BuildFolderName('..', 2024, '123') = %q; want 'Unknown (2024) [tmdbid=123]'", got)
 	}
 }

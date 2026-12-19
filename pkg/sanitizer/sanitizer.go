@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 var (
@@ -17,11 +18,29 @@ var (
 	multipleSpaceRegex        = regexp.MustCompile(`\s+`)
 )
 
+const maxSanitizedBytes = 200
+
 // SanitizeFileName cleans a string to be safe for Linux/Windows filesystems.
+// Rejects bare "." / ".." traversal names, trims leading/trailing dots and spaces,
+// and caps length cleanly on a UTF-8 rune boundary to stay below the 255-byte limit.
 func SanitizeFileName(name string) string {
 	cleaned := illegalCharsRegex.ReplaceAllString(name, "")
 	cleaned = strings.TrimSpace(cleaned)
 	cleaned = multipleSpaceRegex.ReplaceAllString(cleaned, " ")
+	cleaned = strings.Trim(cleaned, ". ")
+	if cleaned == "." || cleaned == ".." {
+		return ""
+	}
+	if len(cleaned) > maxSanitizedBytes {
+		end := maxSanitizedBytes
+		for end > 0 && !utf8.RuneStart(cleaned[end]) {
+			end--
+		}
+		cleaned = strings.Trim(cleaned[:end], ". ")
+	}
+	if cleaned == "." || cleaned == ".." {
+		return ""
+	}
 	return cleaned
 }
 
@@ -78,6 +97,9 @@ func StripYearFromTitle(title string, year int) string {
 // e.g. "The Thing (1982) [tmdbid=1091]" or "The Hunting Wives (2025) [imdbid=tt31038430]"
 func BuildFolderName(cleanTitle string, year int, tmdbID string, imdbIDs ...string) string {
 	safeTitle := SanitizeFileName(cleanTitle)
+	if safeTitle == "" {
+		safeTitle = "Unknown"
+	}
 
 	var yearStr string
 	if year > 0 {
@@ -98,7 +120,11 @@ func BuildFolderName(cleanTitle string, year int, tmdbID string, imdbIDs ...stri
 		idStr = fmt.Sprintf(" [imdbid=%s]", imdb)
 	}
 
-	return fmt.Sprintf("%s%s%s", safeTitle, yearStr, idStr)
+	out := strings.TrimSpace(fmt.Sprintf("%s%s%s", safeTitle, yearStr, idStr))
+	if out == "" || out == "." || out == ".." {
+		return "Unknown"
+	}
+	return out
 }
 
 // BuildMovieFolderName delegates to BuildFolderName for compatibility.

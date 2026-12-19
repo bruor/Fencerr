@@ -1034,7 +1034,7 @@ func (s *Syncer) cleanupLegacyType(ctx context.Context, itemType string, targets
 			continue
 		}
 
-		if err := os.RemoveAll(oldAbs); err == nil {
+		if removedOK, err := safeRemoveUnderDir(cleanedOutputDir, oldAbs); err == nil && removedOK {
 			removed++
 			vacatedMap[shardForLegacyRel(itemType, rel)] = true
 			if itemType == "series" {
