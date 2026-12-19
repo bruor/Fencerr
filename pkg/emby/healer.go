@@ -56,11 +56,19 @@ type Healer struct {
 	refreshUpstreamFn func(ctx context.Context, ev PlaybackEvent) (bool, error)
 
 	mu            sync.Mutex
+	watchWg       sync.WaitGroup
 	skipHealFn    func(ev PlaybackEvent) bool
 	items         map[string]*healRecord
 	watchWindow   time.Duration
 	pollInterval  time.Duration
 	hardPurgeWait time.Duration
+}
+
+// WaitIdle blocks until all in-flight playback outcome watcher goroutines finish.
+func (h *Healer) WaitIdle() {
+	if h != nil {
+		h.watchWg.Wait()
+	}
 }
 
 // SetSkipHealFunc registers an optional predicate to suppress healing during active operations (such as VIP activation).
@@ -193,6 +201,7 @@ func (h *Healer) ObservePlayback(ev PlaybackEvent) {
 	rec.watching = true
 	h.mu.Unlock()
 
+	h.watchWg.Add(1)
 	go h.watchPlaybackOutcome(key, ev, now)
 }
 
@@ -222,6 +231,7 @@ func (h *Healer) pruneItemsLocked(now time.Time) {
 }
 
 func (h *Healer) watchPlaybackOutcome(key string, ev PlaybackEvent, startedAt time.Time) {
+	defer h.watchWg.Done()
 	defer func() {
 		h.mu.Lock()
 		if rec, ok := h.items[key]; ok {

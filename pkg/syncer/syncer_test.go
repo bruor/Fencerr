@@ -19,6 +19,7 @@ import (
 	"dp2strm/pkg/emby"
 	"dp2strm/pkg/models"
 	"dp2strm/pkg/nfo"
+	"dp2strm/pkg/proxy"
 	"dp2strm/pkg/sanitizer"
 	"dp2strm/pkg/source/xc"
 	"dp2strm/pkg/strm"
@@ -3330,5 +3331,381 @@ func TestPlaceholderVerifiedChunkedStagingAndDeferredReconcile(t *testing.T) {
 	case <-s.initialStageDone:
 	default:
 		t.Fatalf("initialStageDone must be closed after SignalInitialStageComplete")
+	}
+}
+
+func TestCircuitBreaker429PartialCategoryAndRetentionGraceZero(t *testing.T) {
+	dir := t.TempDir()
+	database, err := db.Open(filepath.Join(dir, "fencerr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	var mode atomic.Int32 // 0=429, 1=partial category 500, 2=missing 1 of 5 movies
+	mockXC := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		q := r.URL.Query()
+		switch mode.Load() {
+		case 0:
+			w.WriteHeader(http.StatusTooManyRequests)
+		case 1:
+			switch q.Get("action") {
+			case "get_vod_categories":
+				_, _ = w.Write([]byte(`[{"category_id":"1","category_name":"Action"},{"category_id":"2","category_name":"Drama"}]`))
+			case "get_series_categories":
+				_, _ = w.Write([]byte(`[]`))
+			case "get_vod_streams":
+				if q.Get("category_id") == "1" {
+					_, _ = w.Write([]byte(`[{"stream_id":99,"name":"Kept Cat1 Movie (2024)","year":2024,"tmdb_id":"99099","category_id":"1","container_extension":"mkv"}]`))
+					return
+				}
+				w.WriteHeader(http.StatusInternalServerError)
+			case "get_series":
+				_, _ = w.Write([]byte(`[]`))
+			}
+		case 2:
+			switch q.Get("action") {
+			case "get_vod_categories", "get_series_categories", "get_series":
+				_, _ = w.Write([]byte(`[]`))
+			case "get_vod_streams":
+				items := make([]map[string]any, 0, 4)
+				for i := 1; i <= 4; i++ {
+					items = append(items, map[string]any{
+						"stream_id": i, "name": fmt.Sprintf("Movie %d (2024)", i),
+						"year": 2024, "tmdb_id": fmt.Sprintf("%d", 1000+i), "container_extension": "mkv",
+					})
+				}
+				_ = json.NewEncoder(w).Encode(items)
+			}
+		}
+	}))
+	defer mockXC.Close()
+
+	// Seed 5 movies + 1 series with disk folder for Movie 5
+	past := time.Now().Add(-2 * time.Hour)
+	for i := 1; i <= 5; i++ {
+		folder := sanitizer.BuildFolderName(fmt.Sprintf("Movie %d", i), 2024, fmt.Sprintf("%d", 1000+i), "")
+		_, _, _, err := database.UpsertMovieFromSync(db.MovieState{
+			MovieID: i, TMDBID: fmt.Sprintf("%d", 1000+i), Title: fmt.Sprintf("Movie %d", i), Year: 2024, FolderName: folder, IsActivated: true,
+		}, past)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 5 {
+			mDir := models.ItemFolderDir(dir, "movie", "", folder)
+			if err := os.MkdirAll(mDir, 0777); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(mDir, "Movie 5 (2024).strm"), []byte("http://fencerr:8080/play/movie/tmdb:1005"), 0666); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	_, _, _, _, err = database.UpsertSeriesFromSync(db.SeriesState{
+		SeriesID: 10, TMDBID: "2010", Title: "Safe Show", Year: 2024, FolderName: "Safe Show (2024) [tmdbid=2010]",
+	}, past)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &models.Config{
+		XCURL:                 mockXC.URL,
+		XCUser:                "u",
+		XCPassword:            "p",
+		OutputDir:             dir,
+		URL:                   "http://fencerr:8080",
+		CircuitBreakerEnabled: true,
+		RetentionGraceDays:    0,
+	}
+	s := NewSyncer(cfg, xc.NewClient(cfg.XCURL, cfg.XCUser, cfg.XCPassword, true), database)
+	ctx := context.Background()
+
+	// 1. HTTP 429 trips circuit breaker and marks 0 items deleted
+	mode.Store(0)
+	_ = s.StageCatalog(ctx)
+	if !s.isCircuitTripped() {
+		t.Fatalf("expected circuit breaker tripped on HTTP 429")
+	}
+	if delCnt, _ := database.GetPendingDeletedCount(); delCnt != 0 {
+		t.Fatalf("expected 0 soft-deletes when HTTP 429 trips circuit breaker, got %d", delCnt)
+	}
+
+	// 2. XCFetchByCategory partial failure stages cat 1 but skips disappearance detection
+	cfg.XCFetchByCategory = true
+	mode.Store(1)
+	if err := s.StageCatalog(ctx); err != nil {
+		t.Fatalf("StageCatalog(partial category) returned unexpected error: %v", err)
+	}
+	if mv99, _ := database.GetMovieState(99); mv99 == nil {
+		t.Fatalf("expected movie 99 from healthy category 1 to be staged")
+	}
+	if mv5, _ := database.GetMovieState(5); mv5 == nil || mv5.DeletedAt != nil {
+		t.Fatalf("expected movie 5 NOT deleted on partial category fetch, got %+v", mv5)
+	}
+
+	// 3. RETENTION_GRACE_DAYS=0 immediately enqueues delete task and worker purges disk folder
+	cfg.XCFetchByCategory = false
+	mode.Store(2)
+	if err := s.StageCatalog(ctx); err != nil {
+		t.Fatalf("StageCatalog(grace=0) error: %v", err)
+	}
+	mv5, _ := database.GetMovieState(5)
+	if mv5 == nil || mv5.DeletedAt == nil {
+		t.Fatalf("expected disappeared movie 5 soft-deleted immediately, got %+v", mv5)
+	}
+	// Drain queued delete task for movie 5
+	foundDel := false
+	for i := 0; i < 20; i++ {
+		task, _ := database.PopNextTask("movie")
+		if task == nil {
+			break
+		}
+		if task.ItemType == "movie" && task.ItemID == 5 && task.Action == "delete" {
+			foundDel = true
+			pErr, _ := s.processQueueTask(ctx, task)
+			if pErr != nil {
+				t.Fatalf("delete task failed: %v", pErr)
+			}
+			_ = database.MarkTaskComplete(task.ID)
+			break
+		}
+		_ = database.MarkTaskComplete(task.ID)
+	}
+	if !foundDel {
+		t.Fatalf("expected delete task enqueued for disappeared movie 5 under grace=0")
+	}
+	m5Dir := models.ItemFolderDir(dir, "movie", "", mv5.FolderName)
+	if _, statErr := os.Stat(m5Dir); !os.IsNotExist(statErr) {
+		t.Fatalf("expected movie 5 folder removed by delete task, statErr=%v", statErr)
+	}
+}
+
+func TestRediscoverMovieAndSeriesDirectAndFingerprint(t *testing.T) {
+	dir := t.TempDir()
+	database, err := db.Open(filepath.Join(dir, "fencerr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	mockXC := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		q := r.URL.Query()
+		switch q.Get("action") {
+		case "get_vod_streams":
+			_, _ = w.Write([]byte(`[{"stream_id":502,"name":"Rotated Film (2022)","year":2022,"tmdb_id":"7701","container_extension":"mkv"}]`))
+		case "get_series_info":
+			switch q.Get("series_id") {
+			case "601":
+				_, _ = w.Write([]byte(`{"info":{"name":"Direct Show","tmdb_id":"8801","year":2023},"episodes":{"1":[{"id":6011,"season":1,"episode_num":1,"title":"Pilot","container_extension":"mkv"}]}}`))
+			case "603":
+				_, _ = w.Write([]byte(`{"info":{"name":"Rotated Show","tmdb_id":"8802","year":2024},"episodes":{"1":[{"id":6031,"season":1,"episode_num":1,"title":"Ep1","container_extension":"mkv"}]}}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		case "get_series":
+			_, _ = w.Write([]byte(`[{"series_id":603,"name":"Rotated Show (2024)","year":2024,"tmdb_id":"8802","last_modified":1700000200}]`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockXC.Close()
+
+	now := time.Now()
+	_, _, _, _ = database.UpsertMovieFromSync(db.MovieState{
+		MovieID: 501, TMDBID: "7701", Title: "Rotated Film", Year: 2022, FolderName: "Rotated Film (2022) [tmdbid=7701]", IsActivated: true,
+	}, now)
+	_ = database.MarkMovieDeleted(501, now)
+
+	_, _, _, _, _ = database.UpsertSeriesFromSync(db.SeriesState{
+		SeriesID: 601, TMDBID: "8801", Title: "Direct Show", Year: 2023, FolderName: "Direct Show (2023) [tmdbid=8801]",
+	}, now)
+	_ = database.MarkSeriesDeleted(601, now)
+
+	_, _, _, _, _ = database.UpsertSeriesFromSync(db.SeriesState{
+		SeriesID: 602, TMDBID: "8802", Title: "Rotated Show", Year: 2024, FolderName: "Rotated Show (2024) [tmdbid=8802]",
+	}, now)
+	_ = database.MarkSeriesDeleted(602, now)
+
+	cfg := &models.Config{
+		XCURL:      mockXC.URL,
+		XCUser:     "u",
+		XCPassword: "p",
+		OutputDir:  dir,
+		URL:        "http://fencerr:8080",
+	}
+	s := NewSyncer(cfg, xc.NewClient(cfg.XCURL, cfg.XCUser, cfg.XCPassword, true), database)
+	ctx := context.Background()
+
+	// Movie fingerprint recovery (501 -> 502)
+	recMovieID, targetURL, err := s.RediscoverMovie(ctx, 501)
+	if err != nil || recMovieID != 502 || !strings.Contains(targetURL, "/502.mkv") {
+		t.Fatalf("RediscoverMovie(501) = (%d, %q, %v); want (502, .../502.mkv, nil)", recMovieID, targetURL, err)
+	}
+	if mv502, _ := database.GetMovieState(502); mv502 == nil || mv502.DeletedAt != nil {
+		t.Fatalf("expected recovered movie 502 active, got %+v", mv502)
+	}
+
+	// Series direct ID recovery (601)
+	recS1, err := s.RediscoverSeries(ctx, 601)
+	if err != nil || recS1 != 601 {
+		t.Fatalf("RediscoverSeries(601) = (%d, %v); want (601, nil)", recS1, err)
+	}
+	if st601, _ := database.GetSeriesState(601); st601 == nil || st601.DeletedAt != nil {
+		t.Fatalf("expected recovered series 601 active, got %+v", st601)
+	}
+
+	// Series rotated fingerprint recovery (602 -> 603)
+	recS2, err := s.RediscoverSeries(ctx, 602)
+	if err != nil || recS2 != 603 {
+		t.Fatalf("RediscoverSeries(602) = (%d, %v); want (603, nil)", recS2, err)
+	}
+	if st603, _ := database.GetSeriesState(603); st603 == nil || st603.DeletedAt != nil {
+		t.Fatalf("expected recovered series 603 active, got %+v", st603)
+	}
+	queuedMovies, _ := database.GetQueuedItemIDsMap("movie")
+	queuedSeries, _ := database.GetQueuedItemIDsMap("series")
+	if !queuedMovies[502] || !queuedSeries[601] || !queuedSeries[603] {
+		t.Fatalf("expected reconcile tasks queued for 502/601/603, got movies=%v series=%v", queuedMovies, queuedSeries)
+	}
+}
+
+func TestConcurrentStageWorkerReconcileProxyAndHealerRace(t *testing.T) {
+	dir := t.TempDir()
+	database, err := db.Open(filepath.Join(dir, "fencerr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	mockXC := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Query().Get("action") {
+		case "get_vod_categories", "get_series_categories":
+			_, _ = w.Write([]byte(`[]`))
+		case "get_vod_streams":
+			_, _ = w.Write([]byte(`[{"stream_id":1,"name":"Race Movie (2024)","year":2024,"tmdb_id":"9001","container_extension":"mkv"}]`))
+		case "get_series":
+			_, _ = w.Write([]byte(`[{"series_id":2,"name":"Race Show (2024)","year":2024,"tmdb_id":"9002","last_modified":1700000100}]`))
+		case "get_series_info":
+			_, _ = w.Write([]byte(`{"info":{"name":"Race Show","tmdb_id":"9002","year":2024},"episodes":{"1":[{"id":2001,"season":1,"episode_num":1,"title":"Pilot","container_extension":"mkv"}]}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockXC.Close()
+
+	mockEmby := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/Library/VirtualFolders":
+			_ = json.NewEncoder(w).Encode([]map[string]any{})
+		case "/Sessions":
+			_ = json.NewEncoder(w).Encode([]map[string]any{})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"Items": []any{}})
+		}
+	}))
+	defer mockEmby.Close()
+
+	cfg := &models.Config{
+		XCURL:            mockXC.URL,
+		XCUser:           "u",
+		XCPassword:       "p",
+		OutputDir:        dir,
+		URL:              "http://fencerr:8080",
+		EmbyURL:          mockEmby.URL,
+		EmbyAPIKey:       "k",
+		EmbyPlaybackHeal: true,
+		EmbyHealCooldown: 100 * time.Millisecond,
+	}
+	s := NewSyncer(cfg, xc.NewClient(cfg.XCURL, cfg.XCUser, cfg.XCPassword, true), database)
+	s.EmbyClient().SetTestTimings(5*time.Millisecond, 10*time.Millisecond, 100*time.Millisecond)
+	s.EmbyClient().SetTestMonitorDelay(0)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Seed initial movie + series so /play/* resolves immediately
+	if err := s.StageCatalog(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	proxySrv := proxy.NewServer(cfg, database, func(seriesID int) error {
+		unlock := s.BeginVIPActivation(ctx, seriesID)
+		defer unlock()
+		_, _, _, err := s.ResolveSeriesStreamVariants(ctx, seriesID, false)
+		return err
+	})
+	proxySrv.SetPlaybackCallback(s.Healer().ObservePlayback)
+	proxySrv.SetSyncCallback(func() error { return s.StageCatalog(ctx) })
+	proxySrv.SetEmbyStatusCallback(s.EmbyClient().StatusSnapshot)
+	proxySrv.SetShardStatusCallback(s.ShardStatusSnapshot)
+
+	ts := httptest.NewServer(proxySrv.Handler())
+	defer ts.Close()
+
+	noRedirect := &http.Client{
+		Timeout: 5 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	s.StartWorkers(ctx)
+	var wg sync.WaitGroup
+	var server500s atomic.Int32
+
+	// Concurrent staging
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 4; i++ {
+			_ = s.StageCatalog(ctx)
+		}
+	}()
+	// Concurrent reconciliation
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 4; i++ {
+			_ = s.ReconcileDiskState(ctx)
+		}
+	}()
+	// Concurrent proxy traffic (/play/*, /status, /healthz) + direct Healer events
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		paths := []string{"/play/movie/tmdb:9001", "/play/series/tmdb:9002/1/1", "/status", "/healthz"}
+		for i := 0; i < 20; i++ {
+			p := paths[i%len(paths)]
+			resp, err := noRedirect.Get(ts.URL + p)
+			if err != nil {
+				continue
+			}
+			if resp.StatusCode >= 500 {
+				server500s.Add(1)
+			}
+			resp.Body.Close()
+		}
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 5; i++ {
+			s.Healer().ObservePlayback(emby.PlaybackEvent{
+				ItemType: "movie", ItemID: 1, TMDBID: "9001", Title: "Race Movie",
+			})
+		}
+	}()
+
+	wg.Wait()
+	cancel()
+	s.StopWorkers()
+	s.Healer().WaitIdle()
+
+	if server500s.Load() != 0 {
+		t.Fatalf("expected 0 HTTP 5xx responses under concurrent stress, got %d", server500s.Load())
 	}
 }

@@ -133,6 +133,8 @@ func TestHealerHealthyPlaybackVsSoftHealVsCooldownVsHardPurge(t *testing.T) {
 	var refreshCount atomic.Int32
 	var deletedNotify atomic.Int32
 	var createdNotify atomic.Int32
+	var sessionSeenMu sync.Mutex
+	var sessionSeenCh chan struct{}
 
 	mockEmby := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -142,6 +144,12 @@ func TestHealerHealthyPlaybackVsSoftHealVsCooldownVsHardPurge(t *testing.T) {
 				_ = json.NewEncoder(w).Encode([]map[string]any{})
 				return
 			}
+			sessionSeenMu.Lock()
+			if sessionSeenCh != nil {
+				close(sessionSeenCh)
+				sessionSeenCh = nil
+			}
+			sessionSeenMu.Unlock()
 			_ = json.NewEncoder(w).Encode([]map[string]any{
 				{
 					"Id":        "s1",
@@ -211,7 +219,7 @@ func TestHealerHealthyPlaybackVsSoftHealVsCooldownVsHardPurge(t *testing.T) {
 		EmbyAPIKey:                "key",
 		EmbyMediaPath:             tempDir,
 		EmbyPlaybackHeal:          true,
-		EmbyHealCooldown:          500 * time.Millisecond,
+		EmbyHealCooldown:          250 * time.Millisecond,
 		EmbyHardPurgeOnRepeatFail: true,
 	}
 
@@ -246,34 +254,42 @@ func TestHealerHealthyPlaybackVsSoftHealVsCooldownVsHardPurge(t *testing.T) {
 	sessionTicks.Store(40_000_000)
 	staleMedia.Store(false)
 	healer.ObservePlayback(ev)
-	time.Sleep(120 * time.Millisecond)
+	healer.WaitIdle()
 	if refreshCount.Load() != 0 {
 		t.Fatalf("expected 0 refreshes on healthy playback, got %d", refreshCount.Load())
 	}
 
 	// 2. Immediate failure (0 ticks -> disappears) with container mismatch -> triggers Soft Heal
+	seenCh := make(chan struct{})
+	sessionSeenMu.Lock()
+	sessionSeenCh = seenCh
+	sessionSeenMu.Unlock()
 	sessionTicks.Store(0)
 	sessionActive.Store(true)
 	staleMedia.Store(true)
 	healer.ObservePlayback(ev)
-	time.Sleep(30 * time.Millisecond)
+	select {
+	case <-seenCh:
+	case <-time.After(1 * time.Second):
+		t.Fatal("timed out waiting for mock /Sessions poll")
+	}
 	sessionActive.Store(false)
-	time.Sleep(140 * time.Millisecond)
+	healer.WaitIdle()
 	if refreshCount.Load() != 1 || upstreamRefreshCalls.Load() != 1 {
 		t.Fatalf("expected 1 Soft Heal refresh & upstream check, got refreshes=%d upstream=%d", refreshCount.Load(), upstreamRefreshCalls.Load())
 	}
 
-	// 3. Immediate repeat within 500ms cooldown -> suppressed!
+	// 3. Immediate repeat within 250ms cooldown -> suppressed!
 	healer.ObservePlayback(ev)
-	time.Sleep(120 * time.Millisecond)
+	healer.WaitIdle()
 	if refreshCount.Load() != 1 {
 		t.Fatalf("expected cooldown to suppress repeat heal, got refreshes=%d", refreshCount.Load())
 	}
 
 	// 4. Repeat failure AFTER cooldown with EmbyHardPurgeOnRepeatFail=true -> triggers Hard Purge!
-	time.Sleep(450 * time.Millisecond)
+	time.Sleep(cfg.EmbyHealCooldown + 20*time.Millisecond)
 	healer.ObservePlayback(ev)
-	time.Sleep(160 * time.Millisecond)
+	healer.WaitIdle()
 	if deletedNotify.Load() != 1 || createdNotify.Load() != 1 {
 		t.Fatalf("expected Hard Purge Deleted+Created notifications, got deleted=%d created=%d", deletedNotify.Load(), createdNotify.Load())
 	}
@@ -371,6 +387,8 @@ func TestHealerSkipsNotifyForUnknownItemSuppressesVIPAndMatchesYearStrippedTitle
 		upstreamCalled.Add(1)
 		return true, nil
 	})
+	healerWithSkip.watchWindow = 40 * time.Millisecond
+	healerWithSkip.pollInterval = 10 * time.Millisecond
 	healerWithSkip.SetSkipHealFunc(func(ev PlaybackEvent) bool {
 		return vipActive.Load()
 	})
@@ -381,7 +399,7 @@ func TestHealerSkipsNotifyForUnknownItemSuppressesVIPAndMatchesYearStrippedTitle
 		Season:   1,
 		Episode:  1,
 	})
-	time.Sleep(100 * time.Millisecond)
+	healerWithSkip.WaitIdle()
 	if upstreamCalled.Load() != 0 || refreshCalls.Load() != 0 {
 		t.Fatalf("expected VIP skip func to suppress healing, got upstream=%d refresh=%d", upstreamCalled.Load(), refreshCalls.Load())
 	}
