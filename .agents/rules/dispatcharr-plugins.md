@@ -21,8 +21,12 @@ Follow these rules whenever creating, modifying, testing, or packaging the Dispa
    - The companion plugin is distributed as `Fencerr-<version>.zip` (`build/fencerr/` containing `plugin.json`, `plugin.py`, `README.md`, and optional `logo.png`).
    - Keep runtime dependencies self-contained: use only the Python standard library or packages already bundled by Dispatcharr (such as `django`, `requests`). Do not rely on `external_dependencies` to auto-install third-party packages.
 
-4. **Lifecycle & Safety:**
-   - Always implement `stop(context)` to cleanly unhook/restore any wrapped Dispatcharr functions and clear module-level references on disable, reload, or delete. Keep `stop()` fast and avoid closing DB connections.
+4. **Lifecycle, Multi-Worker & Safety:**
+   - Always implement `stop(context)` to cleanly unhook/restore wrapped Dispatcharr functions (only overwriting an attribute if it is still your wrapper) and clear module-level references on disable, reload, or delete. Keep `stop()` fast, read settings from `context` rather than querying the DB inside the locked disable/delete transaction, and avoid closing DB connections.
    - Always import Dispatcharr modules via `importlib.import_module(...)` rather than reading `sys.modules.get(...)` before importing, so Python's per-module import lock waits for any concurrent startup initialization across `PluginManager` / `plugin-leader-election` threads and never returns a partially initialized module.
-   - Read settings dynamically (from `PluginConfig`) so UI setting updates take effect across worker processes without stale caching.
+   - Remember Dispatcharr v0.34+ multi-worker realities: manual `run()` actions execute on **Celery workers** (not HTTP/uWSGI proxy workers), Dispatcharr's UI does not render `action.params` (buttons send `{}`), and sibling workers unload deleted plugins without calling `stop()`—so `is_enabled()` should fail closed if `PluginConfig` is queryable and absent.
+   - Read settings dynamically from `PluginConfig`, but snapshot/cache per request rather than querying inside hot loops or log helpers. Keep DB queries lightweight on large libraries (avoid pulling full JSONB blobs unnecessarily).
    - Log through `context.get("logger")` in `run()` actions when provided, and never log credentials or stream passwords.
+
+5. **Testing Against Reality:**
+   - Keep unit tests aligned with real Dispatcharr signatures, UI action contracts, and edge cases (chunking, error paths, disabled/deleted `PluginConfig`) rather than hand-rolled mocks that encode plugin assumptions.
