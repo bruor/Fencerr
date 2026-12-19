@@ -15,4 +15,4 @@
 
 - [ ] Optional standalone Web UI dashboard served behind `ADMIN_TOKEN` showing catalog stats, drip-activation quota, and recent playback heals.
 - [ ] Optional webhooks / health notifications for repeated failed upstream probes.
-- [ ] Register `Fencerr` plugin release feed with Dispatcharr plugin directory once v2 merges to `main`.
+- [ ] Register `Fencerr` plugin release feed with Dispatcharr plugin directory.

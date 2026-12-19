@@ -1,0 +1,11 @@
+.git
+.agents
+.github
+integrations
+*_test.go
+data
+output
+*.db*
+README.md
+ROADMAP.md
+docs
