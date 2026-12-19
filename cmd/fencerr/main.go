@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -24,10 +25,8 @@ import (
 func main() {
 	syncOnce := flag.Bool("sync-once", false, "Execute a single sync pass and exit")
 	dryRun := flag.Bool("dry-run", false, "Perform dry-run (log actions without modifying disk)")
-	serveProxy := flag.Bool("serve", false, "Run HTTP playback proxy server in background")
 	batchSize := flag.Int("batch-size", 0, "Limit maximum number of items to process in --sync-once (0 = unlimited)")
 	flag.Parse()
-	_ = serveProxy
 
 	proxy.InitGlobalLogger()
 
@@ -51,13 +50,18 @@ func main() {
 	defer database.Close()
 	log.Printf("[DB] SQLite database online at: %s", dbPath)
 
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var bgWg sync.WaitGroup
+	defer bgWg.Wait()
+
 	xcClient := xc.NewClient(cfg.XCURL, cfg.XCUser, cfg.XCPassword, cfg.XCStripLanguageTags)
 	syncEngine := syncer.NewSyncer(cfg, xcClient, database)
 
 	// Series VIP Activation Callback (runs immediately when an unactivated series is played)
 	onActivation := func(seriesID int) error {
 		log.Printf("[Activation] Fast stream resolution triggered for Series ID %d...", seriesID)
-		actCtx, actCancel := context.WithTimeout(context.Background(), 25*time.Minute)
+		actCtx, actCancel := context.WithTimeout(ctx, 25*time.Minute)
 
 		unlock := syncEngine.BeginVIPActivation(actCtx, seriesID)
 		episodes, changedEpKeys, st, err := syncEngine.ResolveSeriesStreamVariants(actCtx, seriesID, false)
@@ -70,7 +74,9 @@ func main() {
 
 		// Stream variants are committed in SQLite; unblock the 302 redirect immediately
 		// and finish disk .strm creation + targeted Emby refresh asynchronously.
+		bgWg.Add(1)
 		go func() {
+			defer bgWg.Done()
 			defer actCancel()
 			defer unlock()
 			newEps, wErr := syncEngine.WriteActivatedSeriesFiles(st, episodes, changedEpKeys)
@@ -85,17 +91,17 @@ func main() {
 		return nil
 	}
 
-	// 2. Start HTTP Playback Proxy Server
+	// 2. Start HTTP Playback Proxy Server (skipped during --sync-once --dry-run)
 	proxyServer := proxy.NewServer(cfg, database, onActivation)
 	proxyServer.SetMovieRediscoveryCallback(func(movieID int) (int, string, error) {
 		log.Printf("[Proxy] Soft-deleted Movie ID %d played! Verifying/rediscovering upstream...", movieID)
-		mCtx, mCancel := context.WithTimeout(context.Background(), 1*time.Minute)
+		mCtx, mCancel := context.WithTimeout(ctx, 1*time.Minute)
 		defer mCancel()
 		return syncEngine.RediscoverMovie(mCtx, movieID)
 	})
 	proxyServer.SetSeriesRediscoveryCallback(func(seriesID int) (int, error) {
 		log.Printf("[Proxy] Soft-deleted Series ID %d played! Verifying/rediscovering upstream...", seriesID)
-		sCtx, sCancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		sCtx, sCancel := context.WithTimeout(ctx, 2*time.Minute)
 		defer sCancel()
 		return syncEngine.RediscoverSeries(sCtx, seriesID)
 	})
@@ -103,26 +109,39 @@ func main() {
 		proxyServer.SetPlaybackCallback(healer.ObservePlayback)
 	}
 	proxyServer.SetSyncCallback(func() error {
-		return syncEngine.StageCatalog(context.Background())
+		bgWg.Add(1)
+		defer bgWg.Done()
+		return syncEngine.StageCatalog(ctx)
 	})
 	if embyClient := syncEngine.EmbyClient(); embyClient != nil {
 		proxyServer.SetEmbyStatusCallback(embyClient.StatusSnapshot)
 	}
 	proxyServer.SetShardStatusCallback(syncEngine.ShardStatusSnapshot)
-	proxyServer.Start()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	proxyStarted := !(*syncOnce && *dryRun)
+	if proxyStarted {
+		proxyServer.Start()
+	}
 
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
+
+	stopProxy := func() {
+		if !proxyStarted {
+			return
+		}
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer shutdownCancel()
+		_ = proxyServer.Stop(shutdownCtx)
+	}
 
 	if *syncOnce {
 		log.Println("[Main] Executing single XC sync pass...")
 		if err := syncEngine.RunOnce(ctx, *dryRun, *batchSize); err != nil {
 			log.Printf("[Main] Error during sync pass: %v", err)
 		}
-		_ = proxyServer.Stop(ctx)
+		cancel()
+		stopProxy()
 		log.Println("[Main] Single sync pass completed. Exiting.")
 		return
 	}
@@ -131,8 +150,8 @@ func main() {
 	go func() {
 		<-sigChan
 		log.Println("[Main] Shutdown signal received. Stopping Fencerr...")
-		_ = proxyServer.Stop(ctx)
 		cancel()
+		stopProxy()
 	}()
 
 	loc, err := time.LoadLocation(cfg.TZ)

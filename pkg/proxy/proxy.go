@@ -190,6 +190,10 @@ func (s *Server) handleSyncTrigger(w http.ResponseWriter, r *http.Request) {
 
 	go func() {
 		if err := s.onSync(); err != nil {
+			if strings.Contains(err.Error(), "already in progress") {
+				log.Printf("[Proxy] Triggered catalog staging skipped: %v", err)
+				return
+			}
 			log.Printf("[Proxy] Triggered catalog staging failed: %v", err)
 		}
 	}()

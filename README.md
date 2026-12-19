@@ -154,7 +154,7 @@ Restart the Emby server/container after applying these limits so its file watche
 
 - **Playback & Health (Open for Emby / Docker):** `GET /play/movie/<id>[/<variant>]`, `GET /play/series/<id>/<season>/<episode>`, `GET /healthz`
 - **Management & Diagnostics (Protected by `ADMIN_TOKEN` via `X-Admin-Token` or `Authorization: Bearer` when set):** `POST/GET /sync`, `/stage`, `/status`, `/debug/logs`, `/debug/queue`, `/debug/pprof/`
-- **CLI Flags:** `--sync-once` (run one catalog pass and exit), `--dry-run`, `--batch-size <N>` (cap items processed during `--sync-once`), `--serve`
+- **CLI Flags:** `--sync-once` (run one catalog pass and exit), `--dry-run`, `--batch-size <N>` (cap items processed during `--sync-once`)
 
 ---
 

@@ -3,6 +3,7 @@ package syncer
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -3008,5 +3009,48 @@ func TestSafeRemoveUnderDirRejectsTraversalAndBase(t *testing.T) {
 	}
 	if _, err := os.Stat(child); !os.IsNotExist(err) {
 		t.Fatalf("expected child folder removed")
+	}
+}
+
+func TestWaitForVIPActivationsUnblocksOnContextCancelAndRejectsConcurrentStage(t *testing.T) {
+	dir := t.TempDir()
+	database, err := db.Open(filepath.Join(dir, "fencerr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	cfg := &models.Config{
+		XCURL:      "http://127.0.0.1:1",
+		XCUser:     "u",
+		XCPassword: "p",
+		OutputDir:  dir,
+	}
+	s := NewSyncer(cfg, xc.NewClient(cfg.XCURL, cfg.XCUser, cfg.XCPassword, true), database)
+
+	// 1. WaitForVIPActivations unblocks immediately on ctx cancel
+	s.activationMu.Lock()
+	s.activeActivations = 1
+	s.activationMu.Unlock()
+
+	waitCtx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		s.WaitForVIPActivations(waitCtx)
+		close(done)
+	}()
+	time.Sleep(15 * time.Millisecond)
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(1 * time.Second):
+		t.Fatal("WaitForVIPActivations hung after context cancellation")
+	}
+
+	// 2. Concurrent StageCatalog returns ErrStagingInProgress
+	s.stagingActive.Store(true)
+	defer s.stagingActive.Store(false)
+	if err := s.StageCatalog(context.Background()); !errors.Is(err, ErrStagingInProgress) {
+		t.Fatalf("expected ErrStagingInProgress, got %v", err)
 	}
 }

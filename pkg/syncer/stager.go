@@ -18,6 +18,9 @@ import (
 	"dp2strm/pkg/versioning"
 )
 
+// ErrStagingInProgress is returned when StageCatalog is called while another pass is already running.
+var ErrStagingInProgress = errors.New("catalog staging already in progress")
+
 // StageCatalog fetches categories, movies, and series from the XC source, filters adult content,
 // detects changes/multi-version movies/last_modified episode drops, and enqueues work cleanly.
 func (s *Syncer) StageCatalog(ctx context.Context) error {
@@ -28,7 +31,9 @@ func (s *Syncer) StageCatalog(ctx context.Context) error {
 		return fmt.Errorf("database required for staging")
 	}
 
-	s.stagingActive.Store(true)
+	if !s.stagingActive.CompareAndSwap(false, true) {
+		return ErrStagingInProgress
+	}
 	defer s.stagingActive.Store(false)
 
 	log.Println("[Stager] Starting XC catalog ingest & delta staging pass...")

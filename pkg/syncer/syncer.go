@@ -222,16 +222,18 @@ func (s *Syncer) BeginVIPActivation(ctx context.Context, seriesID int) func() {
 	}
 }
 
-// WaitForVIPActivations blocks while any VIP series activation is active.
+// WaitForVIPActivations blocks while any VIP series activation is active, waking immediately on ctx cancellation.
 func (s *Syncer) WaitForVIPActivations(ctx context.Context) {
+	stop := context.AfterFunc(ctx, func() {
+		s.activationMu.Lock()
+		s.activationCond.Broadcast()
+		s.activationMu.Unlock()
+	})
+	defer stop()
+
 	s.activationMu.Lock()
 	defer s.activationMu.Unlock()
-	for s.activeActivations > 0 {
-		select {
-		case <-ctx.Done():
-			return
-		default:
-		}
+	for s.activeActivations > 0 && ctx.Err() == nil {
 		s.activationCond.Wait()
 	}
 }
