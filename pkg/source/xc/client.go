@@ -28,7 +28,18 @@ var (
 	ErrAuthFailed = errors.New("XC authentication or authorization failed")
 )
 
-var xcMediaCredPathRegex = regexp.MustCompile(`(/(?:movie|series|live)/)([^/]+)/([^/]+)(/[^/?#]*)`)
+const maxXCResponseBytes int64 = 256 << 20 // 256 MiB safety cap on XC API responses
+
+var xcRetryBackoffs = [...]time.Duration{
+	250 * time.Millisecond,
+	750 * time.Millisecond,
+}
+
+var (
+	xcMediaCredPathRegex        = regexp.MustCompile(`(/(?:movie|series|live)/)([^/]+)/([^/]+)(/[^/?#]*)`)
+	xcMediaCredEncodedPathRegex = regexp.MustCompile(`(?i)(%2f(?:movie|series|live)%2f)([^&\s"]+?)(%2f)([^&\s"]+?)(%2f[^&\s"]*)`)
+	xcCredQueryFallbackRegex    = regexp.MustCompile(`(?i)((?:password|pass|username|user|token|api_key)=)[^&\s"]+`)
+)
 
 // Client communicates exclusively with an Xtream Codes (XC) player_api.php server
 // (Dispatcharr XC output or a direct XC IPTV provider).
@@ -90,37 +101,96 @@ func (c *Client) doPlayerAPI(ctx context.Context, action string, extra url.Value
 	}
 
 	reqURL := c.baseURL + "/player_api.php?" + query.Encode()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
-	if err != nil {
-		return nil, fmt.Errorf("failed to build XC request for action %q: %w", action, err)
-	}
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "Fencerr/2.0")
 
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("XC HTTP request failed (%s): %s", RedactURL(reqURL), sanitizeErr(err))
-	}
-	defer resp.Body.Close()
+	var lastErr error
+	for attempt := 0; attempt <= len(xcRetryBackoffs); attempt++ {
+		if attempt > 0 {
+			timer := time.NewTimer(xcRetryBackoffs[attempt-1])
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, fmt.Errorf("XC request canceled for %s: %s", RedactURL(reqURL), sanitizeErr(ctx.Err()))
+			case <-timer.C:
+			}
+		}
 
-	switch resp.StatusCode {
-	case http.StatusTooManyRequests:
-		return nil, ErrRateLimited
-	case http.StatusNotFound:
-		return nil, ErrNotFound
-	case http.StatusUnauthorized, http.StatusForbidden:
-		return nil, fmt.Errorf("%w (HTTP %d)", ErrAuthFailed, resp.StatusCode)
-	}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+		if err != nil {
+			return nil, fmt.Errorf("failed to build XC request for action %q: %s", action, sanitizeErr(err))
+		}
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("User-Agent", "Fencerr/2.0")
 
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("XC HTTP error %d for %s: %s", resp.StatusCode, RedactURL(reqURL), resp.Status)
-	}
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			lastErr = fmt.Errorf("XC HTTP request failed (%s): %s", RedactURL(reqURL), sanitizeErr(err))
+			if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return nil, lastErr
+			}
+			if attempt < len(xcRetryBackoffs) {
+				continue
+			}
+			return nil, lastErr
+		}
 
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read XC response for %s: %w", action, err)
+		switch resp.StatusCode {
+		case http.StatusTooManyRequests:
+			resp.Body.Close()
+			return nil, ErrRateLimited
+		case http.StatusNotFound:
+			resp.Body.Close()
+			return nil, ErrNotFound
+		case http.StatusUnauthorized, http.StatusForbidden:
+			resp.Body.Close()
+			return nil, fmt.Errorf("%w (HTTP %d)", ErrAuthFailed, resp.StatusCode)
+		}
+
+		if isTransientXCStatus(resp.StatusCode) {
+			_, _ = io.CopyN(io.Discard, resp.Body, 4096)
+			resp.Body.Close()
+			lastErr = fmt.Errorf("XC HTTP error %d for %s: %s", resp.StatusCode, RedactURL(reqURL), resp.Status)
+			if attempt < len(xcRetryBackoffs) {
+				continue
+			}
+			return nil, lastErr
+		}
+
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			resp.Body.Close()
+			return nil, fmt.Errorf("XC HTTP error %d for %s: %s", resp.StatusCode, RedactURL(reqURL), resp.Status)
+		}
+
+		limited := io.LimitReader(resp.Body, maxXCResponseBytes+1)
+		body, readErr := io.ReadAll(limited)
+		resp.Body.Close()
+		if readErr != nil {
+			lastErr = fmt.Errorf("failed to read XC response for %s: %s", action, sanitizeErr(readErr))
+			if ctx.Err() != nil || errors.Is(readErr, context.Canceled) || errors.Is(readErr, context.DeadlineExceeded) {
+				return nil, lastErr
+			}
+			if attempt < len(xcRetryBackoffs) {
+				continue
+			}
+			return nil, lastErr
+		}
+		if int64(len(body)) > maxXCResponseBytes {
+			return nil, fmt.Errorf("XC response for %s exceeded %d byte limit", action, maxXCResponseBytes)
+		}
+		return body, nil
 	}
-	return body, nil
+	return nil, lastErr
+}
+
+func isTransientXCStatus(code int) bool {
+	switch code {
+	case http.StatusInternalServerError,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
 }
 
 func sanitizeErr(err error) string {
@@ -189,10 +259,10 @@ type rawMovie struct {
 	Year               FlexInt    `json:"year"`
 	ReleaseDate        FlexString `json:"release_date"`
 	ReleaseDateCamel   FlexString `json:"releaseDate"`
-	CategoryID         FlexString `json:"category_id"`
-	CategoryIDs        []FlexInt  `json:"category_ids"`
-	CategoryName       FlexString `json:"category_name"`
-	ContainerExtension FlexString `json:"container_extension"`
+	CategoryID         FlexString   `json:"category_id"`
+	CategoryIDs        FlexIntSlice `json:"category_ids"`
+	CategoryName       FlexString   `json:"category_name"`
+	ContainerExtension FlexString   `json:"container_extension"`
 }
 
 // GetVodStreams retrieves movies from player_api.php?action=get_vod_streams (optionally filtered by categoryID).
@@ -270,9 +340,9 @@ type rawSeries struct {
 	Year             FlexInt    `json:"year"`
 	ReleaseDate      FlexString `json:"release_date"`
 	ReleaseDateCamel FlexString `json:"releaseDate"`
-	CategoryID       FlexString `json:"category_id"`
-	CategoryIDs      []FlexInt  `json:"category_ids"`
-	CategoryName     FlexString `json:"category_name"`
+	CategoryID       FlexString   `json:"category_id"`
+	CategoryIDs      FlexIntSlice `json:"category_ids"`
+	CategoryName     FlexString   `json:"category_name"`
 }
 
 // GetSeries retrieves TV series from player_api.php?action=get_series (optionally filtered by categoryID).
@@ -470,11 +540,20 @@ func parseSeriesEpisodes(raw json.RawMessage, seriesID int) ([]models.Episode, e
 		}
 	} else if trimmed[0] == '[' {
 		var flat []rawEpisode
-		if err := json.Unmarshal(trimmed, &flat); err != nil {
-			return nil, err
-		}
-		for _, ep := range flat {
-			appendEp(ep, 1)
+		if err := json.Unmarshal(trimmed, &flat); err == nil {
+			for _, ep := range flat {
+				appendEp(ep, 1)
+			}
+		} else {
+			var nested [][]rawEpisode
+			if nestedErr := json.Unmarshal(trimmed, &nested); nestedErr != nil {
+				return nil, err
+			}
+			for seasonIdx, eps := range nested {
+				for _, ep := range eps {
+					appendEp(ep, seasonIdx)
+				}
+			}
 		}
 	} else {
 		return nil, fmt.Errorf("unexpected episodes JSON shape")
@@ -590,6 +669,7 @@ func RedactURL(raw string) string {
 
 	// Fallback regex scrubbing for raw error strings containing embedded URLs
 	redacted := xcMediaCredPathRegex.ReplaceAllString(raw, "${1}***:***${4}")
-	redacted = regexp.MustCompile(`(?i)((?:password|pass|username|token|api_key)=)[^&\s"]+`).ReplaceAllString(redacted, "${1}***")
+	redacted = xcMediaCredEncodedPathRegex.ReplaceAllString(redacted, "${1}***${3}***${5}")
+	redacted = xcCredQueryFallbackRegex.ReplaceAllString(redacted, "${1}***")
 	return redacted
 }

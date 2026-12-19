@@ -68,6 +68,42 @@ func (f *FlexInt) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// FlexIntSlice unmarshals JSON arrays of ints/strings, single ints/strings, empty strings, or null into []FlexInt.
+type FlexIntSlice []FlexInt
+
+func (f *FlexIntSlice) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*f = nil
+		return nil
+	}
+	if trimmed[0] == '[' {
+		var list []FlexInt
+		if err := json.Unmarshal(trimmed, &list); err != nil {
+			return err
+		}
+		*f = list
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return err
+		}
+		s = strings.TrimSpace(s)
+		if s == "" || strings.EqualFold(s, "null") {
+			*f = nil
+			return nil
+		}
+	}
+	var single FlexInt
+	if err := single.UnmarshalJSON(trimmed); err != nil {
+		return err
+	}
+	*f = FlexIntSlice{single}
+	return nil
+}
+
 // FlexInt64 unmarshals integers, floats, numeric strings, or null into int64.
 type FlexInt64 int64
 

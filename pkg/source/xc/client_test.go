@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -236,5 +237,105 @@ func TestErrorsProbeAndCredentialRedaction(t *testing.T) {
 	redactedMeta := RedactURL(samples[4])
 	if !strings.Contains(redactedMeta, "media_type=series") || !strings.Contains(redactedMeta, "next_ep=1x2") {
 		t.Errorf("RedactURL dropped non-credential metadata hints: %q", redactedMeta)
+	}
+}
+
+func Test2DEpisodesFlexIntSliceRetriesAndSanitizedBuildError(t *testing.T) {
+	// 1. 2D episode array (PHP 0-indexed nested slices)
+	var attempts atomic.Int32
+	var rateLimitAttempts atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		switch q.Get("action") {
+		case "get_series_info":
+			_, _ = w.Write([]byte(`{
+				"info": {"name": "Nested Show"},
+				"episodes": [
+					[{"id": 500, "episode_num": 1, "title": "Special Ep"}],
+					[{"id": 501, "episode_num": 1, "title": "S1 Ep1"}, {"id": 502, "season": 1, "episode_num": 2, "title": "S1 Ep2"}]
+				]
+			}`))
+		case "get_vod_streams":
+			if q.Get("category_id") == "retry" {
+				if attempts.Add(1) == 1 {
+					w.WriteHeader(http.StatusBadGateway)
+					return
+				}
+				_, _ = w.Write([]byte(`[
+					{"stream_id": 1, "name": "Single Int", "category_ids": 10},
+					{"stream_id": 2, "name": "Single Str", "category_ids": "20"},
+					{"stream_id": 3, "name": "Empty Str", "category_ids": ""},
+					{"stream_id": 4, "name": "Null Val", "category_ids": null},
+					{"stream_id": 5, "name": "Str Slice", "category_ids": ["30"]},
+					{"stream_id": 6, "name": "Int Slice", "category_ids": [40, 41]}
+				]`))
+				return
+			}
+			rateLimitAttempts.Add(1)
+			w.WriteHeader(http.StatusTooManyRequests)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	c := NewClient(ts.URL, "alice", "supersecret", true)
+	ctx := context.Background()
+
+	info, err := c.GetSeriesInfo(ctx, 42)
+	if err != nil {
+		t.Fatalf("GetSeriesInfo(2D) error: %v", err)
+	}
+	if len(info.Episodes) != 3 {
+		t.Fatalf("expected 3 episodes from 2D array, got %d: %+v", len(info.Episodes), info.Episodes)
+	}
+	if info.Episodes[0].SeasonNumber != 0 || info.Episodes[0].ID != 500 {
+		t.Errorf("expected outer index 0 fallbackSeason for ep 500, got %+v", info.Episodes[0])
+	}
+	if info.Episodes[1].SeasonNumber != 1 || info.Episodes[2].SeasonNumber != 1 {
+		t.Errorf("expected outer index 1 / explicit season 1, got %+v", info.Episodes[1:])
+	}
+
+	// 2. Transient 502 retries once + FlexIntSlice polymorphic shapes
+	movies, err := c.GetVodStreams(ctx, "retry")
+	if err != nil {
+		t.Fatalf("GetVodStreams(retry) error: %v", err)
+	}
+	if attempts.Load() != 2 {
+		t.Errorf("expected 2 attempts on transient 502, got %d", attempts.Load())
+	}
+	wantCats := []string{"10", "20", "retry", "retry", "30", "40"}
+	if len(movies) != len(wantCats) {
+		t.Fatalf("expected %d movies, got %d", len(wantCats), len(movies))
+	}
+	for i, want := range wantCats {
+		if movies[i].CategoryID != want {
+			t.Errorf("movie[%d] CategoryID = %q, want %q", i, movies[i].CategoryID, want)
+		}
+	}
+
+	// 3. HTTP 429 fails immediately with 0 retries
+	if _, err := c.GetVodStreams(ctx, "limit"); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("expected ErrRateLimited, got %v", err)
+	}
+	if rateLimitAttempts.Load() != 1 {
+		t.Errorf("expected 0 retries on 429 (1 attempt), got %d", rateLimitAttempts.Load())
+	}
+
+	// 4. Fallback RedactURL handles user=, password=, and URL-encoded /movie/ paths
+	rawErr := `parse "http://host:8080/stream?url=http%3A%2F%2Fprov%2Fmovie%2Falice%2Fsupersecret%2F99.mkv&user=alice&password=supersecret": invalid character`
+	redactedErr := RedactURL(rawErr)
+	if strings.Contains(redactedErr, "alice") || strings.Contains(redactedErr, "supersecret") {
+		t.Errorf("fallback RedactURL leaked credentials: %q", redactedErr)
+	}
+
+	// 5. Invalid baseURL request-build error does not leak credentials
+	badClient := NewClient("http://bad\x7fhost", "alice", "supersecret", false)
+	_, err = badClient.GetVodStreams(ctx, "")
+	if err == nil {
+		t.Fatalf("expected error for invalid baseURL")
+	}
+	if strings.Contains(err.Error(), "alice") || strings.Contains(err.Error(), "supersecret") {
+		t.Errorf("request-build error leaked credentials: %v", err)
 	}
 }
