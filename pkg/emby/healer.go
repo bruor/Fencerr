@@ -15,8 +15,12 @@ import (
 	"dp2strm/pkg/sanitizer"
 )
 
-const healthyPlaybackTicks = 30_000_000  // 3 seconds in Emby ticks (1s = 10,000,000 ticks)
-const bumperMaxTicks = 15 * 10_000_000 // 15 seconds threshold for bumper cache detection
+const (
+	healthyPlaybackTicks  = 30_000_000      // 3 seconds in Emby ticks (1s = 10,000,000 ticks)
+	bumperMaxTicks        = 15 * 10_000_000 // 15 seconds threshold for bumper cache detection
+	maxHealerTrackedItems = 2048
+	healerItemTTL         = 24 * time.Hour
+)
 
 // PlaybackEvent captures the context of a /play/ redirect emitted to Emby.
 type PlaybackEvent struct {
@@ -39,6 +43,7 @@ type healRecord struct {
 	watching              bool
 	recentHits            []time.Time
 	lastHealedAt          time.Time
+	lastSeenAt            time.Time
 	softHealsSinceSuccess int
 }
 
@@ -164,11 +169,13 @@ func (h *Healer) ObservePlayback(ev PlaybackEvent) {
 	now := time.Now()
 
 	h.mu.Lock()
+	h.pruneItemsLocked(now)
 	rec, ok := h.items[key]
 	if !ok {
 		rec = &healRecord{}
 		h.items[key] = rec
 	}
+	rec.lastSeenAt = now
 	// Keep hits within last 15 seconds
 	var recent []time.Time
 	for _, t := range rec.recentHits {
@@ -187,6 +194,31 @@ func (h *Healer) ObservePlayback(ev PlaybackEvent) {
 	h.mu.Unlock()
 
 	go h.watchPlaybackOutcome(key, ev, now)
+}
+
+func (h *Healer) pruneItemsLocked(now time.Time) {
+	for k, rec := range h.items {
+		if !rec.watching && !rec.lastSeenAt.IsZero() && now.Sub(rec.lastSeenAt) > healerItemTTL {
+			delete(h.items, k)
+		}
+	}
+	for len(h.items) >= maxHealerTrackedItems {
+		oldestKey := ""
+		var oldestTime time.Time
+		for k, rec := range h.items {
+			if rec.watching {
+				continue
+			}
+			if oldestKey == "" || rec.lastSeenAt.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = rec.lastSeenAt
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(h.items, oldestKey)
+	}
 }
 
 func (h *Healer) watchPlaybackOutcome(key string, ev PlaybackEvent, startedAt time.Time) {

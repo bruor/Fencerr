@@ -1782,3 +1782,55 @@ func TestWaitForLibraryBatchSyncForShardDeleteOnlyEarlyExit(t *testing.T) {
 		}
 	})
 }
+
+func TestWaitForRTMSettleFetchesVirtualFoldersOncePerTick(t *testing.T) {
+	var vfCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/Library/VirtualFolders" {
+			n := vfCalls.Add(1)
+			// Return active refresh on first poll tick (call 1), then idle on call 2.
+			var pct *float64
+			if n == 1 {
+				v := 42.0
+				pct = &v
+			}
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"Name":            "Movies",
+					"CollectionType":  "movies",
+					"ItemId":          "100",
+					"Locations":       []string{"/media/Movies"},
+					"RefreshProgress": pct,
+					"LibraryOptions":  map[string]any{"EnableRealtimeMonitor": true},
+				},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"Items":[]}`))
+	}))
+	defer srv.Close()
+
+	c := NewClient(&models.Config{EmbyURL: srv.URL, EmbyAPIKey: "k"})
+	c.SetTimingConfig(TimingConfig{
+		PollInterval:        10 * time.Millisecond,
+		RTMSettleObservePad: 40 * time.Millisecond,
+		RTMSettleMaxObserve: 100 * time.Millisecond,
+	})
+	c.SetTestMonitorDelay(0)
+
+	ctx := context.Background()
+	if err := c.DiscoverLibraries(ctx); err != nil {
+		t.Fatal(err)
+	}
+	vfCalls.Store(0)
+
+	if interrupted := c.WaitForRTMSettle(ctx, "movie", nil); interrupted {
+		t.Fatalf("expected WaitForRTMSettle not to be interrupted")
+	}
+	// Tick 1 observes active (1 call), tick 2 observes idle (1 call) -> exactly 2 calls total (not 4).
+	if got := vfCalls.Load(); got != 2 {
+		t.Fatalf("expected exactly 2 VirtualFolders fetches (1 per poll tick), got %d", got)
+	}
+}

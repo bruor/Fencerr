@@ -386,3 +386,33 @@ func TestHealerSkipsNotifyForUnknownItemSuppressesVIPAndMatchesYearStrippedTitle
 		t.Fatalf("expected VIP skip func to suppress healing, got upstream=%d refresh=%d", upstreamCalled.Load(), refreshCalls.Load())
 	}
 }
+
+func TestHealerPrunesExpiredAndOverflowItemsWithoutEvictingActiveWatchers(t *testing.T) {
+	h := NewHealer(nil, &models.Config{}, nil, nil)
+	now := time.Now()
+
+	h.mu.Lock()
+	h.items["expired-idle"] = &healRecord{watching: false, lastSeenAt: now.Add(-healerItemTTL - time.Minute)}
+	h.items["expired-watching"] = &healRecord{watching: true, lastSeenAt: now.Add(-healerItemTTL - time.Minute)}
+	for i := 0; i < maxHealerTrackedItems; i++ {
+		h.items[filepath.Join("item", strings.Repeat("a", 1), string(rune('0'+i%10)), time.Duration(i).String())] = &healRecord{
+			watching:   false,
+			lastSeenAt: now.Add(-time.Duration(maxHealerTrackedItems-i) * time.Second),
+		}
+	}
+	h.pruneItemsLocked(now)
+	_, hasExpiredIdle := h.items["expired-idle"]
+	_, hasExpiredWatching := h.items["expired-watching"]
+	count := len(h.items)
+	h.mu.Unlock()
+
+	if hasExpiredIdle {
+		t.Errorf("expected expired idle entry to be pruned")
+	}
+	if !hasExpiredWatching {
+		t.Errorf("expected actively watching entry to be preserved")
+	}
+	if count >= maxHealerTrackedItems {
+		t.Errorf("expected len(h.items) < %d after prune before insert, got %d", maxHealerTrackedItems, count)
+	}
+}
