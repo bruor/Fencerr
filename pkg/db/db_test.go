@@ -1048,3 +1048,96 @@ func TestCrossTierShardCoalescingAndSingleShardDripCandidates(t *testing.T) {
 		t.Fatalf("GetDripActivationCandidatesSingleShard = shard=%q cands=%+v; want shard=02 ids=[501,503]", anchorShard, cands)
 	}
 }
+
+func TestDeduplicateTitleYearAndWALBusyGuard(t *testing.T) {
+	// 1. deduplicateStateRowsInTx preserves is_activated, activated_at, and last_modified on (title, year) duplicates
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "fencerr.db")
+	d, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	_, err = d.conn.Exec(`
+		INSERT INTO movie_state (movie_id, tmdb_id, title, year, folder_name, is_activated, activated_at)
+		VALUES
+			(100, '', 'Classic Film', 1995, 'Classic Film (1995)', 1, '2026-02-01 00:00:00'),
+			(200, '', 'Classic Film', 1995, 'Classic Film (1995)', 0, NULL);
+		INSERT INTO series_state (series_id, tmdb_id, title, year, folder_name, is_activated, activated_at, last_modified)
+		VALUES
+			(10, '', 'Mystery Show', 2020, 'Mystery Show (2020)', 1, '2026-01-01 12:00:00', 1700000500),
+			(20, '', 'Mystery Show', 2020, 'Mystery Show (2020)', 0, NULL, 1700000100);
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := d.conn.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := deduplicateStateRowsInTx(tx); err != nil {
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	mv, err := d.GetMovieState(200)
+	if err != nil || mv == nil || !mv.IsActivated || mv.ActivatedAt == nil {
+		t.Fatalf("expected winning movie 200 to preserve activation & activated_at, got %+v err=%v", mv, err)
+	}
+	if oldMv, _ := d.GetMovieState(100); oldMv != nil {
+		t.Fatalf("expected duplicate movie 100 deleted, got %+v", oldMv)
+	}
+	st, err := d.GetSeriesState(20)
+	if err != nil || st == nil || !st.IsActivated || st.ActivatedAt == nil || st.LastModified != 1700000500 {
+		t.Fatalf("expected winning series 20 to preserve activation, activated_at, and last_modified=1700000500, got %+v err=%v", st, err)
+	}
+	if oldSt, _ := d.GetSeriesState(10); oldSt != nil {
+		t.Fatalf("expected duplicate series 10 deleted, got %+v", oldSt)
+	}
+
+	// 2. MigrateLegacyDBFile aborts without deleting WAL sidecar when another connection blocks checkpoint
+	walDir := t.TempDir()
+	legacyPath := filepath.Join(walDir, "dp2strm.db")
+	targetPath := filepath.Join(walDir, "fencerr.db")
+
+	setupConn, err := sql.Open("sqlite", legacyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := setupConn.Exec(`PRAGMA journal_mode=WAL; CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (1);`); err != nil {
+		setupConn.Close()
+		t.Fatal(err)
+	}
+	// Hold an active write transaction open so wal_checkpoint(TRUNCATE) reports busy=1
+	txHold, err := setupConn.Begin()
+	if err != nil {
+		setupConn.Close()
+		t.Fatal(err)
+	}
+	if _, err := txHold.Exec(`INSERT INTO t VALUES (2);`); err != nil {
+		_ = txHold.Rollback()
+		setupConn.Close()
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = txHold.Rollback()
+		_ = setupConn.Close()
+	}()
+
+	if err := MigrateLegacyDBFile(targetPath); err == nil {
+		t.Fatalf("expected MigrateLegacyDBFile to abort while WAL is busy")
+	}
+	if _, err := os.Stat(targetPath); !os.IsNotExist(err) {
+		t.Fatalf("expected fencerr.db not to be created on busy WAL abort")
+	}
+	if _, err := os.Stat(legacyPath); err != nil {
+		t.Fatalf("expected dp2strm.db to remain intact: %v", err)
+	}
+	if _, err := os.Stat(legacyPath + "-wal"); err != nil {
+		t.Fatalf("expected dp2strm.db-wal to remain intact: %v", err)
+	}
+}

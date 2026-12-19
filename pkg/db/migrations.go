@@ -490,27 +490,37 @@ func deduplicateStateRowsInTx(tx *sql.Tx) error {
 		return pairs
 	}
 
-	// Preserve activation flag on winning rows before pruning duplicates
-	_, _ = tx.Exec(`
-		UPDATE movie_state SET is_activated = 1
-		WHERE movie_id IN (
-			SELECT MAX(movie_id) FROM movie_state WHERE tmdb_id != '' AND tmdb_id != '0'
-			GROUP BY tmdb_id HAVING COUNT(*) > 1 AND SUM(is_activated) > 0
-		);
-	`)
-	_, _ = tx.Exec(`
-		UPDATE series_state SET is_activated = 1
-		WHERE series_id IN (
-			SELECT MAX(series_id) FROM series_state WHERE tmdb_id != '' AND tmdb_id != '0'
-			GROUP BY tmdb_id HAVING COUNT(*) > 1 AND SUM(is_activated) > 0
-		);
-	`)
-
+	// Preserve activation flag, activated_at, and series last_modified on winning rows
+	// for both tmdb_id and (title, year) duplicate groups before pruning losers.
 	for _, p := range collectPairs("movie_state", "movie_id") {
+		if _, err := tx.Exec(`
+			UPDATE movie_state
+			SET is_activated = CASE
+					WHEN is_activated = 1 OR EXISTS (SELECT 1 FROM movie_state o WHERE o.movie_id = ? AND o.is_activated = 1)
+					THEN 1 ELSE 0 END,
+				activated_at = COALESCE(activated_at, (SELECT o.activated_at FROM movie_state o WHERE o.movie_id = ?))
+			WHERE movie_id = ?
+		`, p[0], p[0], p[1]); err != nil {
+			return fmt.Errorf("failed to preserve winning movie_state metadata for %d -> %d: %w", p[0], p[1], err)
+		}
 		transfer("movie", p[0], p[1])
 		_, _ = tx.Exec(`DELETE FROM movie_state WHERE movie_id = ?`, p[0])
 	}
 	for _, p := range collectPairs("series_state", "series_id") {
+		if _, err := tx.Exec(`
+			UPDATE series_state
+			SET is_activated = CASE
+					WHEN is_activated = 1 OR EXISTS (SELECT 1 FROM series_state o WHERE o.series_id = ? AND o.is_activated = 1)
+					THEN 1 ELSE 0 END,
+				activated_at = COALESCE(activated_at, (SELECT o.activated_at FROM series_state o WHERE o.series_id = ?)),
+				last_modified = CASE
+					WHEN COALESCE(last_modified, 0) >= COALESCE((SELECT o.last_modified FROM series_state o WHERE o.series_id = ?), 0)
+					THEN last_modified
+					ELSE (SELECT o.last_modified FROM series_state o WHERE o.series_id = ?) END
+			WHERE series_id = ?
+		`, p[0], p[0], p[0], p[0], p[1]); err != nil {
+			return fmt.Errorf("failed to preserve winning series_state metadata for %d -> %d: %w", p[0], p[1], err)
+		}
 		transfer("series", p[0], p[1])
 		_, _ = tx.Exec(`DELETE FROM series_state WHERE series_id = ?`, p[0])
 	}

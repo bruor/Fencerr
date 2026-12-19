@@ -395,6 +395,8 @@ func (s *Syncer) stageMovies(ctx context.Context, movies []models.Movie, exclude
 
 		keepKeys := make(map[string]bool, len(versions))
 		anyStreamChanged := false
+		movieDir := models.ItemFolderDir(s.cfg.OutputDir, "movie", effectiveShard, folderName)
+		var changedStrmPaths []string
 		for _, v := range versions {
 			keepKeys[v.VariantKey] = true
 			targetURL := xc.BuildMovieURL(playbackBase, s.cfg.XCUser, s.cfg.XCPassword, v.StreamID, v.Container)
@@ -409,16 +411,15 @@ func (s *Syncer) stageMovies(ctx context.Context, movies []models.Movie, exclude
 			})
 			if vErr == nil && changed {
 				anyStreamChanged = true
+				changedStrmPaths = append(changedStrmPaths, filepath.Join(movieDir, MovieVariantFilename(grp.cleanTitle, grp.year, v.VariantKey, string(v.Quality))))
 			}
 		}
 		_ = s.database.DeleteMovieVariantsNotIn(canonicalID, keepKeys)
 
 		variantCountChanged := len(existingVariantsBefore) != len(versions)
 
-		if anyStreamChanged && !isNew {
-			movieDir := models.ItemFolderDir(s.cfg.OutputDir, "movie", effectiveShard, folderName)
-			strmPath := filepath.Join(movieDir, sanitizer.BuildMovieFilename(grp.cleanTitle, grp.year))
-			if s.healer != nil {
+		if anyStreamChanged && !isNew && s.healer != nil {
+			for _, strmPath := range changedStrmPaths {
 				_ = s.healer.InvalidateItemInShard(ctx, "movie", effectiveShard, grp.tmdbID, grp.imdbID, grp.cleanTitle, folderName, 0, 0, strmPath)
 			}
 		}
@@ -618,14 +619,19 @@ func (s *Syncer) detectDisappearedSeries(passStart time.Time, seenIDs map[int]bo
 }
 
 func (s *Syncer) massDeleteGuardrailTripped(label string, newlyMissing, alreadyPending, totalTracked int) bool {
+	totalMissing := newlyMissing + alreadyPending
 	if totalTracked <= 100 {
+		if totalTracked >= 5 && newlyMissing > 0 && totalMissing >= totalTracked {
+			log.Printf("[Stager] Safety guardrail tripped: all %d tracked %s missing (empty upstream response guard)! Aborting soft-deletions.",
+				totalTracked, label)
+			return true
+		}
 		return false
 	}
 	pct := s.cfg.MassDeleteGuardrailPct
 	if pct <= 0 {
 		pct = 5.0
 	}
-	totalMissing := newlyMissing + alreadyPending
 	if float64(totalMissing) > float64(totalTracked)*(pct/100.0) {
 		log.Printf("[Stager] Safety guardrail tripped: %d of %d %s (%.1f%% > %.1f%%) missing! Aborting soft-deletions.",
 			totalMissing, totalTracked, label, float64(totalMissing)/float64(totalTracked)*100.0, pct)

@@ -273,16 +273,28 @@ func (s *Syncer) ReconcileDiskState(ctx context.Context) error {
 			}
 
 			expectedIdent := strm.FormatMovieIdentifier(mst.TMDBID, mst.IMDBID, mst.MovieID)
-			expectedURL := strm.GenerateMovieProxyURL(s.cfg, expectedIdent, "base")
-			strmFilename := sanitizer.BuildMovieFilename(cleanTitle, mst.Year)
-			strmPath := filepath.Join(movieDir, strmFilename)
-			if b, rErr := os.ReadFile(strmPath); rErr != nil {
+			variants, vErr := s.database.GetMovieStreamVariants(mst.MovieID)
+			if vErr != nil {
 				needsReconcile = true
-			} else if strings.TrimSpace(string(b)) != strings.TrimSpace(expectedURL) {
-				if strm.IsOnlyBaseURLMismatch(string(b), expectedURL) {
-					urlMismatchMap[urlMigrateLocation{itemType: "movie", shard: mst.Shard}] = true
-				} else {
-					needsReconcile = true
+			} else {
+				if len(variants) == 0 {
+					variants = []*db.StreamVariant{{VariantKey: "base", Quality: string(models.QualityBase)}}
+				}
+				for _, v := range variants {
+					expectedURL := strm.GenerateMovieProxyURL(s.cfg, expectedIdent, v.VariantKey)
+					strmFilename := MovieVariantFilename(cleanTitle, mst.Year, v.VariantKey, v.Quality)
+					strmPath := filepath.Join(movieDir, strmFilename)
+					if b, rErr := os.ReadFile(strmPath); rErr != nil {
+						needsReconcile = true
+						break
+					} else if strings.TrimSpace(string(b)) != strings.TrimSpace(expectedURL) {
+						if strm.IsOnlyBaseURLMismatch(string(b), expectedURL) {
+							urlMismatchMap[urlMigrateLocation{itemType: "movie", shard: mst.Shard}] = true
+						} else {
+							needsReconcile = true
+							break
+						}
+					}
 				}
 			}
 

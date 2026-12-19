@@ -40,7 +40,15 @@ func MigrateLegacyDBFile(targetPath string) error {
 	if err != nil {
 		return fmt.Errorf("failed to open legacy db %s for checkpoint: %w", legacyPath, err)
 	}
-	_, _ = legacyConn.Exec("PRAGMA wal_checkpoint(TRUNCATE);")
+	var busy, logPages, checkpointed int
+	if cpErr := legacyConn.QueryRow("PRAGMA wal_checkpoint(TRUNCATE);").Scan(&busy, &logPages, &checkpointed); cpErr != nil {
+		_ = legacyConn.Close()
+		return fmt.Errorf("failed to checkpoint legacy db %s: %w", legacyPath, cpErr)
+	}
+	if busy != 0 || (logPages > 0 && checkpointed < logPages) {
+		_ = legacyConn.Close()
+		return fmt.Errorf("incomplete WAL checkpoint on legacy db %s (busy=%d, log=%d, checkpointed=%d)", legacyPath, busy, logPages, checkpointed)
+	}
 	if closeErr := legacyConn.Close(); closeErr != nil {
 		return fmt.Errorf("failed to close legacy db %s after checkpoint: %w", legacyPath, closeErr)
 	}

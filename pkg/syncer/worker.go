@@ -474,35 +474,44 @@ func (s *Syncer) processQueueTaskInBatch(ctx context.Context, task *models.Queue
 			existedBefore = dirHasAnySTRM(models.ItemFolderDir(s.cfg.OutputDir, "series", st.Shard, canonicalFolder))
 			s.waitAutoActivatePace(ctx)
 			createdEps, pErr := s.PopulateActivatedSeries(ctx, st.SeriesID, false)
-			if pErr == nil && createdEps > 0 {
-				if refreshed, gErr := s.database.GetSeriesState(st.SeriesID); gErr == nil && refreshed != nil {
+			if pErr == nil {
+				refreshed, gErr := s.database.GetSeriesState(st.SeriesID)
+				if gErr == nil && refreshed != nil {
 					st = refreshed
 				}
-				if st.FolderName == "" {
-					st.FolderName = canonicalFolder
+				if createdEps > 0 {
+					if st.FolderName == "" {
+						st.FolderName = canonicalFolder
+					}
+					_ = s.database.RecordActivationAudit(st.SeriesID, "auto")
+					sum.Shard = st.Shard
+					sum.EpisodeFiles = createdEps
+					sum.IsAutoActivate = true
+					sample := &batchSample{
+						itemType:   "series",
+						shard:      st.Shard,
+						tmdbID:     st.TMDBID,
+						imdbID:     st.IMDBID,
+						title:      st.Title,
+						folderName: st.FolderName,
+					}
+					if !existedBefore {
+						sum.Pass1Files = 1
+						sum.Sample = sample
+					} else {
+						sum.EpisodeSample = sample
+						sum.ActivatedSeries = &activatedSeriesRef{SeriesID: st.SeriesID, ForceS01E01: true}
+					}
+					log.Printf("[Ingest] Direct-activated new series %q (ID %d, %d episode(s)) inline in shard %q.",
+						st.Title, st.SeriesID, createdEps, st.Shard)
+					return nil, sum
 				}
-				_ = s.database.RecordActivationAudit(st.SeriesID, "auto")
-				sum.Shard = st.Shard
-				sum.EpisodeFiles = createdEps
-				sum.IsAutoActivate = true
-				sample := &batchSample{
-					itemType:   "series",
-					shard:      st.Shard,
-					tmdbID:     st.TMDBID,
-					imdbID:     st.IMDBID,
-					title:      st.Title,
-					folderName: st.FolderName,
+				if st != nil && st.IsActivated {
+					sum.Shard = st.Shard
+					log.Printf("[Ingest] Inline direct-activation left series %q (ID %d) activated with 0 new files; skipping placeholder shell.",
+						st.Title, st.SeriesID)
+					return nil, sum
 				}
-				if !existedBefore {
-					sum.Pass1Files = 1
-					sum.Sample = sample
-				} else {
-					sum.EpisodeSample = sample
-					sum.ActivatedSeries = &activatedSeriesRef{SeriesID: st.SeriesID, ForceS01E01: true}
-				}
-				log.Printf("[Ingest] Direct-activated new series %q (ID %d, %d episode(s)) inline in shard %q.",
-					st.Title, st.SeriesID, createdEps, st.Shard)
-				return nil, sum
 			}
 			if pErr != nil {
 				log.Printf("[Ingest] Inline direct-activation skipped for series %q (ID %d): %v; falling back to placeholder shell.", st.Title, st.SeriesID, pErr)

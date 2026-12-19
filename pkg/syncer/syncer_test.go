@@ -19,7 +19,9 @@ import (
 	"dp2strm/pkg/emby"
 	"dp2strm/pkg/models"
 	"dp2strm/pkg/nfo"
+	"dp2strm/pkg/sanitizer"
 	"dp2strm/pkg/source/xc"
+	"dp2strm/pkg/strm"
 )
 
 func TestUnifiedPass1MultiVersionAdultFilterAndZeroNFOArtwork(t *testing.T) {
@@ -3052,5 +3054,132 @@ func TestWaitForVIPActivationsUnblocksOnContextCancelAndRejectsConcurrentStage(t
 	defer s.stagingActive.Store(false)
 	if err := s.StageCatalog(context.Background()); !errors.Is(err, ErrStagingInProgress) {
 		t.Fatalf("expected ErrStagingInProgress, got %v", err)
+	}
+}
+
+func TestInlineActivationZeroNewFilesMulti4KReconcileAndSmallLibGuardrail(t *testing.T) {
+	dir := t.TempDir()
+	database, err := db.Open(filepath.Join(dir, "fencerr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	mockXC := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Query().Get("action") == "get_series_info" {
+			_, _ = w.Write([]byte(`{
+				"info": {"name": "Already Present Show", "tmdb_id": "5555", "release_date": "2024-01-01"},
+				"episodes": {
+					"1": [{"id": 9001, "season": 1, "episode_num": 1, "title": "Pilot", "container_extension": "mkv"}]
+				}
+			}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer mockXC.Close()
+
+	cfg := &models.Config{
+		XCURL:                  mockXC.URL,
+		XCUser:                 "u",
+		XCPassword:             "p",
+		URL:                    "http://fencerr:8080",
+		OutputDir:              dir,
+		AutoActivateDailyLimit: 5,
+		AutoActivateBatchSize:  5,
+		AutoActivateInterval:   time.Hour,
+	}
+	s := NewSyncer(cfg, xc.NewClient(cfg.XCURL, cfg.XCUser, cfg.XCPassword, true), database)
+	ctx := context.Background()
+
+	// 1. Inline activation returning (0, nil) with IsActivated=true must NOT write placeholder S01E01.nfo
+	folder := sanitizer.BuildFolderName("Already Present Show", 2024, "5555", "")
+	_, _, _, _, err = database.UpsertSeriesFromSync(db.SeriesState{
+		SeriesID:     77,
+		TMDBID:       "5555",
+		Title:        "Already Present Show",
+		Year:         2024,
+		FolderName:   folder,
+		LastModified: 1700000000,
+	}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	epDir := filepath.Join(models.ItemFolderDir(dir, "series", "", folder), "Season 01")
+	if err := os.MkdirAll(epDir, 0777); err != nil {
+		t.Fatal(err)
+	}
+	epURL := strm.GenerateSeriesProxyURL(cfg, strm.FormatSeriesIdentifier("5555", "", 77), 1, 1, "base")
+	epStrm := filepath.Join(epDir, "Already Present Show - S01E01.strm")
+	if _, err := strm.WriteSTRMFileDetailed(epStrm, epURL); err != nil {
+		t.Fatal(err)
+	}
+
+	taskErr, _ := s.processQueueTaskInBatch(ctx, &models.QueueItem{ItemType: "series", ItemID: 77, Action: "write_series_shell"}, 0, 50)
+	if taskErr != nil {
+		t.Fatalf("write_series_shell failed: %v", taskErr)
+	}
+	placeholderNFO := filepath.Join(epDir, "Already Present Show - S01E01.nfo")
+	if _, statErr := os.Stat(placeholderNFO); !os.IsNotExist(statErr) {
+		t.Fatalf("expected no placeholder S01E01.nfo when inline activation left series activated, statErr=%v", statErr)
+	}
+	stAfter, err := database.GetSeriesState(77)
+	if err != nil || stAfter == nil || !stAfter.IsActivated {
+		t.Fatalf("expected series 77 activated, got %+v err=%v", stAfter, err)
+	}
+
+	// 2. Multi-4K-only movie (variants 4k and 4k-2, no base) must reconcile cleanly with 0 queued tasks
+	mvFolder := sanitizer.BuildFolderName("Dune", 2021, "438631", "")
+	_, _, _, err = database.UpsertMovieFromSync(db.MovieState{
+		MovieID:     88,
+		TMDBID:      "438631",
+		Title:       "Dune",
+		Year:        2021,
+		FolderName:  mvFolder,
+		IsActivated: true,
+	}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mvDir := models.ItemFolderDir(dir, "movie", "", mvFolder)
+	if err := os.MkdirAll(mvDir, 0777); err != nil {
+		t.Fatal(err)
+	}
+	ident := strm.FormatMovieIdentifier("438631", "", 88)
+	for _, v := range []db.StreamVariant{
+		{ItemID: 88, ItemType: "movie", VariantKey: "4k", Quality: "4K", StreamID: "8801", ContainerExtension: "mkv", TargetURL: xc.BuildMovieURL(mockXC.URL, "u", "p", 8801, "mkv")},
+		{ItemID: 88, ItemType: "movie", VariantKey: "4k-2", Quality: "4K", StreamID: "8802", ContainerExtension: "mkv", TargetURL: xc.BuildMovieURL(mockXC.URL, "u", "p", 8802, "mkv")},
+	} {
+		vv := v
+		if _, err := database.SaveStreamVariant(&vv); err != nil {
+			t.Fatal(err)
+		}
+		fname := MovieVariantFilename("Dune", 2021, vv.VariantKey, vv.Quality)
+		pURL := strm.GenerateMovieProxyURL(cfg, ident, vv.VariantKey)
+		if _, err := strm.WriteSTRMFileDetailed(filepath.Join(mvDir, fname), pURL); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.ReconcileDiskState(ctx); err != nil {
+		t.Fatalf("ReconcileDiskState error: %v", err)
+	}
+	queuedMovies, err := database.GetQueuedItemIDsMap("movie")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if queuedMovies[88] {
+		t.Fatalf("expected multi-4K-only movie 88 not to be re-queued by ReconcileDiskState")
+	}
+
+	// 3. Small-library empty-response wipe guardrail
+	if !s.massDeleteGuardrailTripped("movies", 5, 0, 5) {
+		t.Errorf("expected guardrail to trip when 5/5 tracked movies vanish")
+	}
+	if s.massDeleteGuardrailTripped("movies", 4, 0, 5) {
+		t.Errorf("expected guardrail not to trip when 4/5 tracked movies vanish")
+	}
+	if s.massDeleteGuardrailTripped("movies", 4, 0, 4) {
+		t.Errorf("expected guardrail not to trip for <5 tracked movies")
 	}
 }
