@@ -30,21 +30,14 @@ type Syncer struct {
 	workerWg       sync.WaitGroup
 
 	// VIP activation lock
-	activationMu      sync.Mutex
-	activationCond    *sync.Cond
-	activeActivations int64
-	activeSeriesVIP   map[int]int
-	interruptedScan   bool
+	vip *vipGate
 
 	// Pending upstream last_modified stamps captured by StageCatalog for activated series
 	pendingModMu sync.Mutex
 	pendingMod   map[int]int64
 
 	// Pace tracking for drip activations and reconciler placeholder backfill
-	paceMu                      sync.Mutex
-	lastAutoActivatePace        time.Time
-	reconcileRefreshPace        time.Duration
-	hasTestReconcileRefreshPace bool
+	drip dripScheduler
 
 	// Queue progress & Emby scan duration metrics
 	progressMu         sync.Mutex
@@ -54,39 +47,23 @@ type Syncer struct {
 	lastScanDuration   time.Duration
 
 	// Sharding & overnight legacy resharding state
-	shardMu              sync.RWMutex
-	effectiveShardCount  int
-	movieShardingEnabled bool
-	tvShardingEnabled    bool
-	migrateWindow        models.TimeWindow
-	migrateWindowEnabled bool
-	tzLoc                *time.Location
-	lastPlaybackPauseLog time.Time
-	lastPlaybackCheck    time.Time
-	lastPlaybackActive   bool
-	reshardSkipUntil     map[string]time.Time
-	nowFn                func() time.Time
-	readInotifyFn        func() (int, bool)
+	shard resharder
 
 	// Shard-scoped zero-XC .strm base-URL migration state
-	urlMigrateMu         sync.Mutex
-	urlMigrateAll        bool
-	urlMigrateRoots      map[urlMigrateLocation]bool
-	urlRewriteChunkLimit int
+	urlMig urlMigrator
 }
 
 // NewSyncer initializes a unified v2 Syncer.
 func NewSyncer(cfg *models.Config, source *xc.Client, database *db.DB) *Syncer {
 	embyClient := emby.NewClient(cfg)
 	s := &Syncer{
-		cfg:             cfg,
-		source:          source,
-		embyClient:      embyClient,
-		database:        database,
-		activeSeriesVIP: make(map[int]int),
-		pendingMod:      make(map[int]int64),
+		cfg:        cfg,
+		source:     source,
+		embyClient: embyClient,
+		database:   database,
+		vip:        newVIPGate(),
+		pendingMod: make(map[int]int64),
 	}
-	s.activationCond = sync.NewCond(&s.activationMu)
 	var probeFn func(context.Context, string) (int, error)
 	if source != nil {
 		probeFn = source.ProbeStreamURL
@@ -96,25 +73,6 @@ func NewSyncer(cfg *models.Config, source *xc.Client, database *db.DB) *Syncer {
 		return ev.ItemType == "series" && s.IsSeriesVIPActivationInProgress(ev.ItemID)
 	})
 	return s
-}
-
-// SetTestReconcileRefreshPace overrides the pacing delay between reconciler S01E01 refreshes during tests.
-func (s *Syncer) SetTestReconcileRefreshPace(d time.Duration) {
-	s.mu.Lock()
-	s.reconcileRefreshPace = d
-	s.hasTestReconcileRefreshPace = true
-	s.mu.Unlock()
-}
-
-func (s *Syncer) effectiveReconcileRefreshPace() time.Duration {
-	s.mu.Lock()
-	hasOverride := s.hasTestReconcileRefreshPace
-	override := s.reconcileRefreshPace
-	s.mu.Unlock()
-	if hasOverride {
-		return override
-	}
-	return 1 * time.Second
 }
 
 // EmbyClient returns the Syncer's Emby API client.
@@ -170,86 +128,28 @@ func (s *Syncer) consumePendingSeriesLastMod(seriesID int) int64 {
 // BeginVIPActivation acquires a reference-counted VIP activation lock, interrupts any active
 // Emby global library scan, and pauses background batch workers until VIP work finishes.
 func (s *Syncer) BeginVIPActivation(ctx context.Context, seriesID int) func() {
-	s.activationMu.Lock()
-	s.activeActivations++
-	if s.activeSeriesVIP == nil {
-		s.activeSeriesVIP = make(map[int]int)
-	}
-	s.activeSeriesVIP[seriesID]++
-	activeCount := s.activeActivations
-	s.activationMu.Unlock()
-
-	log.Printf("[VIP Activation] VIP lock acquired for Series ID %d (active: %d). Pausing background batch workers...", seriesID, activeCount)
-	if cancelled, _ := s.CancelRunningEmbyScan(ctx); cancelled {
-		s.activationMu.Lock()
-		s.interruptedScan = true
-		s.activationMu.Unlock()
-	}
-
-	return func() {
-		s.activationMu.Lock()
-		s.activeActivations--
-		if s.activeActivations < 0 {
-			s.activeActivations = 0
-		}
-		if s.activeSeriesVIP != nil {
-			s.activeSeriesVIP[seriesID]--
-			if s.activeSeriesVIP[seriesID] <= 0 {
-				delete(s.activeSeriesVIP, seriesID)
-			}
-		}
-		remaining := s.activeActivations
-		shouldRecallScan := false
-		if remaining == 0 {
-			shouldRecallScan = s.interruptedScan
-			s.interruptedScan = false
-		}
-		s.activationMu.Unlock()
-
-		if remaining == 0 {
-			if shouldRecallScan && s.embyClient != nil && s.embyClient.IsConfigured() {
-				log.Println("[VIP Activation] Recalling interrupted Emby library scan before resuming background workers...")
-				_ = s.embyClient.TriggerGlobalRefresh(ctx)
-				time.Sleep(2 * time.Second)
-			}
-			s.activationMu.Lock()
-			s.activationCond.Broadcast()
-			s.activationMu.Unlock()
-			log.Println("[VIP Activation] All VIP series activations completed. Resuming background workers.")
-		} else {
-			log.Printf("[VIP Activation] VIP activation for Series ID %d completed (%d still active).", seriesID, remaining)
+	var recall func(context.Context)
+	if s.embyClient != nil && s.embyClient.IsConfigured() {
+		recall = func(rCtx context.Context) {
+			_ = s.embyClient.TriggerGlobalRefresh(rCtx)
 		}
 	}
+	return s.vip.begin(ctx, seriesID, s.CancelRunningEmbyScan, recall)
 }
 
 // WaitForVIPActivations blocks while any VIP series activation is active, waking immediately on ctx cancellation.
 func (s *Syncer) WaitForVIPActivations(ctx context.Context) {
-	stop := context.AfterFunc(ctx, func() {
-		s.activationMu.Lock()
-		s.activationCond.Broadcast()
-		s.activationMu.Unlock()
-	})
-	defer stop()
-
-	s.activationMu.Lock()
-	defer s.activationMu.Unlock()
-	for s.activeActivations > 0 && ctx.Err() == nil {
-		s.activationCond.Wait()
-	}
+	s.vip.wait(ctx)
 }
 
 // IsVIPActivationInProgress returns true if any VIP series activation is active.
 func (s *Syncer) IsVIPActivationInProgress() bool {
-	s.activationMu.Lock()
-	defer s.activationMu.Unlock()
-	return s.activeActivations > 0
+	return s.vip.isActive()
 }
 
 // IsSeriesVIPActivationInProgress returns true if a VIP activation for seriesID is currently active.
 func (s *Syncer) IsSeriesVIPActivationInProgress(seriesID int) bool {
-	s.activationMu.Lock()
-	defer s.activationMu.Unlock()
-	return s.activeSeriesVIP[seriesID] > 0
+	return s.vip.isSeriesActive(seriesID)
 }
 
 // IsStagingInProgress returns true while StageCatalog is running.

@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"dp2strm/pkg/db"
@@ -19,25 +20,41 @@ import (
 
 const activeShardCountMetaKey = "active_shard_count"
 
+type resharder struct {
+	mu                   sync.RWMutex
+	effectiveShardCount  int
+	movieShardingEnabled bool
+	tvShardingEnabled    bool
+	migrateWindow        models.TimeWindow
+	migrateWindowEnabled bool
+	tzLoc                *time.Location
+	lastPlaybackPauseLog time.Time
+	lastPlaybackCheck    time.Time
+	lastPlaybackActive   bool
+	skipUntil            map[string]time.Time
+	nowFn                func() time.Time
+	readInotifyFn        func() (int, bool)
+}
+
 // SetTestClock overrides time.Now lookups for deterministic migration-window tests.
 func (s *Syncer) SetTestClock(fn func() time.Time) {
-	s.shardMu.Lock()
-	s.nowFn = fn
-	s.shardMu.Unlock()
+	s.shard.mu.Lock()
+	s.shard.nowFn = fn
+	s.shard.mu.Unlock()
 }
 
 // SetTestInotifyReader overrides /proc/sys/fs/inotify/max_user_instances reads during tests.
 func (s *Syncer) SetTestInotifyReader(fn func() (int, bool)) {
-	s.shardMu.Lock()
-	s.readInotifyFn = fn
-	s.shardMu.Unlock()
+	s.shard.mu.Lock()
+	s.shard.readInotifyFn = fn
+	s.shard.mu.Unlock()
 }
 
 func (s *Syncer) nowInTZ() time.Time {
-	s.shardMu.RLock()
-	fn := s.nowFn
-	loc := s.tzLoc
-	s.shardMu.RUnlock()
+	s.shard.mu.RLock()
+	fn := s.shard.nowFn
+	loc := s.shard.tzLoc
+	s.shard.mu.RUnlock()
 
 	var now time.Time
 	if fn != nil {
@@ -52,9 +69,9 @@ func (s *Syncer) nowInTZ() time.Time {
 }
 
 func (s *Syncer) readInotifyMaxUserInstances() (int, bool) {
-	s.shardMu.RLock()
-	fn := s.readInotifyFn
-	s.shardMu.RUnlock()
+	s.shard.mu.RLock()
+	fn := s.shard.readInotifyFn
+	s.shard.mu.RUnlock()
 	if fn != nil {
 		return fn()
 	}
@@ -241,14 +258,14 @@ func (s *Syncer) InitializeSharding(ctx context.Context) {
 		}
 	}
 
-	s.shardMu.Lock()
-	s.effectiveShardCount = resolvedCount
-	s.movieShardingEnabled = resolvedCount > 0 && movieReady
-	s.tvShardingEnabled = resolvedCount > 0 && tvReady
-	s.migrateWindow = win
-	s.migrateWindowEnabled = winEnabled
-	s.tzLoc = loc
-	s.shardMu.Unlock()
+	s.shard.mu.Lock()
+	s.shard.effectiveShardCount = resolvedCount
+	s.shard.movieShardingEnabled = resolvedCount > 0 && movieReady
+	s.shard.tvShardingEnabled = resolvedCount > 0 && tvReady
+	s.shard.migrateWindow = win
+	s.shard.migrateWindowEnabled = winEnabled
+	s.shard.tzLoc = loc
+	s.shard.mu.Unlock()
 
 	if resolvedCount > 0 {
 		winDesc := "disabled"
@@ -292,9 +309,9 @@ func (s *Syncer) EffectiveShardCount() int {
 	if s == nil {
 		return 0
 	}
-	s.shardMu.RLock()
-	defer s.shardMu.RUnlock()
-	return s.effectiveShardCount
+	s.shard.mu.RLock()
+	defer s.shard.mu.RUnlock()
+	return s.shard.effectiveShardCount
 }
 
 // IsShardingEnabledFor reports whether new items/batches of itemType write into shards.
@@ -302,22 +319,22 @@ func (s *Syncer) IsShardingEnabledFor(itemType string) bool {
 	if s == nil {
 		return false
 	}
-	s.shardMu.RLock()
-	defer s.shardMu.RUnlock()
-	if s.effectiveShardCount <= 0 {
+	s.shard.mu.RLock()
+	defer s.shard.mu.RUnlock()
+	if s.shard.effectiveShardCount <= 0 {
 		return false
 	}
 	if itemType == "series" {
-		return s.tvShardingEnabled
+		return s.shard.tvShardingEnabled
 	}
-	return s.movieShardingEnabled
+	return s.shard.movieShardingEnabled
 }
 
 func (s *Syncer) targetShardForItem(itemType string, itemID int, tmdbID, imdbID, title string, year int) string {
-	s.shardMu.RLock()
-	enabled := s.effectiveShardCount > 0 && ((itemType == "series" && s.tvShardingEnabled) || (itemType != "series" && s.movieShardingEnabled))
-	cnt := s.effectiveShardCount
-	s.shardMu.RUnlock()
+	s.shard.mu.RLock()
+	enabled := s.shard.effectiveShardCount > 0 && ((itemType == "series" && s.shard.tvShardingEnabled) || (itemType != "series" && s.shard.movieShardingEnabled))
+	cnt := s.shard.effectiveShardCount
+	s.shard.mu.RUnlock()
 	if !enabled {
 		return ""
 	}
@@ -365,12 +382,12 @@ func (s *Syncer) ShardStatusSnapshot() map[string]any {
 	if s == nil {
 		return map[string]any{"enabled": false}
 	}
-	s.shardMu.RLock()
-	cnt := s.effectiveShardCount
-	mEnabled := s.movieShardingEnabled
-	tvEnabled := s.tvShardingEnabled
-	winEnabled := s.migrateWindowEnabled
-	s.shardMu.RUnlock()
+	s.shard.mu.RLock()
+	cnt := s.shard.effectiveShardCount
+	mEnabled := s.shard.movieShardingEnabled
+	tvEnabled := s.shard.tvShardingEnabled
+	winEnabled := s.shard.migrateWindowEnabled
+	s.shard.mu.RUnlock()
 
 	winStr := ""
 	if s.cfg != nil && winEnabled {
@@ -398,10 +415,10 @@ func (s *Syncer) ShardStatusSnapshot() map[string]any {
 }
 
 func (s *Syncer) logThrottledPlaybackPause(msg string) {
-	s.shardMu.Lock()
-	defer s.shardMu.Unlock()
-	if s.lastPlaybackPauseLog.IsZero() || time.Since(s.lastPlaybackPauseLog) >= 5*time.Minute {
-		s.lastPlaybackPauseLog = time.Now()
+	s.shard.mu.Lock()
+	defer s.shard.mu.Unlock()
+	if s.shard.lastPlaybackPauseLog.IsZero() || time.Since(s.shard.lastPlaybackPauseLog) >= 5*time.Minute {
+		s.shard.lastPlaybackPauseLog = time.Now()
 		log.Println(msg)
 	}
 }
@@ -410,40 +427,40 @@ func (s *Syncer) isEmbyPlaybackActiveForReshard(ctx context.Context, now time.Ti
 	if s.embyClient == nil || !s.embyClient.IsConfigured() {
 		return false
 	}
-	s.shardMu.RLock()
-	cached := s.lastPlaybackActive && !s.lastPlaybackCheck.IsZero() && !now.Before(s.lastPlaybackCheck) && now.Sub(s.lastPlaybackCheck) < 15*time.Second
-	s.shardMu.RUnlock()
+	s.shard.mu.RLock()
+	cached := s.shard.lastPlaybackActive && !s.shard.lastPlaybackCheck.IsZero() && !now.Before(s.shard.lastPlaybackCheck) && now.Sub(s.shard.lastPlaybackCheck) < 15*time.Second
+	s.shard.mu.RUnlock()
 	if cached {
 		return true
 	}
 	active := s.embyClient.HasActivePlayback(ctx)
-	s.shardMu.Lock()
-	s.lastPlaybackCheck = now
-	s.lastPlaybackActive = active
-	s.shardMu.Unlock()
+	s.shard.mu.Lock()
+	s.shard.lastPlaybackCheck = now
+	s.shard.lastPlaybackActive = active
+	s.shard.mu.Unlock()
 	return active
 }
 
 func (s *Syncer) deferReshardItem(itemType string, itemID int, until time.Time) {
-	s.shardMu.Lock()
-	if s.reshardSkipUntil == nil {
-		s.reshardSkipUntil = make(map[string]time.Time)
+	s.shard.mu.Lock()
+	if s.shard.skipUntil == nil {
+		s.shard.skipUntil = make(map[string]time.Time)
 	}
-	s.reshardSkipUntil[fmt.Sprintf("%s:%d", itemType, itemID)] = until
-	s.shardMu.Unlock()
+	s.shard.skipUntil[fmt.Sprintf("%s:%d", itemType, itemID)] = until
+	s.shard.mu.Unlock()
 }
 
 func (s *Syncer) reshardSkipSet(itemType string, now time.Time) map[int]bool {
 	prefix := itemType + ":"
-	s.shardMu.Lock()
-	defer s.shardMu.Unlock()
-	if len(s.reshardSkipUntil) == 0 {
+	s.shard.mu.Lock()
+	defer s.shard.mu.Unlock()
+	if len(s.shard.skipUntil) == 0 {
 		return nil
 	}
 	var out map[int]bool
-	for k, exp := range s.reshardSkipUntil {
+	for k, exp := range s.shard.skipUntil {
 		if !now.Before(exp) {
-			delete(s.reshardSkipUntil, k)
+			delete(s.shard.skipUntil, k)
 			continue
 		}
 		if strings.HasPrefix(k, prefix) {
@@ -459,26 +476,26 @@ func (s *Syncer) reshardSkipSet(itemType string, now time.Time) map[int]bool {
 }
 
 func (s *Syncer) hasDeferredReshardItems(now time.Time) bool {
-	s.shardMu.Lock()
-	defer s.shardMu.Unlock()
-	for k, exp := range s.reshardSkipUntil {
+	s.shard.mu.Lock()
+	defer s.shard.mu.Unlock()
+	for k, exp := range s.shard.skipUntil {
 		if !now.Before(exp) {
-			delete(s.reshardSkipUntil, k)
+			delete(s.shard.skipUntil, k)
 		}
 	}
-	return len(s.reshardSkipUntil) > 0
+	return len(s.shard.skipUntil) > 0
 }
 
 func (s *Syncer) maybeRunReshardStep(ctx context.Context, preferredType *string) bool {
 	if s == nil || s.cfg == nil || s.database == nil {
 		return false
 	}
-	s.shardMu.RLock()
-	cnt := s.effectiveShardCount
-	anyEnabled := cnt > 0 && (s.movieShardingEnabled || s.tvShardingEnabled)
-	win := s.migrateWindow
-	winEnabled := s.migrateWindowEnabled
-	s.shardMu.RUnlock()
+	s.shard.mu.RLock()
+	cnt := s.shard.effectiveShardCount
+	anyEnabled := cnt > 0 && (s.shard.movieShardingEnabled || s.shard.tvShardingEnabled)
+	win := s.shard.migrateWindow
+	winEnabled := s.shard.migrateWindowEnabled
+	s.shard.mu.RUnlock()
 
 	if !anyEnabled || !winEnabled {
 		return false

@@ -340,29 +340,6 @@ func (s *Syncer) embyWorkerLoop(ctx context.Context) {
 	}
 }
 
-func (s *Syncer) waitAutoActivatePace(ctx context.Context) {
-	delay := s.cfg.AutoActivatePaceDelay
-	if delay <= 0 {
-		return
-	}
-	s.paceMu.Lock()
-	since := time.Since(s.lastAutoActivatePace)
-	wait := delay - since
-	s.paceMu.Unlock()
-
-	if wait > 0 {
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(wait):
-		}
-	}
-
-	s.paceMu.Lock()
-	s.lastAutoActivatePace = time.Now()
-	s.paceMu.Unlock()
-}
-
 func (s *Syncer) canInlineAutoActivate(ctx context.Context, st *db.SeriesState, batchEpisodes, epBatchLimit int) bool {
 	if s.cfg == nil || s.cfg.AutoActivateDailyLimit <= 0 || s.source == nil || !s.source.IsConfigured() || s.database == nil || st == nil || st.IsActivated {
 		return false

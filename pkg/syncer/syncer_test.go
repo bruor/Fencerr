@@ -3031,9 +3031,9 @@ func TestWaitForVIPActivationsUnblocksOnContextCancelAndRejectsConcurrentStage(t
 	s := NewSyncer(cfg, xc.NewClient(cfg.XCURL, cfg.XCUser, cfg.XCPassword, true), database)
 
 	// 1. WaitForVIPActivations unblocks immediately on ctx cancel
-	s.activationMu.Lock()
-	s.activeActivations = 1
-	s.activationMu.Unlock()
+	s.vip.mu.Lock()
+	s.vip.active = 1
+	s.vip.mu.Unlock()
 
 	waitCtx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})

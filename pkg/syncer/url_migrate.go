@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
 	"dp2strm/pkg/models"
 	"dp2strm/pkg/strm"
@@ -31,65 +32,96 @@ type urlMigrateTarget struct {
 	label    string
 }
 
-// SetTestURLRewriteChunkLimit overrides the per-chunk RTM settle limit during URL migration tests.
-func (s *Syncer) SetTestURLRewriteChunkLimit(limit int) {
-	if s == nil {
-		return
-	}
-	s.urlMigrateMu.Lock()
-	s.urlRewriteChunkLimit = limit
-	s.urlMigrateMu.Unlock()
+type urlMigrator struct {
+	mu         sync.Mutex
+	migrateAll bool
+	roots      map[urlMigrateLocation]bool
+	chunkLimit int
 }
 
-func (s *Syncer) effectiveURLRewriteChunkLimit() int {
-	s.urlMigrateMu.Lock()
-	lim := s.urlRewriteChunkLimit
-	s.urlMigrateMu.Unlock()
+func (m *urlMigrator) setChunkLimit(limit int) {
+	m.mu.Lock()
+	m.chunkLimit = limit
+	m.mu.Unlock()
+}
+
+func (m *urlMigrator) effectiveChunkLimit() int {
+	m.mu.Lock()
+	lim := m.chunkLimit
+	m.mu.Unlock()
 	if lim > 0 {
 		return lim
 	}
 	return defaultURLRewriteChunkLimit
 }
 
-func (s *Syncer) scheduleFullURLMigration() {
-	s.urlMigrateMu.Lock()
-	s.urlMigrateAll = true
-	s.urlMigrateMu.Unlock()
+func (m *urlMigrator) scheduleFull() {
+	m.mu.Lock()
+	m.migrateAll = true
+	m.mu.Unlock()
 }
 
-func (s *Syncer) scheduleShardURLMigration(locs []urlMigrateLocation) {
+func (m *urlMigrator) scheduleRoots(locs []urlMigrateLocation) {
 	if len(locs) == 0 {
 		return
 	}
-	s.urlMigrateMu.Lock()
-	if s.urlMigrateRoots == nil {
-		s.urlMigrateRoots = make(map[urlMigrateLocation]bool, len(locs))
+	m.mu.Lock()
+	if m.roots == nil {
+		m.roots = make(map[urlMigrateLocation]bool, len(locs))
 	}
 	for _, loc := range locs {
-		s.urlMigrateRoots[loc] = true
+		m.roots[loc] = true
 	}
-	s.urlMigrateMu.Unlock()
+	m.mu.Unlock()
+}
+
+func (m *urlMigrator) hasPending() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.migrateAll || len(m.roots) > 0
+}
+
+func (m *urlMigrator) takePending() (full bool, roots []urlMigrateLocation) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	full = m.migrateAll
+	m.migrateAll = false
+	if len(m.roots) > 0 {
+		roots = make([]urlMigrateLocation, 0, len(m.roots))
+		for loc := range m.roots {
+			roots = append(roots, loc)
+		}
+		m.roots = nil
+	}
+	return full, roots
+}
+
+// SetTestURLRewriteChunkLimit overrides the per-chunk RTM settle limit during URL migration tests.
+func (s *Syncer) SetTestURLRewriteChunkLimit(limit int) {
+	if s == nil {
+		return
+	}
+	s.urlMig.setChunkLimit(limit)
+}
+
+func (s *Syncer) effectiveURLRewriteChunkLimit() int {
+	return s.urlMig.effectiveChunkLimit()
+}
+
+func (s *Syncer) scheduleFullURLMigration() {
+	s.urlMig.scheduleFull()
+}
+
+func (s *Syncer) scheduleShardURLMigration(locs []urlMigrateLocation) {
+	s.urlMig.scheduleRoots(locs)
 }
 
 func (s *Syncer) hasPendingURLMigration() bool {
-	s.urlMigrateMu.Lock()
-	defer s.urlMigrateMu.Unlock()
-	return s.urlMigrateAll || len(s.urlMigrateRoots) > 0
+	return s.urlMig.hasPending()
 }
 
 func (s *Syncer) takePendingURLMigration() (full bool, roots []urlMigrateLocation) {
-	s.urlMigrateMu.Lock()
-	defer s.urlMigrateMu.Unlock()
-	full = s.urlMigrateAll
-	s.urlMigrateAll = false
-	if len(s.urlMigrateRoots) > 0 {
-		roots = make([]urlMigrateLocation, 0, len(s.urlMigrateRoots))
-		for loc := range s.urlMigrateRoots {
-			roots = append(roots, loc)
-		}
-		s.urlMigrateRoots = nil
-	}
-	return full, roots
+	return s.urlMig.takePending()
 }
 
 // initURLMigrationCheck compares the active Fencerr base URL against schema_meta.last_proxy_base_url
