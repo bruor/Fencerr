@@ -803,7 +803,7 @@ func TestHasItemAtFolderRejectsLegacyFolderFallback(t *testing.T) {
 					{
 						"Id":   "mv-legacy",
 						"Name": "Paradise Records",
-						"Path": "/media/strm/Movies/Paradise Records (2025)",
+						"Path": "/media/strm/Movies/Paradise Records (2025)/Paradise Records (2025).strm",
 					},
 				},
 			})
@@ -813,7 +813,17 @@ func TestHasItemAtFolderRejectsLegacyFolderFallback(t *testing.T) {
 					{
 						"Id":   "mv-new",
 						"Name": "New Movie",
-						"Path": "/media/strm/Movies/New Movie (2025) [tmdbid=9999999]",
+						"Path": "/media/strm/Movies/New Movie (2025) [tmdbid=9999999]/New Movie (2025).strm",
+					},
+				},
+			})
+		case r.URL.Path == "/Items" && r.URL.Query().Get("AnyProviderIdEquals") == "tmdb.555555":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Items": []map[string]any{
+					{
+						"Id":   "tv-new",
+						"Name": "New Show",
+						"Path": "/media/strm/TV Shards/04/New Show (2025) [tmdbid=555555]",
 					},
 				},
 			})
@@ -833,7 +843,10 @@ func TestHasItemAtFolderRejectsLegacyFolderFallback(t *testing.T) {
 		t.Fatalf("expected HasItemAtFolder to return false when Emby only has legacy non-tmdbid folder")
 	}
 	if !client.HasItemAtFolder(ctx, "movie", "9999999", "", "New Movie (2025)", "New Movie (2025) [tmdbid=9999999]") {
-		t.Fatalf("expected HasItemAtFolder to return true when canonical folder matches")
+		t.Fatalf("expected HasItemAtFolder to return true when Movie .strm parent folder matches")
+	}
+	if !client.HasItemAtFolder(ctx, "series", "555555", "", "New Show (2025)", "New Show (2025) [tmdbid=555555]") {
+		t.Fatalf("expected HasItemAtFolder to return true when Series folder path matches")
 	}
 }
 

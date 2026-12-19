@@ -1870,8 +1870,17 @@ func pathMatchesExactFolder(itemPath, expectedFolderName string) bool {
 		return false
 	}
 	cleaned := filepath.Clean(itemPath)
-	return filepath.Base(cleaned) == expectedFolderName ||
-		strings.HasSuffix(cleaned, string(filepath.Separator)+expectedFolderName)
+	if filepath.Base(cleaned) == expectedFolderName ||
+		strings.HasSuffix(cleaned, string(filepath.Separator)+expectedFolderName) {
+		return true
+	}
+	// In real Emby, Movie items report Item.Path as the .strm file inside the movie folder.
+	if strings.EqualFold(filepath.Ext(cleaned), ".strm") {
+		parent := filepath.Dir(cleaned)
+		return filepath.Base(parent) == expectedFolderName ||
+			strings.HasSuffix(parent, string(filepath.Separator)+expectedFolderName)
+	}
+	return false
 }
 
 func pathHasAnyBaseDir(p string, baseDirs []string) bool {
