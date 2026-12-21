@@ -1,8 +1,8 @@
 {
   "manifest_version": 2,
   "name": "Fencerr",
-  "version": "1.0.2",
-  "description": "Improves Dispatcharr's Xtream Codes (XC) series update detection for Fencerr and any standalone XC client by exposing upstream last_modified timestamps on get_series/get_series_info and optionally allowing client get_series_info requests to bypass the 24-hour cache once when a series has updated upstream (zero background polling).",
+  "version": "1.0.3",
+  "description": "Improves Dispatcharr's Xtream Codes (XC) series update detection for Fencerr and any standalone XC client by exposing the latest valid upstream last_modified timestamp across active providers on get_series/get_series_info and optionally triggering targeted on-demand episode refreshes once per timestamp bump (zero background polling).",
   "author": "bruor",
   "help_url": "https://github.com/bruor/Fencerr",
   "capabilities": [
@@ -14,16 +14,16 @@
       "label": "Enable Fencerr XC Enhancer",
       "type": "boolean",
       "default": true,
-      "help_text": "Master switch to expose upstream last_modified timestamps on XC get_series and get_series_info responses.",
-      "description": "Master switch to expose upstream last_modified timestamps on XC get_series and get_series_info responses."
+      "help_text": "Master switch to expose the latest valid upstream last_modified timestamp across active providers on XC get_series and get_series_info responses.",
+      "description": "Master switch to expose the latest valid upstream last_modified timestamp across active providers on XC get_series and get_series_info responses."
     },
     {
       "id": "refresh_on_modified",
       "label": "Refresh Episodes Immediately When Upstream Updates",
       "type": "boolean",
       "default": true,
-      "help_text": "When an XC client calls get_series_info for a series whose upstream last_modified is newer than Dispatcharr's last episode refresh, bypass the 24-hour cache window once so new episodes appear immediately.",
-      "description": "Bypass Dispatcharr's 24-hour episode cache window once whenever upstream last_modified advances past the last refresh watermark."
+      "help_text": "When an XC client calls get_series_info for a series whose upstream last_modified has advanced on any active XC provider (primary or secondary), bypass Dispatcharr's 24-hour cache once for that provider so new episodes appear immediately.",
+      "description": "Bypass Dispatcharr's 24-hour episode cache window once per provider whenever upstream last_modified advances past its refresh watermark (including secondary active XC providers)."
     },
     {
       "id": "log_level",
