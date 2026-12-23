@@ -111,6 +111,14 @@ services:
 
 Point your Emby **Movies** library at `/data/strm/Movies` and **TV Shows** library at `/data/strm/TV Shows`, and ensure Emby mounts the **parent** `./data/strm` directory rather than only `/Movies` and `/TV Shows` directly. On startup (when `EMBY_URL` and `EMBY_API_KEY` are configured under `SHARD_COUNT=auto`, or on manual explicit `SHARD_COUNT`), Fencerr creates `Movie Shards/00..N-1` and `TV Shards/00..N-1` alongside `Movies/` and `TV Shows/`, verifies Emby's view via `GET /Environment/DirectoryContents` (matching an ephemeral probe file in `OUTPUT_DIR` across multi-library / multi-location Emby setups with ~32s `2s -> 5s -> 10s -> 15s` NAS cache backoff), auto-registers missing shard locations on your Emby libraries with `RefreshLibrary=false` (even when Emby's volume is mounted `:ro`), and writes all new additions directly into small shard buckets so VIP activations never wait behind multi-minute parent-folder scans.
 
+### Standalone / Multi-Media-Center Mode (No Emby API)
+
+You can leave `EMBY_URL` and `EMBY_API_KEY` unset to run Fencerr with manual Emby, Jellyfin, Plex, or multiple media servers sharing `OUTPUT_DIR`:
+
+- **Explicit Sharding:** `SHARD_COUNT=auto` requires Emby API credentials to register folders automatically, so set `SHARD_COUNT=16`, `32`, or `64` explicitly to create `Movie Shards/00..N-1` and `TV Shards/00..N-1`. Add those shard folders to each media server library. If migrating an existing unsharded library, keep `SHARD_MIGRATE_WINDOW=off` until the shard folders are added to every server, because no-Emby resharding queues legacy folder cleanup without API index verification.
+- **Batch Pacing & Cooldowns:** `EMBY_BATCH_SIZE` (`50`), `EMBY_EPISODE_BATCH_SIZE` (`150`), `EMBY_BATCH_COOLDOWN` (`30s`), and `AUTO_ACTIVATE_COOLDOWN` (`30s`) still apply by default without Emby so file watchers and metadata scrapers across multiple media servers are not flooded all at once. Set cooldowns to `0` if you want full local disk speed.
+- **Background Full-Show Population:** Set `AUTO_ACTIVATE_DAILY_LIMIT` (default `0` = play-to-activate only) to populate full episode `.strm` lists in the background (`PREHYDRATE_COUNT` only configures standalone Skimmarr playback pre-buffering). When drip budget has headroom, inline direct-activation writes full episode `.strm` files without temporary `S01E01` placeholder `.nfo` files.
+
 ### Linux Host Tuning (Emby Real-Time Monitoring, Sharding & inotify Limits)
 
 Keeping **Enable real time monitoring** turned **ON** on your Emby **Movies** and **TV Shows** libraries is recommended when using Fencerr so Emby's `LibraryMonitor` picks up on-demand VIP series activations (`POST /Library/Media/Updated`) in near real time.
@@ -233,9 +241,9 @@ Restart the Emby server/container after applying these limits so its file watche
 | `EMBY_MEDIA_PATH` | `""` | Path prefix as seen inside Emby if different from `OUTPUT_DIR`. |
 | `EMBY_TV_LIBRARY` | `""` | Optional TV Shows library name override when auto-detection needs disambiguation. |
 | `EMBY_MOVIES_LIBRARY` | `""` | Optional Movies library name override when auto-detection needs disambiguation. |
-| `EMBY_BATCH_SIZE` | `50` | New movies or Pass-1 series placeholders written per single-library batch before syncing with Emby. |
-| `EMBY_EPISODE_BATCH_SIZE` | `150` | New episode `.strm` files written before flushing an Emby scan batch. |
-| `EMBY_BATCH_COOLDOWN` | `30s` | Rest window between completed batches so metadata APIs, SQLite, and VIP activations stay responsive (`0` disables). |
+| `EMBY_BATCH_SIZE` | `50` | New movies or Pass-1 series placeholders written per single-library/shard batch before syncing/cooling down (also applies without Emby). |
+| `EMBY_EPISODE_BATCH_SIZE` | `150` | New episode `.strm` files written before flushing a batch (also applies without Emby). |
+| `EMBY_BATCH_COOLDOWN` | `30s` | Rest window between completed batches so watchers, metadata APIs, SQLite, and VIP activations stay responsive (also applies without Emby; `0` disables). |
 | `EMBY_MONITOR_DELAY_SECONDS` | `10` | Sets Emby's server-wide `LibraryMonitorDelaySeconds` via `/System/Configuration` (fast `.strm` indexing). Use `default` to restore Emby's `90s` default (slower reconciliation), or `0`/`off`/`none` for read-only mode. |
 | `SHARD_COUNT` | `auto` | Power-of-2 shard count (`16`, `32`, `64`, ..., or `0`/`off` to disable) for `Movie Shards/00..N-1` & `TV Shards/00..N-1`. `auto` requires `EMBY_URL`/`EMBY_API_KEY` (otherwise stays on legacy roots unless set explicitly) and picks `16` (`<256`), `32` (`256-511`), or `64` (`>=512`) from Linux `max_user_instances`; override explicitly when Emby runs on another host. |
 | `SHARD_MIGRATE_WINDOW` | `02:00-05:00` | Daily `HH:MM-HH:MM` window (in `TZ`, or `off`) for playback-gated copy-first resharding of legacy/expanded folders; bulk legacy cleanup runs immediately after the window ends (still playback-gated). |
@@ -246,7 +254,7 @@ Restart the Emby server/container after applying these limits so its file watche
 | `AUTO_ACTIVATE_INTERVAL` | `1h` | How often Fencerr checks for drip auto-activation candidates. |
 | `AUTO_ACTIVATE_ORDER` | `""` (inherits `INGEST_ORDER`) | Optional drip-only ordering override: CSV of `recent`, `year`, `rating`, `alphabetical` (or `provider`/`none`). |
 | `AUTO_ACTIVATE_PACE_DELAY` | `5s` | Minimum pause between consecutive `get_series_info` calls during drip activation. |
-| `AUTO_ACTIVATE_COOLDOWN` | `30s` | Cooldown after a drip scan batch finishes before starting the next batch. |
+| `AUTO_ACTIVATE_COOLDOWN` | `30s` | Cooldown after a drip batch finishes before starting the next batch (also applies without Emby; `0` disables). |
 | `AUTO_ACTIVATE_PAUSE_ON_PLAYBACK` | `true` | Pause background drip activation whenever Emby reports active playback. |
 | `SERIES_FALLBACK_REFRESH_INTERVAL` | `0` (`disabled`) | Optional rolling fallback refresh interval for activated series when upstream omits `last_modified`. |
 | `SERIES_FALLBACK_REFRESH_BATCH` | `25` | Max activated series checked per rolling fallback tick. |

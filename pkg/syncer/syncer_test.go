@@ -1,10 +1,12 @@
 package syncer
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -3707,5 +3709,196 @@ func TestConcurrentStageWorkerReconcileProxyAndHealerRace(t *testing.T) {
 
 	if server500s.Load() != 0 {
 		t.Fatalf("expected 0 HTTP 5xx responses under concurrent stress, got %d", server500s.Load())
+	}
+}
+
+func TestNoEmbyBatchFlushLogsAndHonorsCooldown(t *testing.T) {
+	tempDir := t.TempDir()
+	database, err := db.Open(filepath.Join(tempDir, "fencerr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	cfg := &models.Config{
+		OutputDir:            tempDir,
+		EmbyBatchSize:        1,
+		EmbyEpisodeBatchSize: 10,
+		EmbyBatchCooldown:    40 * time.Millisecond,
+		AutoActivateCooldown: 70 * time.Millisecond,
+	}
+	s := NewSyncer(cfg, nil, database)
+
+	var buf bytes.Buffer
+	origWriter := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(origWriter)
+
+	tasks := []*models.QueueItem{{ID: 1, ItemType: "movie", ItemID: 10, Action: "write_movie"}}
+
+	start := time.Now()
+	s.flushEmbyBatch(context.Background(), "movie", "01", tasks, 1, 0, 0, -1, nil, nil, nil, nil, false, true)
+	elapsed := time.Since(start)
+	if elapsed < 35*time.Millisecond {
+		t.Fatalf("expected EmbyBatchCooldown wait >= 35ms without Emby, got %v", elapsed)
+	}
+
+	start = time.Now()
+	s.flushEmbyBatch(context.Background(), "series", "02", []*models.QueueItem{{ID: 2, ItemType: "series", ItemID: 20, Action: "activate"}}, 0, 3, 0, -1, nil, nil, nil, nil, true, true)
+	elapsed = time.Since(start)
+	if elapsed < 65*time.Millisecond {
+		t.Fatalf("expected AutoActivateCooldown wait >= 65ms without Emby, got %v", elapsed)
+	}
+
+	cfg.EmbyBatchCooldown = 0
+	cfg.AutoActivateCooldown = 0
+	start = time.Now()
+	s.flushEmbyBatch(context.Background(), "movie", "01", tasks, 1, 0, 0, -1, nil, nil, nil, nil, false, true)
+	elapsed = time.Since(start)
+	if elapsed >= 30*time.Millisecond {
+		t.Fatalf("expected zero cooldown to finish quickly (<30ms), got %v", elapsed)
+	}
+
+	out := buf.String()
+	if !strings.Contains(out, "[Ingest] Wrote batch") {
+		t.Fatalf("expected standalone batch progress log, got:\n%s", out)
+	}
+	if strings.Contains(out, "Emby") {
+		t.Fatalf("expected no Emby wording in standalone batch flush logs, got:\n%s", out)
+	}
+}
+
+func TestNoEmbyReshardLogsDoNotMentionEmbyWait(t *testing.T) {
+	tempDir := t.TempDir()
+	database, err := db.Open(filepath.Join(tempDir, "fencerr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	movieFolder := "Standalone Movie (2024) [tmdbid=5001]"
+	legacyMovieDir := filepath.Join(tempDir, models.LegacyMoviesDir, movieFolder)
+	if err := os.MkdirAll(legacyMovieDir, 0777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(legacyMovieDir, movieFolder+".strm"), []byte("http://localhost:8080/play/movie/tmdb:5001\n"), 0666); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := database.UpsertMovieFromSync(db.MovieState{
+		MovieID: 5001, TMDBID: "5001", Title: "Standalone Movie", Year: 2024, FolderName: movieFolder, IsActivated: true,
+	}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	seriesFolder := "Standalone Show (2024) [tmdbid=6001]"
+	legacySeriesDir := filepath.Join(tempDir, models.LegacyTVDir, seriesFolder, "Season 01")
+	if err := os.MkdirAll(legacySeriesDir, 0777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(legacySeriesDir, "Standalone Show - S01E01.strm"), []byte("http://localhost:8080/play/series/tmdb:6001/1/1\n"), 0666); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, _, err := database.UpsertSeriesFromSync(db.SeriesState{
+		SeriesID: 6001, TMDBID: "6001", Title: "Standalone Show", Year: 2024, FolderName: seriesFolder, IsActivated: true,
+	}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &models.Config{
+		OutputDir:            tempDir,
+		URL:                  "http://localhost:8080",
+		EmbyBatchSize:        50,
+		EmbyEpisodeBatchSize: 150,
+		EmbyBatchCooldown:    0,
+		ShardCount:           16,
+		ShardCountExplicit:   true,
+		ShardMigrateWindow:   "00:00-23:59",
+		TZ:                   "UTC",
+	}
+	s := NewSyncer(cfg, nil, database)
+
+	var buf bytes.Buffer
+	origWriter := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(origWriter)
+
+	s.InitializeSharding(context.Background())
+	if !s.runMovieReshardCopyBatch(context.Background()) {
+		t.Fatal("expected movie reshard batch to copy 1 movie")
+	}
+	if !s.runSeriesReshardCopyBatch(context.Background()) {
+		t.Fatal("expected series reshard batch to copy 1 series")
+	}
+	s.flushPendingLegacyCleanup(context.Background())
+
+	mst, err := database.GetMovieState(5001)
+	if err != nil || mst == nil || mst.Shard == "" || mst.LegacyPath != "" {
+		t.Fatalf("expected movie resharded and legacy cleared, got %+v (err=%v)", mst, err)
+	}
+	st, err := database.GetSeriesState(6001)
+	if err != nil || st == nil || st.Shard == "" || st.LegacyPath != "" {
+		t.Fatalf("expected series resharded and legacy cleared, got %+v (err=%v)", st, err)
+	}
+	if _, err := os.Stat(filepath.Join(tempDir, models.LegacyMoviesDir, movieFolder)); !os.IsNotExist(err) {
+		t.Fatalf("expected legacy movie dir removed, stat err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(tempDir, models.LegacyTVDir, seriesFolder)); !os.IsNotExist(err) {
+		t.Fatalf("expected legacy series dir removed, stat err=%v", err)
+	}
+
+	out := buf.String()
+	if !strings.Contains(out, "[Reshard] Copied 1 movie(s) into shard") || !strings.Contains(out, "[Reshard] Copied 1 series") {
+		t.Fatalf("expected standalone reshard copy logs, got:\n%s", out)
+	}
+	if !strings.Contains(out, "[Reshard] Bulk legacy cleanup removed 1 verified movie folder(s).") || !strings.Contains(out, "[Reshard] Bulk legacy cleanup removed 1 verified series folder(s).") {
+		t.Fatalf("expected standalone legacy cleanup logs, got:\n%s", out)
+	}
+	if strings.Contains(strings.ToLower(out), "waiting for emby") {
+		t.Fatalf("expected no Emby wait message in standalone reshard logs, got:\n%s", out)
+	}
+}
+
+func TestNoEmbyWorkerStartupLogsAreEmbyNeutral(t *testing.T) {
+	tempDir := t.TempDir()
+	database, err := db.Open(filepath.Join(tempDir, "fencerr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	if err := database.EnqueueTaskWithSortKeyAndShard("movie", 7001, "write_movie", models.PriorityBatch, 0, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &models.Config{
+		OutputDir:            tempDir,
+		EmbyBatchSize:        50,
+		EmbyEpisodeBatchSize: 150,
+		EmbyBatchCooldown:    0,
+		ShardCount:           models.ShardCountDisabled,
+		TZ:                   "UTC",
+	}
+	s := NewSyncer(cfg, nil, database)
+
+	var buf bytes.Buffer
+	origWriter := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(origWriter)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	s.StartWorkers(ctx)
+	time.Sleep(25 * time.Millisecond)
+	cancel()
+	s.StopWorkers()
+
+	out := buf.String()
+	if !strings.Contains(out, "Starting standalone disk ingestion worker") {
+		t.Fatalf("expected standalone startup log, got:\n%s", out)
+	}
+	if !strings.Contains(out, "Standalone disk ingestion worker online") {
+		t.Fatalf("expected standalone worker online log, got:\n%s", out)
+	}
+	if strings.Contains(out, "Coordinated Emby") || strings.Contains(out, "calculating after first scan") {
+		t.Fatalf("expected no Emby wording or scan ETA placeholder, got:\n%s", out)
 	}
 }

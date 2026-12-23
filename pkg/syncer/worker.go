@@ -208,7 +208,11 @@ func (b *ingestBatch) flush(ctx context.Context, s *Syncer, preferredType *strin
 
 func (s *Syncer) embyWorkerLoop(ctx context.Context) {
 	defer s.workerWg.Done()
-	log.Println("[Queue] Coordinated Emby ingestion worker online.")
+	if s.embyConfigured() {
+		log.Println("[Queue] Coordinated Emby ingestion worker online.")
+	} else {
+		log.Println("[Queue] Standalone disk ingestion worker online.")
+	}
 
 	preferredType := "series"
 	reshardPreferredType := "series"
@@ -223,7 +227,11 @@ func (s *Syncer) embyWorkerLoop(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
-			log.Println("[Queue] Emby ingestion worker shutting down.")
+			if s.embyConfigured() {
+				log.Println("[Queue] Emby ingestion worker shutting down.")
+			} else {
+				log.Println("[Queue] Standalone disk ingestion worker shutting down.")
+			}
 			return
 		default:
 		}
@@ -777,40 +785,8 @@ func (s *Syncer) flushEmbyBatch(
 	s.completedTasks += int64(len(tasks))
 	s.progressMu.Unlock()
 
-	if s.embyClient == nil || !s.embyClient.IsConfigured() || (pass1Count == 0 && episodeCount == 0 && deleteCount == 0) {
+	if pass1Count == 0 && episodeCount == 0 && deleteCount == 0 {
 		return
-	}
-
-	s.WaitForVIPActivations(ctx)
-
-	targetType := batchType
-	if targetType == "" {
-		if sAdds+sUpd+sRec+sAct+sDel > mAdds+mRec+mDel {
-			targetType = "series"
-		} else {
-			targetType = "movie"
-		}
-	}
-
-	var sampleCheckFn func(context.Context) bool
-	if pass1Count > 0 && len(samples) > 0 {
-		lastSample := samples[len(samples)-1]
-		sampleCheckFn = func(cctx context.Context) bool {
-			if lastSample.shard != "" {
-				return s.embyClient.HasItemAtShardPath(cctx, lastSample.itemType, lastSample.shard, lastSample.tmdbID, lastSample.imdbID, lastSample.title, lastSample.folderName)
-			}
-			return s.embyClient.HasItemAtFolder(cctx, lastSample.itemType, lastSample.tmdbID, lastSample.imdbID, lastSample.title, lastSample.folderName)
-		}
-	} else if pass1Count == 0 && episodeCount > 0 && episodeSample != nil {
-		epSample := *episodeSample
-		sampleCheckFn = func(cctx context.Context) bool {
-			id, _ := s.embyClient.FindSeriesItemID(cctx, epSample.tmdbID, epSample.imdbID, epSample.title, epSample.folderName)
-			if id == "" {
-				return false
-			}
-			eps, err := s.embyClient.GetSeriesEpisodes(cctx, id)
-			return err == nil && len(eps) >= 2
-		}
 	}
 
 	var sections []string
@@ -819,20 +795,6 @@ func (s *Syncer) flushEmbyBatch(
 	}
 	if sStr := formatActionBreakdown(sAdds+sUpd+sRec+sAct+sDel, "Series", sAdds, sUpd, sRec, sAct, sDel); sStr != "" {
 		sections = append(sections, sStr)
-	}
-
-	modeAction := "Triggering targeted Emby shard refresh..."
-	if s.embyClient.HasRealtimeMonitor(targetType) {
-		modeAction = "Waiting for Emby Real-Time Monitor..."
-		if len(deletedEmbyPaths) > 0 && len(deletedEmbyPaths) <= 500 {
-			for i := 0; i < len(deletedEmbyPaths); i += 100 {
-				end := i + 100
-				if end > len(deletedEmbyPaths) {
-					end = len(deletedEmbyPaths)
-				}
-				_ = s.embyClient.NotifyPathsUpdated(ctx, deletedEmbyPaths[i:end], "Deleted")
-			}
-		}
 	}
 
 	shardTag := ""
@@ -844,62 +806,114 @@ func (s *Syncer) flushEmbyBatch(
 		delTag = fmt.Sprintf(", %d deletion(s)", deleteCount)
 	}
 
-	summaryBefore := s.GetQueueProgressSummary()
-	log.Printf("[Ingest] Batch ready (%d item(s), %d episode file(s)%s [%s]%s). %s | %s | %s",
-		pass1Count, episodeCount, delTag, strings.Join(sections, " | "), shardTag, modeAction, summaryBefore.ProgressString(), summaryBefore.EstimateString())
-
-	expectedDelta := pass1Count - deleteCount
-	res := s.embyClient.WaitForLibraryBatchSyncForShard(ctx, targetType, batchShard, beforeCount, expectedDelta, sampleCheckFn, s.IsVIPActivationInProgress)
-	if res.InterruptedByVIP {
-		after := s.GetQueueProgressSummary()
-		log.Printf("[Ingest] Emby %s scan paused for VIP activation after %s. | %s | %s",
-			targetType, formatDuration(res.Duration), after.ProgressString(), after.RemainingString())
-	} else {
-		s.recordEmbyScanDuration(res.Duration)
-		after := s.GetQueueProgressSummary()
-		libLabel := "Movies"
-		if targetType == "series" {
-			libLabel = "TV"
-		}
-		countDelta := ""
-		if res.HasAfterCount {
-			if beforeCount >= 0 {
-				diff := res.AfterCount - beforeCount
-				sign := ""
-				if diff >= 0 {
-					sign = "+"
-				}
-				countDelta = fmt.Sprintf(" | Emby %s: %d -> %d (%s%d)", libLabel, beforeCount, res.AfterCount, sign, diff)
-			} else {
-				countDelta = fmt.Sprintf(" | Emby %s: %d", libLabel, res.AfterCount)
-			}
-		}
-		log.Printf("[Ingest] Emby %s sync completed in %s (avg %s/batch)%s. | %s | %s",
-			targetType, formatDuration(res.Duration), formatDuration(after.AvgScanDuration), countDelta, after.ProgressString(), after.RemainingString())
-	}
-
-	for {
+	if s.embyConfigured() {
 		s.WaitForVIPActivations(ctx)
-		if ctx.Err() != nil {
-			return
-		}
-		schedRunning := s.embyClient.IsLibraryScanRunning(ctx)
-		_, _, _, vfActive := s.embyClient.GetAnyLibraryRefreshProgress(ctx)
-		if !schedRunning && !vfActive {
-			break
-		}
-		recallStart := time.Now()
-		if schedRunning {
-			if s.embyClient.WaitForScanCompletion(ctx, 24*time.Hour) && !s.IsVIPActivationInProgress() {
-				s.recordEmbyScanDuration(time.Since(recallStart))
-			}
-		} else {
-			_ = s.embyClient.WaitForAnyRefreshIdle(ctx)
-		}
-	}
 
-	if len(activatedSeries) > 0 {
-		s.refreshActivatedSeriesPlaceholders(ctx, activatedSeries)
+		targetType := batchType
+		if targetType == "" {
+			if sAdds+sUpd+sRec+sAct+sDel > mAdds+mRec+mDel {
+				targetType = "series"
+			} else {
+				targetType = "movie"
+			}
+		}
+
+		var sampleCheckFn func(context.Context) bool
+		if pass1Count > 0 && len(samples) > 0 {
+			lastSample := samples[len(samples)-1]
+			sampleCheckFn = func(cctx context.Context) bool {
+				if lastSample.shard != "" {
+					return s.embyClient.HasItemAtShardPath(cctx, lastSample.itemType, lastSample.shard, lastSample.tmdbID, lastSample.imdbID, lastSample.title, lastSample.folderName)
+				}
+				return s.embyClient.HasItemAtFolder(cctx, lastSample.itemType, lastSample.tmdbID, lastSample.imdbID, lastSample.title, lastSample.folderName)
+			}
+		} else if pass1Count == 0 && episodeCount > 0 && episodeSample != nil {
+			epSample := *episodeSample
+			sampleCheckFn = func(cctx context.Context) bool {
+				id, _ := s.embyClient.FindSeriesItemID(cctx, epSample.tmdbID, epSample.imdbID, epSample.title, epSample.folderName)
+				if id == "" {
+					return false
+				}
+				eps, err := s.embyClient.GetSeriesEpisodes(cctx, id)
+				return err == nil && len(eps) >= 2
+			}
+		}
+
+		modeAction := "Triggering targeted Emby shard refresh..."
+		if s.embyClient.HasRealtimeMonitor(targetType) {
+			modeAction = "Waiting for Emby Real-Time Monitor..."
+			if len(deletedEmbyPaths) > 0 && len(deletedEmbyPaths) <= 500 {
+				for i := 0; i < len(deletedEmbyPaths); i += 100 {
+					end := i + 100
+					if end > len(deletedEmbyPaths) {
+						end = len(deletedEmbyPaths)
+					}
+					_ = s.embyClient.NotifyPathsUpdated(ctx, deletedEmbyPaths[i:end], "Deleted")
+				}
+			}
+		}
+
+		summaryBefore := s.GetQueueProgressSummary()
+		log.Printf("[Ingest] Batch ready (%d item(s), %d episode file(s)%s [%s]%s). %s | %s | %s",
+			pass1Count, episodeCount, delTag, strings.Join(sections, " | "), shardTag, modeAction, summaryBefore.ProgressString(), summaryBefore.EstimateString())
+
+		expectedDelta := pass1Count - deleteCount
+		res := s.embyClient.WaitForLibraryBatchSyncForShard(ctx, targetType, batchShard, beforeCount, expectedDelta, sampleCheckFn, s.IsVIPActivationInProgress)
+		if res.InterruptedByVIP {
+			after := s.GetQueueProgressSummary()
+			log.Printf("[Ingest] Emby %s scan paused for VIP activation after %s. | %s | %s",
+				targetType, formatDuration(res.Duration), after.ProgressString(), after.RemainingString())
+		} else {
+			s.recordEmbyScanDuration(res.Duration)
+			after := s.GetQueueProgressSummary()
+			libLabel := "Movies"
+			if targetType == "series" {
+				libLabel = "TV"
+			}
+			countDelta := ""
+			if res.HasAfterCount {
+				if beforeCount >= 0 {
+					diff := res.AfterCount - beforeCount
+					sign := ""
+					if diff >= 0 {
+						sign = "+"
+					}
+					countDelta = fmt.Sprintf(" | Emby %s: %d -> %d (%s%d)", libLabel, beforeCount, res.AfterCount, sign, diff)
+				} else {
+					countDelta = fmt.Sprintf(" | Emby %s: %d", libLabel, res.AfterCount)
+				}
+			}
+			log.Printf("[Ingest] Emby %s sync completed in %s (avg %s/batch)%s. | %s | %s",
+				targetType, formatDuration(res.Duration), formatDuration(after.AvgScanDuration), countDelta, after.ProgressString(), after.RemainingString())
+		}
+
+		for {
+			s.WaitForVIPActivations(ctx)
+			if ctx.Err() != nil {
+				return
+			}
+			schedRunning := s.embyClient.IsLibraryScanRunning(ctx)
+			_, _, _, vfActive := s.embyClient.GetAnyLibraryRefreshProgress(ctx)
+			if !schedRunning && !vfActive {
+				break
+			}
+			recallStart := time.Now()
+			if schedRunning {
+				if s.embyClient.WaitForScanCompletion(ctx, 24*time.Hour) && !s.IsVIPActivationInProgress() {
+					s.recordEmbyScanDuration(time.Since(recallStart))
+				}
+			} else {
+				_ = s.embyClient.WaitForAnyRefreshIdle(ctx)
+			}
+		}
+
+		if len(activatedSeries) > 0 {
+			s.refreshActivatedSeriesPlaceholders(ctx, activatedSeries)
+		}
+	} else {
+		after := s.GetQueueProgressSummary()
+		log.Printf("[Ingest] Wrote batch (%d item(s), %d episode file(s)%s [%s]%s). | %s | %s",
+			pass1Count, episodeCount, delTag, strings.Join(sections, " | "), shardTag, after.ProgressString(), after.RemainingString())
 	}
 
 	if waitCooldown {

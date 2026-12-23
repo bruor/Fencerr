@@ -165,10 +165,10 @@ func (s *Syncer) InitializeSharding(ctx context.Context) {
 	if resolvedCount > 0 && hasInotify {
 		neededPerEmby := models.EstimatedInotifyInstancesPerEmby(resolvedCount)
 		if maxInst < neededPerEmby {
-			log.Printf("[Shard] WARNING: Local fs.inotify.max_user_instances=%d is below ~%d instances needed per Emby server for %d shards (ignore if Emby runs on a remote host). Raise on Linux host via: sysctl -w fs.inotify.max_user_instances=%d",
+			log.Printf("[Shard] WARNING: Local fs.inotify.max_user_instances=%d is below ~%d instances needed per media server for %d shards (ignore if your media server runs on a remote host). Raise on Linux host via: sysctl -w fs.inotify.max_user_instances=%d",
 				maxInst, neededPerEmby, resolvedCount, maxInt(256, 2*neededPerEmby))
 		} else if maxInst < 2*neededPerEmby {
-			log.Printf("[Shard] Notice: Local fs.inotify.max_user_instances=%d fits 1 Emby server (~%d instances) for %d shards, but 2 Emby servers on the same host need ~%d (raise fs.inotify.max_user_instances if running dual Emby servers; ignore if Emby is remote).",
+			log.Printf("[Shard] Notice: Local fs.inotify.max_user_instances=%d fits 1 media server (~%d instances) for %d shards, but 2 media servers on the same host need ~%d (raise fs.inotify.max_user_instances if running multiple media servers; ignore if remote).",
 				maxInst, neededPerEmby, resolvedCount, 2*neededPerEmby)
 		}
 	}
@@ -654,8 +654,8 @@ func (s *Syncer) runMovieReshardCopyBatch(ctx context.Context) bool {
 		return false
 	}
 
-	log.Printf("[Reshard] Copied %d movie(s) into shard %s (0 XC calls). Waiting for Emby shard index...", len(copied), targetShard)
-	if s.embyClient != nil && s.embyClient.IsConfigured() {
+	if s.embyConfigured() {
+		log.Printf("[Reshard] Copied %d movie(s) into shard %s (0 XC calls). Waiting for Emby shard index...", len(copied), targetShard)
 		if s.embyClient.HasRealtimeMonitor("movie") && len(embyNotifyDirs) > 0 {
 			_ = s.embyClient.NotifyPathsUpdated(ctx, embyNotifyDirs, "Created")
 		}
@@ -690,6 +690,7 @@ func (s *Syncer) runMovieReshardCopyBatch(ctx context.Context) bool {
 		relLegacy := models.ItemRelFolderPath("movie", c.oldShard, c.oldFolder)
 		_ = s.database.MarkMovieResharded(c.state.MovieID, targetShard, relLegacy)
 	}
+	log.Printf("[Reshard] Copied %d movie(s) into shard %s (0 XC calls; legacy cleanup queued).", len(copied), targetShard)
 	return true
 }
 
@@ -748,9 +749,9 @@ func (s *Syncer) runSeriesReshardCopyBatch(ctx context.Context) bool {
 		return false
 	}
 
-	log.Printf("[Reshard] Copied %d series (%d file(s)) into shard %s (0 XC calls). Waiting for Emby shard index...",
-		len(copied), totalFiles, targetShard)
-	if s.embyClient != nil && s.embyClient.IsConfigured() {
+	if s.embyConfigured() {
+		log.Printf("[Reshard] Copied %d series (%d file(s)) into shard %s (0 XC calls). Waiting for Emby shard index...",
+			len(copied), totalFiles, targetShard)
 		if s.embyClient.HasRealtimeMonitor("series") && len(embyNotifyDirs) > 0 {
 			_ = s.embyClient.NotifyPathsUpdated(ctx, embyNotifyDirs, "Created")
 		}
@@ -785,6 +786,8 @@ func (s *Syncer) runSeriesReshardCopyBatch(ctx context.Context) bool {
 		relLegacy := models.ItemRelFolderPath("series", c.oldShard, c.oldFolder)
 		_ = s.database.MarkSeriesResharded(c.state.SeriesID, targetShard, relLegacy)
 	}
+	log.Printf("[Reshard] Copied %d series (%d file(s)) into shard %s (0 XC calls; legacy cleanup queued).",
+		len(copied), totalFiles, targetShard)
 	return true
 }
 
@@ -1053,8 +1056,8 @@ func (s *Syncer) cleanupLegacyType(ctx context.Context, itemType string, targets
 	}
 	sort.Strings(vacatedShards)
 
-	log.Printf("[Reshard] Bulk legacy cleanup removed %d verified %s folder(s); waiting for Emby prune sync...", removed, itemType)
-	if s.embyClient != nil && s.embyClient.IsConfigured() {
+	if s.embyConfigured() {
+		log.Printf("[Reshard] Bulk legacy cleanup removed %d verified %s folder(s); waiting for Emby prune sync...", removed, itemType)
 		if s.embyClient.HasRealtimeMonitor(itemType) && len(deletedEmbyPaths) > 0 && len(deletedEmbyPaths) <= 500 {
 			for i := 0; i < len(deletedEmbyPaths); i += 100 {
 				end := i + 100
@@ -1083,6 +1086,8 @@ func (s *Syncer) cleanupLegacyType(ctx context.Context, itemType string, targets
 		} else {
 			log.Printf("[Reshard] Legacy %s prune sync completed in %s.", itemType, formatDuration(totalDur))
 		}
+	} else {
+		log.Printf("[Reshard] Bulk legacy cleanup removed %d verified %s folder(s).", removed, itemType)
 	}
 
 	if stats, err := s.database.GetShardStats(); err == nil {

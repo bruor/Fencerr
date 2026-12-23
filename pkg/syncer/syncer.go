@@ -79,6 +79,11 @@ func NewSyncer(cfg *models.Config, source *xc.Client, database *db.DB) *Syncer {
 	return s
 }
 
+// embyConfigured reports whether an Emby API client is configured for this Syncer.
+func (s *Syncer) embyConfigured() bool {
+	return s != nil && s.embyClient != nil && s.embyClient.IsConfigured()
+}
+
 // EmbyClient returns the Syncer's Emby API client.
 func (s *Syncer) EmbyClient() *emby.Client {
 	return s.embyClient
@@ -232,8 +237,13 @@ func (s *Syncer) StartWorkers(ctx context.Context) {
 		orderLabel = "provider"
 	}
 	summary := s.GetQueueProgressSummary()
-	log.Printf("[Queue] Starting coordinated Emby ingestion worker (Item Batch: %d, Episode Batch: %d, Cooldown: %v, Order: %s) | Initial Queue: %s | %s",
-		s.embyItemBatchSize(), s.embyEpisodeBatchSize(), s.cfg.EmbyBatchCooldown, orderLabel, summary.RemainingString(), summary.EstimateString())
+	if s.embyConfigured() {
+		log.Printf("[Queue] Starting coordinated Emby ingestion worker (Item Batch: %d, Episode Batch: %d, Cooldown: %v, Order: %s) | Initial Queue: %s | %s",
+			s.embyItemBatchSize(), s.embyEpisodeBatchSize(), s.cfg.EmbyBatchCooldown, orderLabel, summary.RemainingString(), summary.EstimateString())
+	} else {
+		log.Printf("[Queue] Starting standalone disk ingestion worker (Item Batch: %d, Episode Batch: %d, Cooldown: %v, Order: %s) | Initial Queue: %s",
+			s.embyItemBatchSize(), s.embyEpisodeBatchSize(), s.cfg.EmbyBatchCooldown, orderLabel, summary.RemainingString())
+	}
 
 	s.workerWg.Add(1)
 	go s.embyWorkerLoop(workerCtx)
